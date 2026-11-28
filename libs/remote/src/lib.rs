@@ -64,6 +64,7 @@ pub mod link;
 pub mod mcp;
 pub mod relay;
 pub mod ring;
+pub mod snapshot;
 pub mod stream;
 pub mod watch;
 mod served;

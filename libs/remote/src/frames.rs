@@ -29,7 +29,7 @@ pub fn encode_record(json: &str, bytes: &[u8]) -> Vec<u8> {
 pub fn decode_record(msg: &[u8]) -> Result<Record, String> {
     let head: [u8; 4] = msg.get(..4).and_then(|h| h.try_into().ok()).ok_or("frames record shorter than its length field")?;
     let n = u32::from_le_bytes(head) as usize;
-    let json = msg.get(4..4 + n).ok_or_else(|| format!("frames record announces {n} header bytes, has {}", msg.len() - 4))?;
+    let json = msg[4..].get(..n).ok_or_else(|| format!("frames record announces {n} header bytes, has {}", msg.len() - 4))?;
     let json = std::str::from_utf8(json).map_err(|_| "frames record header is not utf8")?;
     Ok(Record { json: json.to_string(), bytes: msg[4 + n..].to_vec() })
 }
