@@ -1021,6 +1021,21 @@ fn wrapper_source(u: &Unit, krate: u32, modname: &str, idx: u32, defs: &[DefId])
     (src, skipped)
 }
 
+/// Publish complete source under its digest. Concurrent writers of the same name
+/// supply identical bytes; a reader that already opened the file keeps its copy.
+fn stage_module_source(source: &[u8]) -> Result<std::path::PathBuf, String> {
+    let dir = crate::dirs::modules_dir();
+    crate::pack::ensure_private_dir(&dir)?;
+    let name = format!("{}.rs", relax_base::sha256::sha256_hex(source));
+    let path = dir.join(&name);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == source.len() as u64)
+        && std::fs::read(&path).is_ok_and(|stored| stored == source)
+    {
+        return Ok(path);
+    }
+    crate::pack::write_atomic(&dir, &name, source).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Loads a sandboxed module (on the owner thread): its code runs only as twins in its own arena;
 /// the host calls it through a generated wrapper crate. Ok: (module crate, root file, its
 /// defs and the wrapper's, wrapper crate, arena, unsupported exports).
@@ -1050,13 +1065,10 @@ unsafe fn load_sandboxed(up: *mut Unit, idx: u32, name: &str, path: &str, deps: 
         Err(e) => return Err(fail(up, &defs, vec![e])),
     };
     let (src, skipped) = wrapper_source(&*up, krate, name, idx, &defs);
-    let dir = std::env::temp_dir().join(format!("relax-modules-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let wpath = dir.join(format!("__sbw_{}_{}.rs", name, idx));
-    if let Err(e) = std::fs::write(&wpath, &src) {
+    let wpath = stage_module_source(src.as_bytes()).map_err(|e| {
         crate::sandbox::free_arena(&*up, &arena);
-        return Err(fail(up, &defs, vec![format!("cannot write the module wrapper: {}", e)]));
-    }
+        fail(up, &defs, vec![format!("cannot write the module wrapper: {}", e)])
+    })?;
     let wname = format!("__sbw_{}_{}", name, idx);
     let mut wdeps: Vec<String> = vec![name.to_string()];
     wdeps.extend(deps.iter().cloned());
@@ -1138,8 +1150,7 @@ unsafe fn ensure_export(up: *mut Unit, idx: usize, m: &mut Module, name: &str) -
     let (src, skipped) = wrapper_source(u, m.krate, &m.name, idx as u32, &[d]);
     if !skipped.is_empty() { return Err(skipped.join("\n")); }
     let wname = format!("__sbw_{}_{}_extra{}", m.name, idx, m.extra_exports.len());
-    let path = std::env::temp_dir().join(format!("relax-modules-{}", std::process::id())).join(format!("{}.rs", wname));
-    std::fs::write(&path, src).map_err(|e| format!("cannot write module wrapper: {}", e))?;
+    let path = stage_module_source(src.as_bytes()).map_err(|e| format!("cannot write module wrapper: {}", e))?;
     let mut deps = vec![m.name.clone()];
     deps.extend(u.prog.crates[m.krate as usize].deps.iter().map(|(n, _)| u.prog.syms.str(*n).to_string()));
     let (wk, _, defs) = front(up, &wname, &path.to_string_lossy(), &deps, false).map_err(|e| e.join("\n"))?;
@@ -1261,20 +1272,17 @@ fn load_src_inner(name: *const u8, nlen: usize, path: *const u8, plen: usize, sr
             String::from_utf8_lossy(bytes(deps, dlen)).lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>(),
         )
     };
-    // text: written to a file of this process's module directory, then named as the caller says
+    // Staged source keeps the caller's spelling in diagnostics and source positions.
     let shown = path.clone();
     let mut temp: Option<String> = None;
     if slen != usize::MAX {
-        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!("relax-modules-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let ext = "rs";
-        let f = dir.join(format!("{}-{}.{}", name, N.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ext));
-        if let Err(e) = std::fs::write(&f, unsafe { bytes(src, slen) }) {
-            set_error(format!("{}: cannot stage the module text: {}", shown, e));
-            return 0;
-        }
-        path = f.to_string_lossy().into_owned();
+        path = match stage_module_source(unsafe { bytes(src, slen) }) {
+            Ok(file) => file.to_string_lossy().into_owned(),
+            Err(e) => {
+                set_error(format!("{}: cannot stage the module text: {}", shown, e));
+                return 0;
+            }
+        };
         temp = Some(path.clone());
     }
     let up = jit::current_unit();

@@ -409,6 +409,11 @@ pub fn cache_dir() -> PathBuf {
     relax_dir().join("cache")
 }
 
+/// Generated wrappers and staged source for run-time modules, shared by runs.
+pub fn modules_dir() -> PathBuf {
+    relax_dir().join("modules")
+}
+
 /// Where published crates' sources live: the cargo home's `registry/` and the relax dir's
 /// (registry.rs).
 pub fn registry_dirs() -> [PathBuf; 2] {
