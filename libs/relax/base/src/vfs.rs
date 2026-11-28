@@ -279,7 +279,7 @@ fn folder_mount(p: &str) -> Option<(String, std::path::PathBuf, String)> {
 }
 
 /// The disk path of `path` when it lies under a folder mount.
-fn folder_path(path: &str) -> Option<std::path::PathBuf> {
+pub fn folder_path(path: &str) -> Option<std::path::PathBuf> {
     let (_, dir, rel) = folder_mount(&normalize_path(path))?;
     Some(if rel.is_empty() { dir } else { dir.join(rel) })
 }
@@ -329,6 +329,11 @@ pub fn virtual_of(path: &str) -> std::borrow::Cow<'_, str> {
 /// Whether a folder mount is in place (a shared workspace's run, SHARE).
 pub fn folder_mounted() -> bool {
     ANY_FOLDER.load(Ordering::Acquire)
+}
+
+/// The physical roots served by folder mounts, in their original OS spelling.
+pub fn folder_mount_paths() -> Vec<std::path::PathBuf> {
+    FOLDER_MOUNTS.read().unwrap().iter().map(|(_, disk)| disk.clone()).collect()
 }
 
 /// The disk folders of the folder mounts (a shared workspace's checkout, SHARE), sorted.
@@ -676,6 +681,10 @@ fn landing_read(path: &std::path::Path) -> Option<Option<Arc<[u8]>>> {
 /// Whether virtual files are writable (an edits folder is set).
 pub fn edits_enabled() -> bool {
     EDITS.read().unwrap().is_some()
+}
+
+pub fn edits_dir() -> Option<std::path::PathBuf> {
+    EDITS.read().unwrap().clone()
 }
 
 /// The edits folder from RELAX_EDITS (the runner sets it per licensed app).

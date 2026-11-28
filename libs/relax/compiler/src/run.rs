@@ -5131,6 +5131,42 @@ pub(crate) extern "C" fn relax_quit_requested() {
     quit_mark();
 }
 
+/// Returns the size of the NUL-terminated access/path rows. A short buffer is untouched.
+pub(crate) unsafe extern "C" fn relax_confine_roots(out: *mut u8, cap: usize) -> usize {
+    jit::host_boundary("relax_confine_roots", || {
+        let mut roots = crate::dirs::confine_roots();
+        let std = crate::std_dir();
+        // A verified store std is read from the git store. A folder mount has a disk spelling.
+        if !crate::vfs::in_store(&std) {
+            roots.push((b'r', crate::vfs::folder_path(&std).unwrap_or_else(|| std.into())));
+        }
+        let loader = crate::dirs::loader_exe().and_then(std::path::absolute).unwrap_or_default();
+        if let Some(dir) = loader.parent() {
+            roots.push((b'x', dir.to_path_buf()));
+        }
+        roots.push((b'x', loader));
+
+        let mut rows = Vec::new();
+        for (access, path) in roots {
+            rows.extend_from_slice(&[access, b':']);
+            // An unresolvable path yields an empty field, which the platform refuses.
+            // An embedded NUL must never introduce a second access rule.
+            if let Ok(path) = std::path::absolute(path) {
+                let bytes = path.as_os_str().as_encoded_bytes();
+                if !bytes.contains(&0) {
+                    rows.extend_from_slice(bytes);
+                }
+            }
+            rows.push(0);
+        }
+        if !out.is_null() && rows.len() <= cap {
+            // SAFETY: the host ABI caller supplies cap writable bytes at out.
+            unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr(), out, rows.len()) };
+        }
+        rows.len()
+    })
+}
+
 /// The app's own shutdown starts (it quit, its last window closed, a remote quit: platform
 /// cx.rs): the quit is marked from here, and the quit write starts, as for a signal.
 pub(crate) extern "C" fn relax_quit_started() {

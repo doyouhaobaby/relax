@@ -415,6 +415,30 @@ pub fn registry_dirs() -> [PathBuf; 2] {
     [crate::git::cargo::home().join("registry"), relax_dir().join("registry")]
 }
 
+/// Files the loader continues to use after the running program confines itself.
+/// Store mounts are already covered by the run home's git stores.
+pub fn confine_roots() -> Vec<(u8, PathBuf)> {
+    let workspace = workspace_dir();
+    let mut roots = Vec::new();
+    if crate::vfs::is_virtual(&workspace) {
+        roots.extend(crate::vfs::folder_mount_paths().into_iter().map(|disk| (b'r', disk)));
+    } else {
+        let root = crate::resolve::find_root(&workspace).unwrap_or(workspace);
+        roots.push((b'r', PathBuf::from(root)));
+    }
+    if let Some(edits) = crate::vfs::edits_dir() {
+        roots.push((b'r', edits));
+    }
+    let cargo = crate::git::cargo::home();
+    roots.extend([
+        (b'w', relax_dir()),
+        (b'w', crate::gitstore::relax_home()),
+        (b'r', cargo.join("registry")),
+        (b'r', cargo.join("git")),
+    ]);
+    roots
+}
+
 /// The volume holding `path`: (bytes this user may still write there, the volume's size). None
 /// where the system does not say. (The calls as platform/src/storage.rs makes them.)
 pub fn volume_space(path: &Path) -> Option<(u64, u64)> {

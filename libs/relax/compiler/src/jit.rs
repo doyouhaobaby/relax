@@ -29070,6 +29070,7 @@ pub(crate) fn loader_symbol(name: &[u8]) -> Option<usize> {
         b"relax_set_payload_end" => Some(relax_set_payload_end as *const () as usize),
         b"relax_alloc_error" => Some(crate::os::fault::relax_alloc_error as *const () as usize),
         b"relax_app_main" => Some(relax_app_main as *const () as usize),
+        b"relax_confine_roots" => Some(crate::run::relax_confine_roots as *const () as usize),
         b"relax_first_present" => Some(relax_first_present as *const () as usize),
         b"relax_frame_done" => Some(crate::postframe::relax_frame_done as *const () as usize),
         b"relax_frame_patch" => Some(crate::postframe::relax_frame_patch as *const () as usize),
