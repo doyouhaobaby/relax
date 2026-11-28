@@ -368,6 +368,7 @@ pub const kCMVideoCodecType_JPEG: u32 = four_char_as_u32("jpeg");
 pub const kCMVideoCodecType_JPEG_OpenDML: u32 = four_char_as_u32("dmb1");
 pub const kCMPixelFormat_8IndexedGray_WhiteIsZero: u32 = 0x00000028;
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: u32 = four_char_as_u32("420v");
+pub const kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange: u32 = four_char_as_u32("444v");
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: u32 = four_char_as_u32("420f");
 pub const kCVPixelFormatType_420YpCbCr8Planar: u32 = four_char_as_u32("y420");
 pub const kCVPixelFormatType_32BGRA: u32 = four_char_as_u32("BGRA");
@@ -680,7 +681,6 @@ extern "C" {
     ) -> *mut c_void;
     pub fn CVPixelBufferRelease(pixelBuffer: CVPixelBufferRef);
     pub fn CVPixelBufferRetain(pixelBuffer: CVPixelBufferRef) -> CVPixelBufferRef;
-    #[cfg(target_os = "ios")]
     pub fn CVPixelBufferGetIOSurface(pixelBuffer: CVPixelBufferRef) -> IOSurfaceRef;
     pub fn CVPixelBufferCreateWithPlanarBytes(
         allocator: *const c_void,
