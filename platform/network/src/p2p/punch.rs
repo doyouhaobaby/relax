@@ -5,7 +5,12 @@
 //!
 //! - **Probes** go to every address known for the peer: the one from its words, and any address a
 //!   probe of its arrived from (peer-reflexive, as ICE calls it: a symmetric NAT or a router mapping
-//!   shows up as a source the words didn't name). A burst first, then about one a second. Probing
+//!   shows up as a source the words didn't name). Anyone who knows the tag can name such a source,
+//!   so only the [`MAX_LEARNED`] newest that have not acknowledged our nonce are kept, and those
+//!   heard on an open path are dropped when it goes quiet: a stream of spoofed probes cannot grow
+//!   the list or turn the punch into a reflector. A caller with more addresses than it wants to
+//!   probe on every tick gives the rest a shared turn ([`Turn::Shared`]): one of them per tick, in
+//!   rotation. A burst first, then about one a second. Probing
 //!   never gives up by itself: the two people type each other's words at different moments, so the
 //!   caller decides when to stop and what to tell them ([`Punch::state`] carries how long).
 //! - **Open** when the peer acknowledges one of our probes: both directions work. With a preferred
@@ -42,6 +47,19 @@ pub const LEN: usize = 18;
 
 /// How many further tags a [`Config`] accepts.
 pub const MAX_ACCEPTED: usize = 4;
+
+/// How many sources learned from probes are kept as targets until one acknowledges our nonce.
+/// The words give at most two addresses, and a NAT that rewrites ports adds only a few.
+pub const MAX_LEARNED: usize = 4;
+
+/// How often a target is probed while punching or quiet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// On every probe tick.
+    Every,
+    /// One shared-turn target per tick, in rotation.
+    Shared,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -120,7 +138,14 @@ pub enum Event {
 pub struct Punch {
     config: Config,
     nonce: [u8; 8],
+    /// Probed on every tick: the caller's, those that acknowledged our nonce, and the learned.
     targets: Vec<SocketAddr>,
+    /// The entries of `targets` learned from a probe that have not acknowledged our nonce, oldest
+    /// first, at most [`MAX_LEARNED`].
+    learned: Vec<SocketAddr>,
+    /// Probed one per tick, in rotation.
+    shared: Vec<SocketAddr>,
+    shared_next: usize,
     preferred: Option<SocketAddr>,
     held: Option<SocketAddr>,
     /// Arrival of the first tagged datagram in this round of path selection.
@@ -155,6 +180,9 @@ impl Punch {
             config,
             nonce,
             targets: vec![peer],
+            learned: Vec::new(),
+            shared: Vec::new(),
+            shared_next: 0,
             preferred: None,
             held: None,
             first_heard: None,
@@ -178,20 +206,51 @@ impl Punch {
         }
     }
 
-    /// Every target, including addresses learned from the peer.
+    /// The targets probed on every tick, including addresses learned from the peer.
     pub fn targets(&self) -> &[SocketAddr] {
         &self.targets
     }
 
-    fn add_target(&mut self, addr: SocketAddr) {
-        if !self.targets.contains(&addr) {
-            self.targets.push(addr);
+    /// Whether `addr` is a target of either turn.
+    pub fn knows(&self, addr: SocketAddr) -> bool {
+        self.targets.contains(&addr) || self.shared.contains(&addr)
+    }
+
+    /// Adds a target. One already known keeps the more frequent turn.
+    pub fn add(&mut self, addr: SocketAddr, turn: Turn) {
+        // The caller vouches for it, so it is no longer a learned source that can be pushed out.
+        self.learned.retain(|a| *a != addr);
+        if self.targets.contains(&addr) {
+            return;
+        }
+        match turn {
+            Turn::Every => {
+                self.shared.retain(|a| *a != addr);
+                self.targets.push(addr);
+            }
+            Turn::Shared if !self.shared.contains(&addr) => self.shared.push(addr),
+            Turn::Shared => {}
+        }
+    }
+
+    /// A probe of the peer's came from `from`. A shared-turn target answered, so it gets every
+    /// tick; an unknown source joins the learned ones, pushing out the oldest when they are full.
+    fn learn(&mut self, from: SocketAddr) {
+        if self.shared.contains(&from) {
+            self.add(from, Turn::Every);
+        } else if !self.targets.contains(&from) {
+            if self.learned.len() == MAX_LEARNED {
+                let oldest = self.learned.remove(0);
+                self.targets.retain(|a| *a != oldest);
+            }
+            self.learned.push(from);
+            self.targets.push(from);
         }
     }
 
     /// Probes `addr` alongside the other targets and gives it priority when choosing a path.
     pub fn prefer(&mut self, addr: SocketAddr) {
-        self.add_target(addr);
+        self.add(addr, Turn::Every);
         self.preferred = Some(addr);
     }
 
@@ -203,7 +262,7 @@ impl Punch {
             State::Open { peer, .. } if peer != addr => Some(Event::Reopened { peer: addr, moved: true }),
             State::Open { .. } => None,
         };
-        self.add_target(addr);
+        self.add(addr, Turn::Every);
         self.state = State::Open { peer: addr, since: now };
         self.last_heard = now;
         self.held = None;
@@ -242,6 +301,10 @@ impl Punch {
         if let State::Open { peer, .. } = self.state {
             if now.saturating_sub(self.last_heard) >= self.config.quiet_ms {
                 self.state = State::Quiet { peer, since: self.last_heard };
+                // Sources heard while it was open never acknowledged us: they are not probed.
+                for addr in self.learned.drain(..) {
+                    self.targets.retain(|a| *a != addr);
+                }
                 self.held = None;
                 self.first_heard = None;
                 self.burst_from = now;
@@ -265,6 +328,11 @@ impl Punch {
                 if now >= self.next_probe_at {
                     for target in &self.targets {
                         out.push((*target, datagram(PROBE, &self.config.tag, &self.nonce)));
+                    }
+                    if !self.shared.is_empty() {
+                        let target = self.shared[self.shared_next % self.shared.len()];
+                        self.shared_next = self.shared_next.wrapping_add(1);
+                        out.push((target, datagram(PROBE, &self.config.tag, &self.nonce)));
                     }
                     self.last_sent = now;
                     self.next_probe_at = now + self.probe_interval(now);
@@ -298,7 +366,7 @@ impl Punch {
         nonce.copy_from_slice(&packet[10..18]);
         match packet[1] {
             PROBE => {
-                self.add_target(from);
+                self.learn(from);
                 let mut out = vec![(from, datagram(ACK, &tag, &nonce))];
                 match self.peer() {
                     Some(peer) if peer == from => {
@@ -315,6 +383,8 @@ impl Punch {
                 (out, None)
             }
             ACK if nonce == self.nonce => {
+                // It answered our own probe: no longer a learned source that can be pushed out.
+                self.learned.retain(|a| *a != from);
                 let event = match self.peer() {
                     Some(peer) if peer == from => {
                         self.last_heard = now;
@@ -777,6 +847,50 @@ mod tests {
         let (sent, _) = punch.poll(punch.next_wake());
         assert_eq!(sent.len(), 2, "quiet: probing every known address again");
     }
+    #[test]
+    fn shared_turn_targets_take_one_probe_a_tick_in_rotation_and_learned_sources_stay_bounded() {
+        let peer: SocketAddr = "198.51.100.23:51820".parse().unwrap();
+        let shared: [SocketAddr; 3] = ["198.51.100.24:1", "198.51.100.25:2", "198.51.100.26:3"].map(|a| a.parse().unwrap());
+        let mut punch = Punch::new(Config::new([1; 8]), peer, [9; 8], 0);
+        for addr in shared {
+            punch.add(addr, Turn::Shared);
+        }
+        punch.add(peer, Turn::Shared);
+        let (mut sent, mut t) = (Vec::new(), 0);
+        for _ in 0..3 {
+            sent.extend(punch.poll(t).0.into_iter().map(|(to, _)| to));
+            t = punch.next_wake();
+        }
+        let count = |sent: &[SocketAddr], addr| sent.iter().filter(|a| **a == addr).count();
+        assert_eq!(count(&sent, peer), 3, "the every-tick target keeps its turn on each of 3 ticks: {sent:?}");
+        assert!(shared.iter().all(|a| count(&sent, *a) == 1), "each of 3 shared targets gets exactly one of them: {sent:?}");
+        assert!(shared.iter().all(|a| punch.knows(*a)) && punch.targets() == [peer], "shared targets are known, but not every-tick ones");
+        punch.handle(shared[1], &datagram(PROBE, &[1; 8], &[3; 8]), t);
+        assert_eq!(punch.targets(), &[peer, shared[1]], "a shared target that probed us gets every tick");
+        let sent: Vec<_> = punch.poll(t).0.into_iter().map(|(to, _)| to).collect();
+        assert!(sent.len() == 3 && sent[..2] == [peer, shared[1]] && [shared[0], shared[2]].contains(&sent[2]),
+            "the next tick probes both, and the remaining shared targets take turns: {sent:?}");
+
+        // Anyone who knows the tag can name sources (network.md M4): only the newest few are kept.
+        let source = |n: u8| SocketAddr::from(([192, 0, 2, n], 9));
+        for n in 1..=6 {
+            punch.handle(source(n), &datagram(PROBE, &[1; 8], &[4; 8]), t);
+        }
+        let learned: Vec<_> = (3..=6).map(source).collect();
+        assert_eq!(punch.targets(), [&[peer, shared[1]][..], &learned[..]].concat(), "six probe sources leave the {MAX_LEARNED} newest");
+        assert_eq!(punch.handle(source(6), &datagram(ACK, &[1; 8], &[9; 8]), t).1, Some(Event::Opened(source(6))));
+        for n in 7..=8 {
+            punch.handle(source(n), &datagram(PROBE, &[1; 8], &[4; 8]), t);
+        }
+        assert!(punch.targets().contains(&source(6)) && !punch.targets().contains(&source(3)),
+            "the source that acknowledged our nonce stays while newer ones push out the oldest: {:?}", punch.targets());
+        let (sent, event) = punch.poll(t + Config::new([1; 8]).quiet_ms);
+        assert_eq!(event, Some(Event::Quiet(source(6))));
+        let sent: Vec<_> = sent.into_iter().map(|(to, _)| to).collect();
+        assert!(sent.len() == 4 && sent[..3] == [peer, shared[1], source(6)] && [shared[0], shared[2]].contains(&sent[3]),
+            "quiet: the caller's targets and the acknowledged path are probed, no source that never acknowledged: {sent:?}");
+    }
+
     #[test]
     fn a_rotating_tag_is_sent_one_way_and_accepted_in_a_list() {
         let peer: SocketAddr = "198.51.100.23:51820".parse().unwrap();
