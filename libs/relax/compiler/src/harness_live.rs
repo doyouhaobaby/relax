@@ -248,11 +248,13 @@ pub(crate) fn wait_initial() {
 /// initial images, as a fresh run of the test binary starts with them. Without it a counter, a
 /// filled `OnceLock` or a table built by the code from before the edit carried over, and a test
 /// that passes on a fresh run failed on the rerun, or passed on what an earlier run left. Std's
-/// crates keep theirs: the harness runs in them, between runs as within one cargo run. They go
-/// back only while nothing else runs in the program: a thread an earlier test started (it may
-/// read them) or the program's own `#[global_allocator]` (its state is the heap's) is Err(why),
-/// and the tests restart into a fresh process instead. The verdict counts them
-/// (`statics_reset`, or `statics_carried` when that restart failed). Nothing changed: Ok.
+/// crates keep theirs: the harness runs in them, between runs as within one cargo run. Their
+/// run state is the exception (`std_run_state`): it goes back with the program's statics, so a
+/// rerun starts std as a fresh process does. They go back only while nothing else runs in the
+/// program: a thread an earlier test started (it may read them) or the program's own
+/// `#[global_allocator]` (its state is the heap's) is Err(why), and the tests restart into a
+/// fresh process instead. The verdict counts them (`statics_reset`, or `statics_carried` when
+/// that restart failed). Nothing changed: Ok.
 pub(crate) fn fresh_statics(up: *mut crate::jit::Unit) -> Result<(), String> {
     let (state, _) = LIVE.get().unwrap();
     let harness = state.lock().unwrap().harness_thread;
@@ -260,7 +262,8 @@ pub(crate) fn fresh_statics(up: *mut crate::jit::Unit) -> Result<(), String> {
     let (changed, blocked) = crate::owner::call(crate::owner::Class::Program, || unsafe {
         let u = &*up;
         let std = crate::check::std_crates(&u.prog);
-        let ours = |d: crate::program::DefId| !std.contains(&u.prog.def(d).krate);
+        let run_state = std_run_state(&u.prog, &std);
+        let ours = |d: crate::program::DefId| !std.contains(&u.prog.def(d).krate) || run_state.contains(&d);
         let (changed, syms) = crate::domain::changed_statics(u, ours);
         let threads = if changed == 0 { Vec::new() } else { crate::domain::threads_besides(u.syms.dom0(), harness) };
         let blocked = if changed == 0 {
@@ -277,13 +280,32 @@ pub(crate) fn fresh_statics(up: *mut crate::jit::Unit) -> Result<(), String> {
             None
         };
         if u.session.options.verbose {
-            eprintln!("relax test timing: statics_ms={:.3} changed={changed} symbols={} (of {} with initial images)",
-                started.elapsed().as_secs_f64() * 1000.0, syms.len(), u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).len());
+            eprintln!("relax test timing: statics_ms={:.3} changed={changed} symbols={} (of {} with initial images) std_run_state={}",
+                started.elapsed().as_secs_f64() * 1000.0, syms.len(), u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).len(), run_state.len());
         }
         (changed, blocked)
     });
     state.lock().unwrap().statics = Some((changed, blocked.is_none()));
     blocked.map_or(Ok(()), Err)
+}
+
+/// Std's statics that a run leaves its mark in and a fresh process starts without: they go back
+/// with the program's (`fresh_statics`). The harness reads neither between runs.
+/// - `std::panic::HOOK`, the hook a test set. A test that chained one behind a `Once` (a program
+///   static, so fresh again) found the earlier run's hook in front of it, itself, and its next panic
+///   called it forever. The earlier hook is left where it is, not dropped: its drop glue may reach
+///   state of the run whose statics just went back, and a hook per rerun is small (code only grows).
+/// - `std::panic::FIRST_PANIC`: the backtrace note goes with each fresh process's first panic.
+/// A path std no longer has is left out (the live:test-results case of a chained hook fails then).
+fn std_run_state(prog: &crate::program::Program, std: &[u32]) -> Vec<crate::program::DefId> {
+    let Some(&k) = std.iter().find(|&&k| prog.syms.str(prog.crates[k as usize].name) == "std") else { return Vec::new() };
+    let root = prog.mods[prog.crates[k as usize].root_mod as usize].def;
+    // (a module is in the type namespace, a static in the value namespace)
+    let item = |module: &str, name: &str| {
+        let m = prog.lookup_in_container(root, prog.syms.get(module)?, true)?;
+        prog.lookup_in_container(m, prog.syms.get(name)?, false)
+    };
+    [("panic", "HOOK"), ("panic", "FIRST_PANIC")].into_iter().filter_map(|(m, n)| item(m, n)).collect()
 }
 
 /// Wake the program after verification and wait for its verdict before another patch can land.

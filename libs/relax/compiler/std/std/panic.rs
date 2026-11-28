@@ -75,7 +75,13 @@ impl<'a> fmt::Debug for PanicHookInfo<'a> {
 
 type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>;
 
+/// (A warm rerun of a live test session puts it back to None, with the program's statics, as a
+/// fresh process starts: harness_live.rs `std_run_state`.)
 static HOOK: RwLock<Option<Hook>> = RwLock::new(None);
+
+/// Whether this process's first panic is still to come: it alone prints the backtrace note (std's
+/// FIRST_PANIC). (A warm rerun sets it again, as a fresh process starts: `std_run_state`.)
+static FIRST_PANIC: crate::sync::atomic::AtomicBool = crate::sync::atomic::AtomicBool::new(true);
 
 pub(crate) fn trampoline(message: &str, location: &Location<'_>) {
     #[cfg(not(relax_web))]
@@ -103,7 +109,6 @@ fn run_hook(payload: &(dyn Any + Send), message: &str, location: &Location<'_>) 
 /// Real std's default hook output: with RUST_BACKTRACE set the backtrace (crate::backtrace
 /// print_panic_backtrace), else the note, only with the process's first panic (std's FIRST_PANIC).
 fn default_hook(info: &PanicHookInfo<'_>) {
-    static FIRST_PANIC: crate::sync::atomic::AtomicBool = crate::sync::atomic::AtomicBool::new(true);
     let thread = crate::thread::current();
     let name = match thread.name() {
         Some(n) => n,
