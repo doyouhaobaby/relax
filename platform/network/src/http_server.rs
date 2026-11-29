@@ -259,8 +259,27 @@ impl HttpServerResponse {
 
 pub type HttpServerResponseSender = mpsc::Sender<HttpServerResponse>;
 
+struct ReadThenGuard(Option<Box<dyn FnOnce(Result<Vec<u8>, ()>) + Send>>);
+
+impl ReadThenGuard {
+    fn deliver(mut self, body: Vec<u8>) {
+        if let Some(f) = self.0.take() {
+            f(Ok(body));
+        }
+    }
+}
+
+impl Drop for ReadThenGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f(Err(()));
+        }
+    }
+}
+
 enum PostAdmission {
     Read,
+    ReadThen(ReadThenGuard),
     Respond(HttpServerResponse),
 }
 
@@ -277,6 +296,22 @@ impl HttpServerPendingBody {
     pub fn receive(mut self) -> Result<Vec<u8>, ()> {
         self.admission.take().ok_or(())?.send(PostAdmission::Read).map_err(|_| ())?;
         self.body.recv().map_err(|_| ())?
+    }
+
+    /// Admits the body without waiting for the socket. Calls `f` exactly once with
+    /// `Ok(body)` when the declared length arrives, or `Err(())` if admission or
+    /// reading fails (including a timeout or a body budget refusal).
+    ///
+    /// The connection thread normally runs `f`. If admission is still queued when
+    /// the connection gives up, the thread dropping the queue runs `f` (normally
+    /// the connection thread dropping its receiver). If the receiver is already
+    /// gone, the caller runs `f` before this method returns. In all cases `f`
+    /// must not block. Send the reply through the request's response sender.
+    pub fn read_then(self, f: impl FnOnce(Result<Vec<u8>, ()>) + Send + 'static) {
+        let guard = ReadThenGuard(Some(Box::new(f)));
+        if let Some(admission) = self.admission {
+            let _ = admission.send(PostAdmission::ReadThen(guard));
+        }
     }
 
     pub fn reject(mut self, response: HttpServerResponse) {
@@ -655,6 +690,7 @@ fn handle_post<S: HttpStream>(
 
     let (tx_socket, rx_socket) = mpsc::channel::<HttpServerResponse>();
     let mut pending_body_sender = None;
+    let mut read_then = None;
     if http_server.pre_admit_posts {
         let (admission_sender, admission_receiver) = mpsc::sync_channel(1);
         let (body_sender, body_receiver) = mpsc::sync_channel(1);
@@ -678,6 +714,7 @@ fn handle_post<S: HttpStream>(
         };
         match admission_receiver.recv_timeout(remaining) {
             Ok(PostAdmission::Read) => pending_body_sender = Some(body_sender),
+            Ok(PostAdmission::ReadThen(guard)) => read_then = Some(guard),
             Ok(PostAdmission::Respond(response)) => {
                 write_response(&mut tcp_stream, response, false, deadline, is_static);
                 tcp_stream.close();
@@ -741,6 +778,8 @@ fn handle_post<S: HttpStream>(
         if sender.send(Ok(body)).is_err() {
             return http_error_out_until(tcp_stream, 500, None, deadline);
         }
+    } else if let Some(guard) = read_then {
+        guard.deliver(body);
     } else if http_server
         .request
         .send(HttpServerRequest::Post { headers, body, response: tx_socket })
@@ -1046,6 +1085,68 @@ mod tests {
         let mut reply = String::new();
         client.read_to_string(&mut reply).unwrap();
         assert_eq!(reply, format!("{header}ok"), "response includes its status and whole body");
+    }
+
+    #[test]
+    fn pending_body_read_then_runs_on_the_connection_thread() {
+        use std::thread;
+
+        let observe_read = |body: HttpServerPendingBody| {
+            let (record, calls) = mpsc::channel();
+            body.read_then(move |result| record.send((thread::current().id(), result)).unwrap());
+            calls
+        };
+
+        let (server, requests) = test_listener("127.0.0.1:0", HttpListenerOptions::default());
+        let wait = Duration::from_secs(5);
+        for complete in [true, false] {
+            let mut client = TcpStream::connect(server.local_addr()).unwrap();
+            client.set_read_timeout(Some(wait)).unwrap();
+            client.write_all(b"POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nab").unwrap();
+            let HttpServerRequest::PostPending { body, response, .. } = requests.recv_timeout(wait).unwrap() else {
+                panic!("expected POST admission");
+            };
+            let dispatcher = thread::current().id();
+            let calls = observe_read(body);
+            assert_eq!(calls.try_recv(), Err(mpsc::TryRecvError::Empty), "read_then returned with half the body outstanding");
+
+            if complete {
+                client.write_all(b"cd").unwrap();
+            } else {
+                client.shutdown(Shutdown::Write).unwrap();
+            }
+            let (reader, result) = calls.recv_timeout(wait).unwrap();
+            assert_ne!(reader, dispatcher, "the connection thread delivers the result");
+            if complete {
+                assert_eq!(result.unwrap(), b"abcd", "deliver the complete body in order");
+                check_ok_response(&mut client, response);
+            } else {
+                assert_eq!(result, Err(()), "EOF before the declared length fails the read");
+            }
+            assert_eq!(calls.recv_timeout(wait), Err(RecvTimeoutError::Disconnected), "exactly one callback per body");
+        }
+        server.stop();
+        server.join().unwrap();
+
+        let pending = || {
+            let (admission, receiver) = mpsc::sync_channel(1);
+            let (_, body) = mpsc::sync_channel(1);
+            (HttpServerPendingBody { content_length: 4, admission: Some(admission), body }, receiver)
+        };
+
+        // An expired admission deadline drops the receiver with its message still queued.
+        let (body, receiver) = pending();
+        let calls = observe_read(body);
+        assert_eq!(calls.try_recv(), Err(mpsc::TryRecvError::Empty), "the queue still owns the callback");
+        let dropper = thread::spawn(move || drop(receiver));
+        let drop_thread = dropper.thread().id();
+        dropper.join().unwrap();
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), [(drop_thread, Err(()))], "dropping the queue reports failure once");
+
+        let (body, receiver) = pending();
+        drop(receiver);
+        let calls = observe_read(body);
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), [(thread::current().id(), Err(()))], "a failed send reports failure once before returning");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
