@@ -206,6 +206,10 @@ pub fn check_integrity(packet: &[u8], key: &[u8]) -> bool {
     let Some((offset, value)) = find_attribute(packet, attr::MESSAGE_INTEGRITY) else {
         return false;
     };
+    valid_integrity(packet, key, offset, value)
+}
+
+fn valid_integrity(packet: &[u8], key: &[u8], offset: usize, value: &[u8]) -> bool {
     if value.len() != 20 {
         return false;
     }
@@ -246,6 +250,10 @@ pub fn check_fingerprint(packet: &[u8]) -> bool {
     let Some((offset, value)) = find_attribute(packet, attr::FINGERPRINT) else {
         return false;
     };
+    valid_fingerprint(packet, offset, value)
+}
+
+fn valid_fingerprint(packet: &[u8], offset: usize, value: &[u8]) -> bool {
     value.len() == 4 && offset + 8 == packet.len() && value == (crc32(&packet[..offset]) ^ 0x5354_554e).to_be_bytes()
 }
 
@@ -341,7 +349,7 @@ pub fn binding_request(transaction: &[u8; 12], username: &str, password: &str, n
 pub struct IceLite {
     pub local_ufrag: String,
     pub local_pwd: String,
-    pub remote_ufrag: String,
+    pub remote_ufrag: Option<String>,
 }
 
 /// A response to send and the check's nomination flag.
@@ -349,6 +357,39 @@ pub struct IceLite {
 pub struct Check {
     pub response: Vec<u8>,
     pub nominated: bool,
+    pub remote_ufrag: Vec<u8>,
+}
+
+#[derive(Default)]
+struct BindingRequest<'a> {
+    username: Option<&'a [u8]>,
+    nominated: bool,
+    integrity: Option<(usize, &'a [u8])>,
+    fingerprint: Option<(usize, &'a [u8])>,
+}
+
+impl<'a> BindingRequest<'a> {
+    fn parse(packet: &'a [u8]) -> Option<Self> {
+        if packet.get(..2)? != BINDING.to_be_bytes() {
+            return None;
+        }
+        let mut request = Self::default();
+        visit_attributes(packet, |offset, kind, value| match kind {
+            attr::FINGERPRINT if request.fingerprint.is_none() => request.fingerprint = Some((offset, value)),
+            _ if request.integrity.is_some() => {}
+            attr::MESSAGE_INTEGRITY => request.integrity = Some((offset, value)),
+            attr::USERNAME if request.username.is_none() => request.username = Some(value),
+            attr::USE_CANDIDATE => request.nominated = true,
+            _ => {}
+        }).ok()?;
+        Some(request)
+    }
+}
+
+/// The first USERNAME before MESSAGE-INTEGRITY in a well-formed binding request.
+/// For routing only. The caller must still authenticate the request.
+pub fn binding_username(packet: &[u8]) -> Option<&[u8]> {
+    BindingRequest::parse(packet)?.username
 }
 
 impl IceLite {
@@ -357,28 +398,12 @@ impl IceLite {
     /// FINGERPRINT must verify when present. Bad checks are silently dropped.
     /// Only attributes before MESSAGE-INTEGRITY can identify or nominate a peer.
     pub fn answer(&self, packet: &[u8], from: SocketAddr) -> Option<Check> {
-        let mut username = None;
-        let mut nominated = false;
-        let mut integrity_seen = false;
-        let mut fingerprint_seen = false;
-        visit_attributes(packet, |_, kind, value| {
-            if kind == attr::FINGERPRINT {
-                fingerprint_seen = true;
-            }
-            if !integrity_seen {
-                match kind {
-                    attr::USERNAME if username.is_none() => username = Some(value),
-                    attr::USE_CANDIDATE => nominated = true,
-                    attr::MESSAGE_INTEGRITY => integrity_seen = true,
-                    _ => {}
-                }
-            }
-        })
-        .ok()?;
-        if packet[..2] != BINDING.to_be_bytes()
-            || username?.strip_prefix(self.local_ufrag.as_bytes())?.strip_prefix(b":")? != self.remote_ufrag.as_bytes()
-            || !check_integrity(packet, self.local_pwd.as_bytes())
-            || (fingerprint_seen && !check_fingerprint(packet))
+        let request = BindingRequest::parse(packet)?;
+        let remote = request.username?.strip_prefix(self.local_ufrag.as_bytes())?.strip_prefix(b":")?;
+        let (offset, mac) = request.integrity?;
+        if self.remote_ufrag.as_ref().is_some_and(|name| name.as_bytes() != remote)
+            || !valid_integrity(packet, self.local_pwd.as_bytes(), offset, mac)
+            || request.fingerprint.is_some_and(|(offset, value)| !valid_fingerprint(packet, offset, value))
         {
             return None;
         }
@@ -386,7 +411,8 @@ impl IceLite {
         transaction.copy_from_slice(&packet[8..20]);
         Some(Check {
             response: binding_success(&transaction, from, self.local_pwd.as_bytes()),
-            nominated,
+            nominated: request.nominated,
+            remote_ufrag: remote.to_vec(),
         })
     }
 }
@@ -478,7 +504,7 @@ mod tests {
         let ice = IceLite {
             local_ufrag: "local".into(),
             local_pwd: "local_pwd".into(),
-            remote_ufrag: "remote".into(),
+            remote_ufrag: Some("remote".into()),
         };
         let key = ice.local_pwd.as_bytes();
         for address in ["192.0.2.10:5000", "[2001:db8::1]:6000"] {
@@ -529,6 +555,23 @@ mod tests {
         assert_eq!(ice.answer(&corrupt, from), None, "bad fingerprint is dropped");
         for end in 0..packet.len() {
             assert_eq!(ice.answer(&packet[..end], from), None, "truncated ICE check is dropped at {end}");
+            assert_eq!(binding_username(&packet[..end]), None, "truncated routing hint at {end}");
         }
+        assert_eq!(binding_username(&packet), Some(&b"local:remote"[..]));
+        assert_eq!(binding_username(&check.response), None, "success cannot route as a check");
+        let mut indication = packet.clone();
+        indication[1] = 0x11;
+        assert_eq!(binding_username(&indication), None, "indication cannot route as a check");
+        assert_eq!(ice.answer(&request(b"local:other", key), from), None, "latched username required");
+        let mut late = new_binding(&transaction, Class::Request, 64);
+        append_attribute(&mut late, attr::MESSAGE_INTEGRITY, &[0; 20]);
+        append_attribute(&mut late, attr::USERNAME, b"local:late");
+        assert_eq!(binding_username(&late), None, "unsigned username ignored");
+        let ice = IceLite { remote_ufrag: None, ..ice };
+        for name in ["first", "second", ""] {
+            let check = binding_request(&transaction, &format!("local:{name}"), &ice.local_pwd, false);
+            assert_eq!(ice.answer(&check, from).unwrap().remote_ufrag, name.as_bytes());
+        }
+        assert!(ice.answer(&request(b"local", ice.local_pwd.as_bytes()), from).is_none(), "colon required");
     }
 }
