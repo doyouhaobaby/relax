@@ -138,6 +138,10 @@ pub trait HttpStream: Read + Write + Send + 'static {
     fn peer_addr(&self) -> std::io::Result<SocketAddr>;
     fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
     fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
+    /// Ends the response: no more bytes follow (TLS: close_notify first). The read side stays open.
+    fn finish_write(&mut self);
+    /// Reads transport bytes to throw away (TLS: ciphertext, not decrypted).
+    fn discard(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
     fn close(&mut self);
     fn into_tcp(self) -> Result<TcpStream, Self> where Self: Sized;
 }
@@ -150,6 +154,8 @@ impl HttpStream for TcpStream {
     fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         TcpStream::set_write_timeout(self, timeout)
     }
+    fn finish_write(&mut self) { let _ = self.shutdown(Shutdown::Write); }
+    fn discard(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { Read::read(self, buf) }
     fn close(&mut self) { let _ = self.shutdown(Shutdown::Both); }
     fn into_tcp(self) -> Result<TcpStream, Self> { Ok(self) }
 }
@@ -163,6 +169,8 @@ impl HttpStream for crate::tls::TlsStream {
     fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         Self::set_write_timeout(self, timeout)
     }
+    fn finish_write(&mut self) { Self::finish_write(self); }
+    fn discard(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { Self::discard(self, buf) }
     fn close(&mut self) { self.shutdown(); }
     fn into_tcp(self) -> Result<TcpStream, Self> { Err(self) }
 }
@@ -602,7 +610,7 @@ impl HttpConnection {
             .and_then(|allowed_methods| allowed_methods(&headers.path));
         if let Some(allow) = allow {
             if !allow.split(',').any(|method| method.trim() == headers.verb) {
-                return http_method_not_allowed_out(tcp_stream, allow);
+                return http_error_out_until(tcp_stream, 405, Some(allow), deadline);
             }
         } else if self.server.allowed_methods.is_none() && !matches!(
             headers.verb.as_str(),
@@ -726,7 +734,7 @@ fn handle_post<S: HttpStream>(
             Ok(PostAdmission::ReadThen(guard)) => read_then = Some(guard),
             Ok(PostAdmission::Respond(response)) => {
                 write_response(&mut tcp_stream, response, false, deadline, is_static);
-                tcp_stream.close();
+                close_after_response(tcp_stream, deadline);
                 return;
             }
             Err(_) => return http_error_out_until(tcp_stream, 503, None, deadline),
@@ -1201,6 +1209,15 @@ mod tests {
             check_ok_response(&mut post, response);
         }
 
+        {
+            let mut post = connect();
+            post.write_all(b"POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\n\r\n").unwrap();
+            post.write_all(&[0u8; 64]).expect("TLS client can send the oversized body after its headers");
+            let mut reply = String::new();
+            post.read_to_string(&mut reply).expect("TLS client reads the early response to a clean EOF");
+            assert!(reply.starts_with("HTTP/1.1 413 Content Too Large\r\n"), "TLS client receives the 413: {reply}");
+        }
+
         let mut plain = TcpStream::connect(address).unwrap();
         plain.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
         let _ = plain.shutdown(Shutdown::Write);
@@ -1211,7 +1228,7 @@ mod tests {
         let mut reply = String::new();
         upgrade.read_to_string(&mut reply).unwrap();
         assert!(reply.starts_with("HTTP/1.1 501 Not Implemented\r\n"), "TLS WebSocket upgrade should get 501: {reply}");
-        assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)), "neither rejected connection reached dispatch");
+        assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)), "rejected connections never reached dispatch");
         server.stop();
         server.join().unwrap();
     }

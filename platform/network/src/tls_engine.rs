@@ -197,6 +197,7 @@ pub(crate) struct SocketPump {
     sent: usize,
     control_pending: bool,
     shut_down: bool,
+    write_finished: bool,
 }
 
 #[cfg(windows)]
@@ -251,7 +252,7 @@ impl SocketPump {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"));
         }
         let previous_read_timeout = deadline.map(|_| tcp.read_timeout()).transpose()?;
-        let mut pump = Self { tcp, engine, output: Vec::new(), sent: 0, control_pending: false, shut_down: false };
+        let mut pump = Self { tcp, engine, output: Vec::new(), sent: 0, control_pending: false, shut_down: false, write_finished: false };
         loop {
             pump.flush()?;
             if pump.engine.handshake_done() {
@@ -281,11 +282,22 @@ impl SocketPump {
         if self.engine.closed || self.engine.error.is_some() { ready.max(1) } else { ready }
     }
 
+    /// Ends our side: close_notify, then the socket's write half. Reading stays possible.
+    pub(crate) fn finish_write(&mut self) {
+        if self.shut_down || self.write_finished { return; }
+        self.write_finished = true;
+        self.engine.native.close();
+        let _ = self.flush();
+        let _ = self.tcp.shutdown(Shutdown::Write);
+    }
+
     pub(crate) fn shutdown(&mut self) {
         if self.shut_down { return; }
         self.shut_down = true;
-        self.engine.native.close();
-        let _ = self.flush();
+        if !self.write_finished {
+            self.engine.native.close();
+            let _ = self.flush();
+        }
         let _ = self.tcp.shutdown(Shutdown::Both);
     }
 

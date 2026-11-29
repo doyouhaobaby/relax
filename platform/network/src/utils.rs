@@ -56,8 +56,10 @@ fn status_reason(code: u16) -> &'static str {
     }
 }
 
-pub fn http_error_out<S: HttpStream>(tcp_stream: S, code: u16) {
-    http_error_out_until(tcp_stream, code, None, Instant::now() + HTTP_ERROR_WRITE_TIMEOUT);
+/// Runs on the accept thread, which must return to accepting peers without draining input.
+pub fn http_error_out<S: HttpStream>(mut tcp_stream: S, code: u16) {
+    write_http_error(&mut tcp_stream, code, None, Instant::now() + HTTP_ERROR_WRITE_TIMEOUT);
+    tcp_stream.close();
 }
 
 /// Writes the HTTP error and closes the connection. The write gets at least five
@@ -68,17 +70,48 @@ pub fn http_error_out_until<S: HttpStream>(
     allow: Option<&str>,
     deadline: Instant,
 ) {
+    let write_deadline = deadline.max(Instant::now() + HTTP_ERROR_WRITE_TIMEOUT);
+    if write_http_error(&mut tcp_stream, code, allow, write_deadline) {
+        close_after_response(tcp_stream, deadline);
+    } else {
+        tcp_stream.close();
+    }
+}
+
+fn write_http_error<S: HttpStream>(
+    tcp_stream: &mut S,
+    code: u16,
+    allow: Option<&str>,
+    write_deadline: Instant,
+) -> bool {
     let allow = allow.map(|value| format!("Allow: {value}\r\n")).unwrap_or_default();
     write_bytes_to_tcp_stream_until(
-        &mut tcp_stream,
+        tcp_stream,
         format!(
             "HTTP/1.1 {code} {}\r\n{LOW_LEVEL_SECURITY_HEADERS}{allow}Content-Length: 0\r\nConnection: close\r\n\r\n",
             status_reason(code)
         )
         .as_bytes(),
-        deadline.max(Instant::now() + HTTP_ERROR_WRITE_TIMEOUT),
-    );
-    tcp_stream.close();
+        write_deadline,
+    )
+}
+
+/// Closes after a response when request bytes may still be unread or on their way. Closing at once
+/// makes the kernel answer those bytes with a reset, which can cost the peer the response.
+/// Ends the response, then discards input until the peer's EOF, a read error or `deadline`.
+pub fn close_after_response<S: HttpStream>(mut stream: S, deadline: Instant) {
+    stream.finish_write();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let Some(wait) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+        else { break };
+        if stream.set_read_timeout(Some(wait)).is_err() { break }
+        match stream.discard(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    stream.close();
 }
 
 pub fn write_bytes_to_tcp_stream_until<S: HttpStream>(
@@ -104,15 +137,6 @@ pub fn write_bytes_to_tcp_stream_until<S: HttpStream>(
         }
     }
     true
-}
-
-pub fn http_method_not_allowed_out<S: HttpStream>(tcp_stream: S, allow: &str) {
-    http_error_out_until(
-        tcp_stream,
-        405,
-        Some(allow),
-        Instant::now() + HTTP_ERROR_WRITE_TIMEOUT,
-    );
 }
 
 pub fn split_header_line<'a>(inp: &'a str, what: &str) -> Option<&'a str> {
@@ -369,9 +393,12 @@ impl HttpServerHeaders {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_url_path, HttpHeadError, HttpServerHeaders, MAX_HEAD_BYTES, MAX_HEADER_FIELDS};
-    use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
+    use super::{
+        close_after_response, http_error_out_until, parse_url_path, HttpHeadError, HttpServerHeaders,
+        MAX_HEAD_BYTES, MAX_HEADER_FIELDS,
+    };
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
     use std::time::{Duration, Instant};
 
     fn parse_head(
@@ -391,6 +418,45 @@ mod tests {
         );
         client.join().unwrap();
         result
+    }
+
+    #[test]
+    fn early_error_close_delivers_the_response_and_ends_at_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let worker = std::thread::spawn(move || {
+            http_error_out_until(server, 413, None, Instant::now() + Duration::from_secs(10));
+        });
+
+        let chunk = [0u8; 64 * 1024];
+        client.write_all(&chunk).expect("request bytes the server never reads");
+        let mut response = Vec::new();
+        client.read_to_end(&mut response)
+            .expect("the response and a clean EOF reach a client with unread bytes on the server");
+        assert!(response.starts_with(b"HTTP/1.1 413 Content Too Large\r\n"), "client receives the 413 response");
+        for _ in 0..256 {
+            client.write_all(&chunk)
+                .expect("a peer that keeps sending after the response is drained, not reset");
+        }
+        client.shutdown(Shutdown::Write).expect("client can half-close after sending");
+        let additional = client.read_to_end(&mut response).expect("client still reads a clean EOF after half-close");
+        assert_eq!(additional, 0, "no more response bytes follow the first EOF");
+        worker.join().expect("server finishes after the client's EOF");
+
+        let mut idle_client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            close_after_response(server, Instant::now() + Duration::from_millis(50));
+            done.send(()).unwrap();
+        });
+        finished.recv_timeout(Duration::from_secs(5))
+            .expect("the deadline ends the drain while the peer is still open");
+        let mut bytes = Vec::new();
+        idle_client.read_to_end(&mut bytes).expect("the idle peer reads a clean EOF");
+        assert!(bytes.is_empty(), "the idle peer receives no bytes during close");
+        worker.join().expect("server finishes with the idle peer still open");
     }
 
     #[test]

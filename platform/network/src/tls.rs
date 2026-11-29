@@ -1249,6 +1249,14 @@ impl TlsStream {
         self.inner.buffered()
     }
 
+    pub fn finish_write(&mut self) {
+        self.inner.finish_write();
+    }
+
+    pub fn discard(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.tcp().read(buf)
+    }
+
     pub fn shutdown(&mut self) {
         self.inner.shutdown();
     }
@@ -1340,7 +1348,7 @@ mod platform {
             } else { None };
             let session = self.0.accept(&tcp)?;
             if let Some(timeout) = previous { tcp.set_read_timeout(timeout)?; }
-            Ok(ServerStream { tcp, session, plain: Vec::new(), at: 0, eof: false })
+            Ok(ServerStream { tcp, session, plain: Vec::new(), at: 0, eof: false, write_finished: false })
         }
     }
     pub struct ServerStream {
@@ -1350,6 +1358,7 @@ mod platform {
         plain: Vec<u8>,
         at: usize,
         eof: bool,
+        write_finished: bool,
     }
     impl ServerStream {
         pub fn tcp(&self) -> &TcpStream {
@@ -1359,9 +1368,19 @@ mod platform {
         pub fn buffered(&self) -> usize {
             self.plain.len().saturating_sub(self.at)
         }
-        pub fn shutdown(&mut self) {
+        pub fn finish_write(&mut self) {
+            if self.write_finished { return; }
             let bye = self.session.close();
             let _ = self.tcp.write_all(&bye);
+            let _ = self.tcp.shutdown(std::net::Shutdown::Write);
+            self.write_finished = true;
+        }
+        pub fn shutdown(&mut self) {
+            if !self.write_finished {
+                let bye = self.session.close();
+                let _ = self.tcp.write_all(&bye);
+                self.write_finished = true;
+            }
             let _ = self.tcp.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -1448,6 +1467,7 @@ mod platform {
         pub fn buffered(&self) -> usize {
             0
         }
+        pub fn finish_write(&mut self) {}
         pub fn shutdown(&mut self) {}
     }
     impl io::Read for ServerStream {
