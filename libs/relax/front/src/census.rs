@@ -106,7 +106,7 @@ const BUILTIN_MACROS: &[&str] = &[
 const STD_DERIVES: &[&str] = &["Clone", "Copy", "Debug", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash"];
 const OUR_DERIVES: &[&str] = &[
     "Script", "ScriptHook", "Widget", "WidgetRef", "WidgetSet", "WidgetRegister", "Animator", "SerBin", "DeBin", "SerJson",
-    "DeJson", "SerRon", "DeRon", "DefaultNone", "LiveRegisterWidget",
+    "DeJson", "SerRon", "DeRon", "LiveRegisterWidget",
 ];
 
 const KNOWN_ATTRS: &[&str] = &[
