@@ -292,6 +292,11 @@ impl Net {
         self.nats[nat.0].by_port.clear();
     }
 
+    /// Changes how the NAT allocates ports for new mappings.
+    pub fn set_ports(&mut self, nat: NatId, ports: PortAlloc) {
+        self.nats[nat.0].config.ports = ports;
+    }
+
     /// This NAT's outside address, which may be private when it sits behind another NAT.
     pub fn nat_public(&self, nat: NatId) -> Ipv4Addr {
         self.nats[nat.0].outside
