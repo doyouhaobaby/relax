@@ -784,6 +784,10 @@ extern "C" {
     pub static kVTCompressionPropertyKey_DataRateLimits: CFStringRef;
     /// macOS 12+: a CFNumber: the highest frame QP; the encoder drops pictures rather than exceed it.
     pub static kVTCompressionPropertyKey_MaxAllowedFrameQP: CFStringRef;
+    /// A CFBoolean indicating support for per-frame base QP requests.
+    pub static kVTCompressionPropertyKey_SupportsBaseFrameQP: CFStringRef;
+    /// A CFNumber requesting the base QP for this picture.
+    pub static kVTEncodeFrameOptionKey_BaseFrameQP: CFStringRef;
     /// The dictionary of codec atoms hung off a format description, keyed by
     /// atom name (`hvcC` for HEVC).
     pub static kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: CFStringRef;
