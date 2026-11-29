@@ -1060,3 +1060,21 @@ fn a_constants_native_steps_follow_the_interpreters() {
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
 }
+
+/// rustc_lint/src/map_unit_fn.rs checks `StmtKind::Semi` in `check_stmt`. Upstream solidcore's
+/// `prism/sheet.rs` collects the mapped values, including inside another map. `unused_must_use`
+/// is allowed on the discarded case so that the list is this lint's alone, as rustc gives it.
+#[test]
+fn map_unit_fn_warns_only_on_a_discarded_map_statement() {
+    let Some(warnings) = warnings_in_child("check_lint_tests::map_unit_fn_warns_only_on_a_discarded_map_statement") else {
+        return check_package(r#"pub fn collected(x: &[u32]) -> usize { x.iter().map(|_| ()).collect::<Vec<_>>().len() }
+pub fn bound(x: &[u32]) -> Vec<()> { let v = x.iter().map(|_| ()).collect::<Vec<_>>(); v }
+pub fn nested(x: &[Vec<u32>]) -> Vec<Vec<()>> { x.iter().map(|h| h.iter().map(|_| ()).collect::<Vec<_>>()).collect() }
+#[allow(unused_must_use)]
+pub fn discarded(x: &[u32]) { x.iter().map(|_| ()); }
+"#, &[]);
+    };
+    assert_eq!(warnings, [
+        "`Iterator::map` call that discard the iterator's values [map_unit_fn]",
+    ]);
+}
