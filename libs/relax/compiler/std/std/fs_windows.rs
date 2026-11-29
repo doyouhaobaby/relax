@@ -1373,8 +1373,15 @@ impl DirBuilder {
         self.recursive = recursive;
         self
     }
+    /// In a virtual folder: in the edits folder, as fs_unix.rs's.
     pub fn create<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
         let path = path.as_ref();
+        if let Some(Ok(disk)) = vfs::edit_target(path, vfs::Edit::Dir) {
+            return DirBuilder { recursive: true }.create_on_disk(&disk);
+        }
+        self.create_on_disk(path)
+    }
+    fn create_on_disk(&self, path: &Path) -> io::Result<()> {
         if self.recursive {
             self.create_dir_all(path)
         } else {
@@ -1646,18 +1653,12 @@ pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<u64> {
     Ok(size as u64)
 }
 
+/// In a virtual folder: in the edits folder ([`DirBuilder::create`]).
 pub fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    // in a virtual folder: in the edits folder (without one, the disk as before)
-    if let Some(Ok(disk)) = vfs::edit_target(path.as_ref(), vfs::Edit::Dir) {
-        return DirBuilder::new().recursive(true).create(&disk);
-    }
     DirBuilder::new().create(path.as_ref())
 }
 
 pub fn create_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    if let Some(Ok(disk)) = vfs::edit_target(path.as_ref(), vfs::Edit::Dir) {
-        return DirBuilder::new().recursive(true).create(&disk);
-    }
     DirBuilder::new().recursive(true).create(path.as_ref())
 }
 

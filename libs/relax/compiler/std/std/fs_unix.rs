@@ -968,8 +968,19 @@ impl DirBuilder {
     pub(crate) fn set_mode(&mut self, mode: u32) {
         self.mode = mode;
     }
+    /// In a virtual folder the folder is made in the edits folder, with every folder above it
+    /// it needs there; without one, the disk as before. A virtual folder is on no disk: a mkdir(2)
+    /// of the path as given made the overlay's virtual root on the box's disk (Town's confine
+    /// made `local/screencap` there at its start with a DirBuilder of mode 0o700), and the box
+    /// refused every other overlay lease while it stood (11-28).
     pub fn create<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
         let path = path.as_ref();
+        if let Some(Ok(disk)) = vfs::edit_target(path, vfs::Edit::Dir) {
+            return DirBuilder { mode: self.mode, recursive: true }.create_on_disk(&disk);
+        }
+        self.create_on_disk(path)
+    }
+    fn create_on_disk(&self, path: &Path) -> io::Result<()> {
         if self.recursive {
             self.create_dir_all(path)
         } else {
@@ -1164,18 +1175,12 @@ pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<u64> {
     io::copy(&mut reader, &mut writer)
 }
 
+/// In a virtual folder: in the edits folder ([`DirBuilder::create`]).
 pub fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    // in a virtual folder: in the edits folder (without one, the disk as before)
-    if let Some(Ok(disk)) = vfs::edit_target(path.as_ref(), vfs::Edit::Dir) {
-        return DirBuilder::new().recursive(true).create(&disk);
-    }
     DirBuilder::new().create(path.as_ref())
 }
 
 pub fn create_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    if let Some(Ok(disk)) = vfs::edit_target(path.as_ref(), vfs::Edit::Dir) {
-        return DirBuilder::new().recursive(true).create(&disk);
-    }
     DirBuilder::new().recursive(true).create(path.as_ref())
 }
 
