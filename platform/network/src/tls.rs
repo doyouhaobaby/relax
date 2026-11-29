@@ -919,7 +919,9 @@ impl CertifiedKey {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                check_private_mode(file.metadata()?.permissions().mode())?;
+                let service_credential = std::env::var_os("CREDENTIALS_DIRECTORY")
+                    .is_some_and(|dir| is_service_credential(key_path, Path::new(&dir)));
+                check_key_mode(file.metadata()?.permissions().mode(), service_credential)?;
             }
             let mut pem = SecretBytes(Vec::new());
             file.read_to_end(&mut pem.0)?;
@@ -1143,6 +1145,23 @@ fn check_private_mode(mode: u32) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("is readable by others (mode {:o}); chmod 600 it", mode & 0o777)))
     } else {
         Ok(())
+    }
+}
+
+/// The key is one the service manager handed this unit: a file directly in
+/// its credentials directory. Access there is the manager's, by ACL, so the
+/// group bits show the ACL's mask and not a group that can read the key.
+#[cfg(unix)]
+fn is_service_credential(key_path: &Path, credentials_dir: &Path) -> bool {
+    credentials_dir.is_absolute() && key_path.parent() == Some(credentials_dir)
+}
+
+#[cfg(unix)]
+fn check_key_mode(mode: u32, service_credential: bool) -> io::Result<()> {
+    if service_credential && mode & 0o007 == 0 {
+        Ok(())
+    } else {
+        check_private_mode(mode)
     }
 }
 
@@ -1571,6 +1590,32 @@ mod server_tests {
             assert_eq!(fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o644, "load never changes permissions");
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_credentials_pass_the_key_check() {
+        for mode in [0o600, 0o400] {
+            assert!(check_key_mode(mode, false).is_ok(), "accept owner-only key mode {mode:04o}");
+        }
+        for mode in [0o440, 0o640, 0o604] {
+            assert!(check_key_mode(mode, false).is_err(), "refuse ordinary key mode {mode:04o} with group or other access");
+        }
+        for mode in [0o440, 0o400] {
+            assert!(check_key_mode(mode, true).is_ok(), "accept service credential mode {mode:04o}");
+        }
+        for mode in [0o444, 0o644] {
+            assert!(check_key_mode(mode, true).is_err(), "refuse world-readable service credential mode {mode:04o}");
+        }
+
+        let dir = Path::new("/run/credentials/u.service");
+        let key = dir.join("key");
+        assert!(is_service_credential(&key, dir), "recognize a key directly in the credentials directory");
+        assert!(is_service_credential(&key, Path::new("/run/credentials/u.service/")), "allow a trailing slash on the directory");
+        assert!(!is_service_credential(&dir.join("sub/key"), dir), "exclude nested keys");
+        assert!(!is_service_credential(Path::new("/srv/site/tls/key"), dir), "exclude keys outside the credentials directory");
+        assert!(!is_service_credential(dir, dir), "exclude the credentials directory itself");
+        assert!(!is_service_credential(Path::new("creds/key"), Path::new("creds")), "require an absolute credentials directory");
     }
 
     #[test]
