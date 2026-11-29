@@ -355,6 +355,33 @@ impl Punch {
         }
     }
 
+    /// Stops probing `addr`, a target the caller added and no longer vouches for. The open path's
+    /// peer stays: it proved itself with an ack.
+    pub fn remove(&mut self, addr: SocketAddr) {
+        if self.peer() == Some(addr) {
+            return;
+        }
+        self.targets.retain(|a| *a != addr);
+        self.shared.retain(|a| *a != addr);
+        self.learned.retain(|a| *a != addr);
+        if self.preferred == Some(addr) {
+            self.preferred = None;
+        }
+        if self.held == Some(addr) {
+            self.held = None;
+            self.first_heard = None;
+        }
+    }
+
+    /// A punch still looking starts its burst again now: the caller has news of where the peer
+    /// may be. An open path is left as it is.
+    pub fn hurry(&mut self, now: u64) {
+        if !matches!(self.state, State::Open { .. }) {
+            self.burst_from = now;
+            self.next_probe_at = now;
+        }
+    }
+
     /// Probes `addr` alongside the other targets and gives it priority when choosing a path.
     pub fn prefer(&mut self, addr: SocketAddr) {
         self.add(addr, Turn::Every);
@@ -399,10 +426,11 @@ impl Punch {
     /// hears it within a round trip. A punch still looking probes every target at once, at the
     /// burst pace. It selects nothing: only a verified ack, or the channel on top, moves a path.
     pub fn local_changed(&mut self, now: u64) {
-        self.burst_from = now;
-        self.next_probe_at = now;
         if let State::Open { .. } = self.state {
+            self.burst_from = now;
             self.hurry = Some(now);
+        } else {
+            self.hurry(now);
         }
     }
 
@@ -1132,6 +1160,37 @@ mod tests {
         assert_eq!(punch.next_wake(), last + 2_000, "an ack brings the next probe at once");
         assert_eq!(punch.poll(last + 2_000).0.len(), 2, "to both targets");
         assert_eq!(punch.next_wake(), last + 2_100, "and the fast pace is back");
+    }
+
+    #[test]
+    fn a_vouched_target_is_probed_every_tick_until_removed_and_a_hurry_restarts_the_burst() {
+        let peer: SocketAddr = "198.51.100.23:51820".parse().unwrap();
+        let claimed: SocketAddr = "203.0.113.40:41000".parse().unwrap();
+        let mut punch = Punch::new(Config::new([1; 8], KEY).idle(10_000, 17_000), peer, [9; 8], 0);
+        punch.add(claimed, Turn::Every);
+        let mut at = 0;
+        while at < 12_000 { punch.poll(at); at = punch.next_wake().max(at + 1); }
+        let (sent, _) = punch.poll(at);
+        assert_eq!(sent.iter().map(|(to, _)| *to).collect::<Vec<_>>(), [peer, claimed], "a vouched target gets every tick");
+        assert_eq!(punch.next_wake(), at + 17_000, "at the idle pace");
+        let at = at + 1;
+        punch.hurry(at);
+        assert_eq!(punch.next_wake(), at, "a hurry probes at once");
+        punch.poll(at);
+        assert_eq!(punch.next_wake(), at + 100, "and restarts the burst");
+        punch.remove(claimed);
+        assert!(!punch.knows(claimed), "a removed target is forgotten");
+        let (sent, _) = punch.poll(at + 100);
+        assert_eq!(sent.iter().map(|(to, _)| *to).collect::<Vec<_>>(), [peer], "and no longer probed");
+        // The open path's peer stays, whoever stops vouching for it.
+        punch.add(claimed, Turn::Every);
+        punch.handle(claimed, &ack(&KEY, &[1; 8], &[9; 8], &[7; 8]), at + 200);
+        assert_eq!(punch.peer(), Some(claimed), "the claimed address answered and was selected");
+        punch.remove(claimed);
+        assert_eq!(punch.peer(), Some(claimed), "removing the open path's peer leaves it");
+        let open = punch.next_wake();
+        punch.hurry(open);
+        assert_eq!(punch.next_wake(), open, "a hurry leaves an open path's pace alone");
     }
 
     #[test]
