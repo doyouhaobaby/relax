@@ -620,6 +620,50 @@ pub struct AppCheck {
     scope: Vec<u32>,
 }
 
+const APP_CHECK_PARTS: usize = 8;
+
+impl AppCheck {
+    /// Consecutive groups of crates, weighted by their uncached bodies and item definitions.
+    fn into_parts(self, crates: &[u32], front: &jit::FrontShared) -> Vec<(usize, AppCheck)> {
+        let (work, owner_crates) = {
+            let read = jit::front_read("app check parts");
+            let prog = read.of(front).0;
+            let mut work = vec![0usize; prog.crates.len()];
+            for &k in crates { work[k as usize] = 1; }
+            if !self.items.is_empty() {
+                for def in &prog.defs {
+                    if self.items.contains_key(&def.krate) { work[def.krate as usize] += 1; }
+                }
+            }
+            let owner_crates: Vec<_> = self.owners.iter().map(|&d| prog.def(d).krate).collect();
+            for &k in &owner_crates { work[k as usize] += 1; }
+            (work, owner_crates)
+        };
+        let target = work.iter().sum::<usize>().div_ceil(APP_CHECK_PARTS);
+        let mut parts = Vec::new();
+        let mut part_of = vec![0; work.len()];
+        let mut weight = 0;
+        for &k in crates {
+            if parts.is_empty() || weight >= target {
+                parts.push((0, AppCheck {
+                    t0: self.t0, todo: Vec::new(), keys: Vec::new(), owners: Vec::new(),
+                    audited: Vec::new(), items: HashMap::new(), scope: self.scope.clone(),
+                }));
+                weight = 0;
+            }
+            let i = parts.len() - 1;
+            parts[i].0 += 1;
+            part_of[k as usize] = i;
+            weight += work[k as usize];
+        }
+        for k in self.todo { parts[part_of[k as usize]].1.todo.push(k); }
+        for (k, key) in self.keys { parts[part_of[k as usize]].1.keys.push((k, key)); }
+        for (d, k) in self.owners.into_iter().zip(owner_crates) { parts[part_of[k as usize]].1.owners.push(d); }
+        for (k, item) in self.items { parts[part_of[k as usize]].1.items.insert(k, item); }
+        parts
+    }
+}
+
 /// The app check's lookups and loads (the cache is read here: before main, on the boot thread).
 /// Returns None when both selections are clean. Fingerprint hits need no interface inputs
 /// or file digests. On a miss both lookups share the dependency closure and skipped text.
@@ -718,6 +762,7 @@ enum CheckMode { Typeck, Errors }
 struct PreparedErrors {
     errors: Vec<(u32, String)>,
     cpu_ns: u64,
+    cut: Option<(usize, usize)>,
 }
 impl PreparedErrors {
     fn strings(self) -> Vec<String> { self.errors.into_iter().map(|(_, e)| e).collect() }
@@ -741,6 +786,10 @@ struct BodyCheck {
     item_diagnostics: relax_session::sync::Mutex<Vec<(u32, String)>>,
 }
 impl BodyCheck {
+    fn stopped(&self) -> bool {
+        crate::run_threads::run_ending() || (!self.strict && APP_CHECK_CUT.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     fn check(&self, d: crate::program::DefId, kind: CheckKind) -> Option<Vec<String>> {
         struct Cpu<'a>(&'a std::sync::atomic::AtomicU64, u64);
         impl Drop for Cpu<'_> {
@@ -759,7 +808,7 @@ impl BodyCheck {
         let uu = unsafe { &*(self.upn as *const Unit) };
         let mut tries = 0;
         loop {
-            if crate::run_threads::run_ending() { return None; }
+            if self.stopped() { return None; }
             let r = beside.then(|| jit::front_read("app check"));
             let (prog, tcx) = r.as_ref().map_or((&uu.prog, &uu.tcx), |r| r.of(&self.front));
             if !strict && tries >= 100 {
@@ -833,21 +882,58 @@ impl BodyCheck {
 /// Checks the prepared bodies and, for the app, its definitions. Beside a running program each
 /// job holds a front read, yields to writers and retries. Test dependencies use the body error pipeline.
 fn check_prepared(up: *mut Unit, p: AppCheck, beside: Option<&crate::options::RuntimeOptions>, mode: CheckMode) -> PreparedErrors {
-    let AppCheck { t0, todo, mut keys, owners, audited, mut items, scope } = p;
+    use std::sync::atomic::Ordering::Relaxed;
+    let t0 = p.t0;
     let strict = mode == CheckMode::Errors;
-    let front = unsafe { (*up).front.clone() };
     let mut audit = audit_dir().map(CheckAudit::new);
     let ctx = std::sync::Arc::new(BodyCheck {
-        upn: up as usize, front: front.clone(), strict, beside: beside.is_some(), cpu: std::sync::atomic::AtomicU64::new(0),
+        upn: up as usize, front: unsafe { (*up).front.clone() }, strict, beside: beside.is_some(), cpu: std::sync::atomic::AtomicU64::new(0),
         audit_reads: audit.as_ref().map(|a| a.reads.clone()),
         item_diagnostics: relax_session::sync::Mutex::new(Vec::new()),
     });
+    let mut crates = p.todo.clone();
+    crates.extend(p.items.keys().copied());
+    crates.sort_unstable();
+    crates.dedup();
+    let all = crates.len();
+    let parts = if beside.is_some() && !strict && audit.is_none() && all > 1 && !ctx.stopped() {
+        p.into_parts(&crates, &ctx.front)
+    } else { vec![(all, p)] };
+    let mut done = 0;
+    let mut result = PreparedErrors { errors: Vec::new(), cpu_ns: 0, cut: None };
+    for (count, p) in parts {
+        let part = if ctx.stopped() { None } else { check_part(p, &ctx, beside, &mut audit) };
+        let Some((errors, cpu_ns)) = part else {
+            if !strict && APP_CHECK_CUT.load(std::sync::atomic::Ordering::Acquire) {
+                result.cut = Some((done, all));
+                break;
+            }
+            // A restart discards the errors of this run. Completed parts have already stored their keys.
+            return PreparedErrors { errors: Vec::new(), cpu_ns: 0, cut: None };
+        };
+        result.errors.extend(errors);
+        result.cpu_ns += cpu_ns;
+        done += count;
+        #[cfg(test)]
+        if !strict && done >= CUT_AFTER.load(Relaxed) { APP_CHECK_CUT.store(true, std::sync::atomic::Ordering::Release); }
+    }
+    if !strict { RUN_CHECK[2].store(jit::wall_ns() - t0, Relaxed); }
+    result.errors.sort_by_cached_key(|(_, e)| error_position(e));
+    result.errors.dedup();
+    if result.errors.iter().any(|(_, e)| !is_follow_on(e)) { result.errors.retain(|(_, e)| !is_follow_on(e)); }
+    result
+}
+
+/// A stopped part leaves its verdict keys for the next run to check.
+fn check_part(p: AppCheck, ctx: &std::sync::Arc<BodyCheck>, beside: Option<&crate::options::RuntimeOptions>, audit: &mut Option<CheckAudit>) -> Option<(Vec<(u32, String)>, u64)> {
+    let AppCheck { todo, mut keys, owners, audited, mut items, scope, .. } = p;
+    let up = ctx.upn as *mut Unit;
+    let front = ctx.front.clone();
+    let strict = ctx.strict;
     let check_all = |defs: Vec<DefId>, kind: CheckKind| -> Vec<Option<Vec<String>>> {
         if defs.is_empty() { return Vec::new(); }
-        if beside.is_some() { queued_map(&ctx, defs, kind) } else { par_map(&defs, jobs(), |&d| ctx.check(d, kind)) }
+        if beside.is_some() { queued_map(ctx, defs, kind) } else { par_map(&defs, jobs(), |&d| ctx.check(d, kind)) }
     };
-    // A run's end stops the check: what it did not reach has no verdict, and no error.
-    let run_ended = || PreparedErrors { errors: Vec::new(), cpu_ns: 0 };
     let skipped_left = || {
         let r = beside.map(|_| jit::front_read("app check skipped"));
         !r.as_ref().map_or(unsafe { &(*up).prog }, |r| r.of(&front).0).skipped_files.is_empty()
@@ -861,17 +947,17 @@ fn check_prepared(up: *mut Unit, p: AppCheck, beside: Option<&crate::options::Ru
         checked
     };
     let mut item_errors = Vec::new();
-    if mode == CheckMode::Typeck && !items.is_empty() {
+    if !strict && !items.is_empty() {
         let mut defs: Vec<(u32, DefId)> = {
             let r = beside.map(|_| jit::front_read("app check item defs"));
             let prog = r.as_ref().map_or(unsafe { &(*up).prog }, |r| r.of(&front).0);
             prog.defs.iter().enumerate().filter(|(_, def)| items.contains_key(&def.krate))
                 .map(|(d, def)| (def.krate, DefId(d as u32))).collect()
         };
-        RUN_CHECK[7].store(defs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        RUN_CHECK[7].fetch_add(defs.len() as u64, std::sync::atomic::Ordering::Relaxed);
         for kind in [CheckKind::Items, CheckKind::Wf] {
             let mut parts = check_all(defs.iter().map(|&(_, d)| d).collect(), kind);
-            if crate::run_threads::run_ending() { return run_ended(); }
+            if ctx.stopped() { return None; }
             let again: Vec<_> = parts.iter().enumerate().filter(|(_, p)| p.as_ref().is_some_and(|e| !e.is_empty())).map(|(i, _)| i).collect();
             if !again.is_empty() && skipped_left() {
                 unsafe { jit::load_all_skipped(up) };
@@ -891,7 +977,7 @@ fn check_prepared(up: *mut Unit, p: AppCheck, beside: Option<&crate::options::Ru
             }
             if kind == CheckKind::Items { defs.retain(|(k, _)| items.contains_key(k)); }
         }
-        if crate::run_threads::run_ending() { return run_ended(); }
+        if ctx.stopped() { return None; }
     }
     // Impl soundness once per crate, in parallel before its bodies. Dependencies are checked
     // regardless of the app-only scope used by the ordinary run's checker.
@@ -919,7 +1005,7 @@ fn check_prepared(up: *mut Unit, p: AppCheck, beside: Option<&crate::options::Ru
     }
     let mut bodies: Vec<_> = owners.iter().zip(check_all(owners.clone(), CheckKind::Body))
         .filter_map(|(&d, e)| e.filter(|e| !e.is_empty()).map(|e| (d, e))).collect();
-    if crate::run_threads::run_ending() { return run_ended(); }
+    if ctx.stopped() { return None; }
     if (!bodies.is_empty() || !failed.is_empty()) && skipped_left() {
         unsafe { jit::load_all_skipped(up) };
         let again: Vec<_> = bodies.iter().map(|f| f.0).collect();
@@ -930,13 +1016,13 @@ fn check_prepared(up: *mut Unit, p: AppCheck, beside: Option<&crate::options::Ru
             .filter_map(|(&d, e)| e.filter(|e| !e.is_empty()).map(|e| (d, e))).collect();
     }
     failed.extend(bodies);
-    if crate::run_threads::run_ending() { return run_ended(); }
+    if ctx.stopped() { return None; }
     // The crate-level checks (crate_level_errors, a check's own): no def's check makes them, and
     // what they find, rustc refuses. The crates whose items or bodies are checked here: an edit
     // to a body can bring what they look for (an attribute, a nested item). After the bodies: a
     // run parses a file's skipped bodies on their first need, and the gated syntax in them is
     // known once they are parsed.
-    if mode == CheckMode::Typeck && !checked.is_empty() {
+    if !strict && !checked.is_empty() {
         let mut st = StepTimes::new("app check crate level");
         let root = crate::layout::root_crate();
         let refused = {
@@ -957,7 +1043,7 @@ fn check_prepared(up: *mut Unit, p: AppCheck, beside: Option<&crate::options::Ru
             keys.retain(|&(k, _)| !checked[k as usize]);
             item_errors.extend(refused.into_iter().map(|e| (root, e)));
         }
-        if crate::run_threads::run_ending() { return run_ended(); }
+        if ctx.stopped() { return None; }
     }
     let mut errors: Vec<(u32, String)> = {
         let r = beside.map(|_| jit::front_read("app check verdicts"));
@@ -1006,11 +1092,7 @@ fn check_prepared(up: *mut Unit, p: AppCheck, beside: Option<&crate::options::Ru
         let c = unsafe { &mut *c.get() };
         for key in clean { c.record_borrowck(key, crate::borrowck::lazy::StoredVerdict::Clean); }
     }
-    if !strict { RUN_CHECK[2].store(jit::wall_ns() - t0, std::sync::atomic::Ordering::Relaxed); }
-    errors.sort_by_cached_key(|(_, e)| error_position(e));
-    errors.dedup();
-    if errors.iter().any(|(_, e)| !is_follow_on(e)) { errors.retain(|(_, e)| !is_follow_on(e)); }
-    PreparedErrors { errors, cpu_ns: ctx.cpu.load(std::sync::atomic::Ordering::Relaxed) }
+    Some((errors, ctx.cpu.swap(0, std::sync::atomic::Ordering::Relaxed)))
 }
 
 /// A batch of a check beside the running program (the app's own crates, a test's dependencies) on
@@ -1246,7 +1328,7 @@ pub fn start_test_deps(up: *mut Unit, select: impl FnOnce(&crate::program::Progr
         });
         let stored = crates.len() - todo.len();
         let (count, checked) = if todo.is_empty() {
-            (0, PreparedErrors { errors: Vec::new(), cpu_ns: 0 })
+            (0, PreparedErrors { errors: Vec::new(), cpu_ns: 0, cut: None })
         } else {
             unsafe { jit::load_skipped_of(up, &todo) };
             let owners = { let r = jit::front_read("test dependency owners"); body_owners(r.of(&front).0, &todo) };
@@ -1307,7 +1389,7 @@ pub(crate) fn test_dep_errors() -> &'static [String] {
     })
 }
 
-/// At process exit, let the app check finish before choosing the exit code. As for test
+/// At process exit, cut the app check and take its verdict so far. As for test
 /// dependencies, an exit inside an owner request must go on with its own code: the check
 /// can need that owner to finish.
 pub(crate) fn finish_app_check(code: i32) -> i32 {
@@ -1321,9 +1403,12 @@ pub(crate) fn finish_app_check(code: i32) -> i32 {
 }
 
 /// The app check beside the program (start_app_check): 0 none, 1 running, 2 done clean, 3 found
-/// errors.
+/// errors, 4 cut at quit with no errors found.
 static BESIDE: (relax_session::sync::Mutex<u8>, relax_session::sync::Condvar) = (relax_session::sync::Mutex::new(0), relax_session::sync::Condvar::new());
 static APP_CHECK_THREAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static APP_CHECK_CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static CUT_AFTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 #[derive(Clone, Copy)]
 struct Coordinator { tid: u64, final_cpu: Option<u64>, busy: u64, since: Option<u64> }
 const NEW_COORDINATOR: Coordinator = Coordinator { tid: 0, final_cpu: Some(0), busy: 0, since: None };
@@ -1347,6 +1432,11 @@ fn app_check_done(verdict: u8) {
     { let mut c = coordinator(); c.active(false); c.final_cpu = cpu; c.tid = 0; }
     *BESIDE.0.lock().unwrap_or_else(|e| e.into_inner()) = verdict;
     BESIDE.1.notify_all();
+}
+
+fn app_check_cut(done: usize, all: usize, refused: bool) {
+    eprintln!("relax: the app check was cut at quit after {done} of {all} crates; it resumes next run");
+    app_check_done(if refused { 3 } else { 4 });
 }
 
 /// makepad run of an app that presents frames: its app check runs beside main instead of before
@@ -1376,7 +1466,7 @@ pub fn start_app_check(up: *mut Unit, p: AppCheck, runtime: crate::options::Runt
         }
         let _z = crate::zone_alloc::compiler_thread();
         makepad_cpu_budget::set_thread_class(makepad_cpu_budget::BACKGROUND);
-        let errors = {
+        let checked = {
             let _span = crate::inspect::timeline::span("app check");
             struct EarlyCheck;
             impl Drop for EarlyCheck {
@@ -1385,7 +1475,14 @@ pub fn start_app_check(up: *mut Unit, p: AppCheck, runtime: crate::options::Runt
             let _early = EarlyCheck;
             CHECK_EARLY.store(!jit::past_startup_headless(), std::sync::atomic::Ordering::Release);
             check_prepared(upn as *mut Unit, p, Some(&runtime), CheckMode::Typeck)
-        }.strings();
+        };
+        let cut = checked.cut;
+        let errors = checked.strings();
+        if let Some((done, all)) = cut {
+            if !errors.is_empty() { stop(&errors); }
+            app_check_cut(done, all, !errors.is_empty());
+            return;
+        }
         let n = |i: usize| RUN_CHECK[i].load(Relaxed);
         let ms = |ns: u64| ns as f64 / 1e6;
         let present = jit::FIRST_PRESENT_NS.load(std::sync::atomic::Ordering::Acquire);
@@ -1426,11 +1523,12 @@ pub(crate) fn app_check_running() -> bool {
     *BESIDE.0.lock().unwrap_or_else(|e| e.into_inner()) == 1
 }
 
-/// Wait for the verdict at the run's end. True if the check reported errors.
+/// Cut a running check at quit. True if it reported errors in its completed parts.
 fn wait_app_check() -> bool {
     use std::sync::atomic::Ordering::{Relaxed, Release};
     let state = *BESIDE.0.lock().unwrap_or_else(|e| e.into_inner());
     if state != 1 { return state == 3; }
+    APP_CHECK_CUT.store(true, Release);
 
     let (t0, cpu0) = (std::time::Instant::now(), APP_CHECK_CPU.load(Relaxed));
     let clock = *coordinator();
@@ -3207,6 +3305,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&CHECK_WAITED_AT, std::sync::atomic::AtomicU64::new(0));
     reset(&BESIDE, (relax_session::sync::Mutex::new(0), relax_session::sync::Condvar::new()));
     reset(&APP_CHECK_THREAD, std::sync::atomic::AtomicU64::new(0));
+    reset(&APP_CHECK_CUT, std::sync::atomic::AtomicBool::new(false));
     reset(&COORDINATOR, relax_session::sync::Mutex::new(NEW_COORDINATOR));
     reset(&RUN_CHECK, [const { std::sync::atomic::AtomicU64::new(0) }; 8]);
     reset(&APP_CHECK_CPU, std::sync::atomic::AtomicU64::new(0));
@@ -3218,14 +3317,100 @@ mod def_work_tests {
     use super::{def_work, DefWork};
 
     #[test]
-    fn finish_app_check_waits_for_the_verdict_unless_the_exit_holds_the_owner() {
-        use super::{app_check_done, check_waited, finish_app_check, APP_CHECK_THREAD, BESIDE};
+    fn an_app_check_cut_after_two_crates_keeps_their_verdicts_and_the_next_checks_only_the_rest() {
+        use super::{check_prepared, prepare_check, AppCheck, CheckMode, APP_CHECK_CUT, CUT_AFTER};
+        use std::sync::atomic::Ordering::Relaxed;
+        const NAME: &str = "check::def_work_tests::an_app_check_cut_after_two_crates_keeps_their_verdicts_and_the_next_checks_only_the_rest";
+        if std::env::var("RELAX_TEST_CHILD").as_deref() != Ok(NAME) {
+            let dir = std::env::temp_dir().join(format!("relax-app-check-cut-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let output = crate::test_child::output(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--test-threads=1", "--nocapture"]).env("RELAX_TEST_CHILD", NAME)
+                .env("RELAX_APP_CHECK_DIR", &dir).env_remove("RELAX_CHECK_AUDIT"));
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "the child must exercise the cut and both cache lookups\n{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+
+        let dir = std::path::PathBuf::from(std::env::var_os("RELAX_APP_CHECK_DIR").unwrap());
+        std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+        let session = std::sync::Arc::new(crate::Session::default());
+        let mut prog = crate::program::Program::new(&session);
+        let (core, std_deps) = crate::load_std_crates(&session, &mut prog).unwrap();
+        let mut previous = None;
+        let crates = [
+            ("a", "pub fn value() -> bool { true }"),
+            ("b", "pub fn value() -> u32 { a::value() }"),
+            ("c", "pub fn value() -> u32 { b::value() }"),
+        ].map(|(name, src)| {
+            let path = dir.join(format!("{name}.rs"));
+            std::fs::write(&path, src).unwrap();
+            let mut deps = std_deps.clone();
+            deps.extend(previous);
+            let k = prog.load_crate_deferred(name, path.to_str().unwrap(), 2021, crate::program_cfg(&session, &[]), deps).unwrap();
+            prog.crates[k as usize].validate = true;
+            previous = Some((prog.syms.intern(name), k));
+            k
+        });
+        let [a, b, c] = crates;
+        crate::layout::set_root_crate(c);
+        prog.prelude_crate = Some(core);
+        prog.resolve_imports();
+        let mut tcx = crate::tcx::Tcx::new();
+        tcx.collect(&prog);
+        let mut u = crate::jit::Unit::new(prog, tcx, core);
+        let up = &mut *u as *mut crate::jit::Unit;
+        crate::syms::set_unit(up);
+        crate::owner::call(crate::owner::Class::Program, || {
+            let mut cache = crate::cache::Cache::open_in(&u, crate::cache::Mode::ReadOnly, dir.join("store")).unwrap();
+            cache.mode = crate::cache::Mode::On;
+            u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
+        });
+        // The exit records the queued keys before the next boot looks up the same crates.
+        let prepare = || crate::owner::call(crate::owner::Class::Program, || {
+            for (key, verdict) in crate::borrowck::lazy::take_verdict_keys() {
+                unsafe { (*up).cache.as_mut().unwrap() }.record_borrowck(key, verdict);
+            }
+            prepare_check(up, &crates, true).expect("the erroneous crate still needs a check")
+        });
+        let selected = |p: &AppCheck| {
+            let mut ks = p.todo.clone();
+            ks.extend(p.items.keys().copied());
+            ks.sort_unstable();
+            ks.dedup();
+            ks
+        };
+        let p = prepare();
+        assert_eq!(selected(&p), [a, b, c], "the cold check selects all three crates");
+        assert!(crates.iter().all(|k| p.keys.iter().any(|(c, _)| c == k) && p.items.get(k).is_some_and(|i| i.iface.is_some())),
+            "the fixture must have both body and item verdict keys for every crate");
+        CUT_AFTER.store(2, Relaxed);
+        let checked = check_prepared(up, p, Some(&session.runtime), CheckMode::Typeck);
+        assert_eq!(checked.cut, Some((2, 3)), "the quit cuts the check after two of three crates");
+        let refused = |errors: &[(u32, String)]| errors.iter().any(|(k, e)| *k == b && e.contains("E0308"));
+        assert!(refused(&checked.errors), "the cut keeps b's type mismatch: {:?}", checked.errors);
+
+        CUT_AFTER.store(usize::MAX, Relaxed);
+        APP_CHECK_CUT.store(false, Relaxed);
+        let p = prepare();
+        assert_eq!(selected(&p), [b, c], "the next check reuses a and selects b and c");
+        let checked = check_prepared(up, p, Some(&session.runtime), CheckMode::Typeck);
+        assert_eq!(checked.cut, None, "the resumed check runs to completion");
+        assert!(refused(&checked.errors), "the resumed check still finds b's type mismatch: {:?}", checked.errors);
+        assert_eq!(selected(&prepare()), [b], "only b remains after c finishes clean");
+        std::mem::forget(u);
+    }
+
+    #[test]
+    fn finish_app_check_cuts_the_check_unless_the_exit_holds_the_owner() {
+        use super::{app_check_cut, app_check_done, check_waited, finish_app_check, APP_CHECK_CUT, APP_CHECK_THREAD, BESIDE};
         use std::sync::atomic::Ordering::Relaxed;
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
 
         // Isolate the run's globals and capture what the owner-held exit actually reported.
-        const NAME: &str = "check::def_work_tests::finish_app_check_waits_for_the_verdict_unless_the_exit_holds_the_owner";
+        const NAME: &str = "check::def_work_tests::finish_app_check_cuts_the_check_unless_the_exit_holds_the_owner";
         if std::env::var("RELAX_TEST_CHILD").as_deref() != Ok(NAME) {
             let output = crate::test_child::output(std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", NAME, "--test-threads=1", "--nocapture"]).env("RELAX_TEST_CHILD", NAME));
@@ -3234,6 +3419,11 @@ mod def_work_tests {
             assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
             let exits: Vec<_> = stderr.lines().filter(|l| l.contains("the exiting thread holds the owner")).collect();
             assert_eq!(exits, ["relax: exiting with code 7 while the app check runs: the exiting thread holds the owner"]);
+            let cuts: Vec<_> = stderr.lines().filter(|l| l.contains("the app check was cut at quit")).collect();
+            assert_eq!(cuts, [
+                "relax: the app check was cut at quit after 1 of 3 crates; it resumes next run",
+                "relax: the app check was cut at quit after 2 of 3 crates; it resumes next run",
+            ], "each cut reports its finished crates exactly once");
             return;
         }
 
@@ -3250,33 +3440,46 @@ mod def_work_tests {
         }));
         let own_code = owner_rx.recv_timeout(Duration::from_secs(5));
 
-        let (tx, rx) = mpsc::channel();
-        let waiter = std::thread::spawn(move || {
-            let id = crate::waits::me();
-            tx.send(id).unwrap();
-            let code = finish_app_check(0);
-            (code, crate::waits::of(id).is_none())
-        });
-        let id = rx.recv().unwrap();
-        let start = Instant::now();
-        let registered = loop {
-            if crate::waits::of(id).is_some_and(|w| w.kind == crate::waits::Kind::Check && w.holder == holder && w.label == "the run's end")
-                && check_waited() && crate::preempt::ui_waits() {
-                break true;
-            }
-            if start.elapsed() >= Duration::from_millis(500) { break false; }
-            std::thread::sleep(Duration::from_millis(1));
+        let wait = |code| {
+            let (tx, rx) = mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                let id = crate::waits::me();
+                tx.send(id).unwrap();
+                let code = finish_app_check(code);
+                (code, crate::waits::of(id).is_none())
+            });
+            let id = rx.recv().unwrap();
+            let start = Instant::now();
+            let registered = loop {
+                if crate::waits::of(id).is_some_and(|w| w.kind == crate::waits::Kind::Check && w.holder == holder && w.label == "the run's end")
+                    && check_waited() && crate::preempt::ui_waits() {
+                    break true;
+                }
+                if start.elapsed() >= Duration::from_millis(500) { break false; }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            (waiter, registered)
         };
+        let (waiter, registered) = wait(0);
         let width = super::check_width();
-        app_check_done(3);
+        let cut = APP_CHECK_CUT.load(Relaxed);
+        app_check_cut(1, 3, true);
         let (error_code, cleared) = waiter.join().unwrap();
         owner.join().unwrap();
         assert_eq!(own_code.unwrap(), 7, "the owner-held exit keeps its code before the failing verdict");
         assert!(registered, "the parked exit must name the check thread and promote the check");
+        assert!(cut, "the waiting exit must request a cut");
         assert_eq!(width, makepad_cpu_budget::cores().max(1) as usize, "a waited check's batches take every core");
         assert_eq!(error_code, 101, "the non-owner exit takes the failing verdict");
         assert!(cleared && !check_waited() && !crate::preempt::ui_waits(), "the row and promotion must clear");
         assert!(crate::owner::queued_note().contains("\"check\":0"));
+        APP_CHECK_CUT.store(false, Relaxed);
+        *BESIDE.0.lock().unwrap() = 1;
+        let (waiter, registered) = wait(6);
+        let cut = APP_CHECK_CUT.load(Relaxed);
+        app_check_cut(2, 3, false);
+        assert_eq!(waiter.join().unwrap().0, 6, "a cut without errors preserves the waiting exit's code");
+        assert!(registered && cut, "the second exit also waits and requests a cut");
         app_check_done(2);
         assert_eq!(finish_app_check(8), 8, "a clean verdict preserves the exit code");
         crate::owner::call(crate::owner::Class::Program, || assert_eq!(finish_app_check(9), 9));
