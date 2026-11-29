@@ -26,6 +26,10 @@ package = "makepad-windows-sys"
 path = "../../libs/windows/sys"
 version = "0.1.0"
 
+[dev-dependencies]
+# tests/fuzz.rs: the fuzz targets. Path only, so publishing drops it.
+makepad-fuzz = { path = "../../libs/fuzz" }
+
 [[bin]]
 name = "fleet-id"
 path = "src/bin/fleet_id.rs"

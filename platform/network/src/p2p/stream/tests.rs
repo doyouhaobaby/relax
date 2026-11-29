@@ -781,3 +781,122 @@ fn queued_peer_input_is_serviced_before_the_idle_timeout_after_a_stall() {
     receiver.poll_transmit(receiver.deadline);
     assert_eq!(receiver.state(), State::Closed(CloseReason::TimedOut), "a replay cannot renew the idle timer");
 }
+
+// ---------------------------------------------------------------------------------------------
+// fuzz_stream_wire: the datagram parser, before anything is authenticated. Seeds are built here
+// with `Packet::encode`; nothing is read from disk.
+//
+// `Packet::decode(bytes, id, key)`, for the input as a datagram and for the datagram built from
+// the input's fields:
+// - never panics, with a key or without;
+// - `(p, true)` needs a signed datagram and a key, and re-encoding `p` gives the same bytes; an
+//   unsigned `(p, false)` re-encodes (without a key) to the same bytes too;
+// - another stream id, or another key, is `None` for a datagram the first accepted as `(_, true)`;
+// - a datagram made from valid fields and signed with key A decodes with A to those fields, `true`;
+// - one flipped bit of it is `None`, except the SIGNED flag (bit 7 of byte 1): that one makes the
+//   datagram unsigned, which is `None` or `(_, false)`, never verified.
+
+mod fuzz_wire {
+    use super::wire::{Packet, ACCEPT, ACK, CHALLENGE, DATA, FIN, KIND, OPEN, PING, RESET, RESPONSE, SEGMENT};
+    use makepad_fuzz::{fnv1a64, Rng, Target};
+
+    const ID: [u8; 8] = *b"fuzzwire";
+    const OTHER_ID: [u8; 8] = *b"fuzzwir2";
+    const KEY_A: [u8; 32] = [0x5a; 32];
+    const KEY_B: [u8; 32] = [0xa5; 32];
+    const KINDS: [u8; 9] = [OPEN, ACCEPT, DATA, ACK, FIN, PING, RESET, CHALLENGE, RESPONSE];
+
+    fn reencode(packet: &Packet, key: Option<&[u8; 32]>) -> Vec<u8> {
+        packet.encode(&ID, key)
+    }
+
+    fn run(bytes: &[u8]) {
+        // The input as a datagram.
+        let unkeyed = Packet::decode(bytes, &ID, None);
+        if let Some((packet, verified)) = &unkeyed {
+            assert!(!verified, "no key, nothing verified");
+            if bytes[1] & 0x80 == 0 {
+                assert_eq!(reencode(packet, None), bytes, "an unsigned datagram re-encodes to itself");
+            }
+        }
+        if let Some((packet, true)) = Packet::decode(bytes, &ID, Some(&KEY_A)) {
+            assert!(bytes[1] & 0x80 != 0, "only a signed datagram verifies");
+            assert_eq!(reencode(&packet, Some(&KEY_A)), bytes, "a verified datagram re-encodes to itself");
+            assert!(Packet::decode(bytes, &OTHER_ID, Some(&KEY_A)).is_none(), "another stream id is refused");
+            assert!(Packet::decode(bytes, &ID, Some(&KEY_B)).is_none(), "another key is refused");
+        }
+        let _ = Packet::decode(bytes, &ID, Some(&KEY_B));
+
+        // A datagram made from the input's fields: byte 0 the kind, then number, seq, ack, credit,
+        // echo (6, 4, 4, 2, 6 bytes), then the body.
+        let at = |from: usize, len: usize| -> Vec<u8> { (from..from + len).map(|i| bytes.get(i).copied().unwrap_or(0)).collect() };
+        let number = |from: usize, len: usize| at(from, len).iter().fold(0u64, |n, b| n << 8 | u64::from(*b));
+        let kind = KINDS[bytes.first().copied().unwrap_or(0) as usize % KINDS.len()];
+        let body = bytes.get(23..).unwrap_or(&[]);
+        let packet = Packet {
+            kind,
+            number: number(1, 6),
+            seq: number(7, 4) as u32,
+            ack: number(11, 4) as u32,
+            credit: number(15, 2) as u16,
+            echo: number(17, 6),
+            body: &body[..body.len().min(SEGMENT + 1)],
+        };
+        let valid = packet.number != 0
+            && match kind {
+                DATA => (1..=SEGMENT).contains(&packet.body.len()),
+                CHALLENGE | RESPONSE => packet.body.len() == 8,
+                FIN | RESET | OPEN | ACCEPT | PING | ACK => packet.body.is_empty(),
+                _ => false,
+            };
+        let signed = reencode(&packet, Some(&KEY_A));
+        let Some((read, verified)) = Packet::decode(&signed, &ID, Some(&KEY_A)) else {
+            assert!(!valid, "a datagram of valid fields decodes: {signed:02x?}");
+            return;
+        };
+        assert!(valid && verified, "a datagram decodes only for valid fields, and verified");
+        assert_eq!(
+            (read.kind, read.number, read.seq, read.ack, read.credit, read.echo, read.body),
+            (packet.kind, packet.number, packet.seq, packet.ack, packet.credit, packet.echo, packet.body),
+            "decode is encode's inverse"
+        );
+        assert_eq!(signed[0], KIND, "a datagram opens with the stream marker");
+        // A few flipped bits, chosen from the input.
+        let mut rng = Rng::new(fnv1a64(bytes));
+        for bit in [8 + 7, 0, 8 * 9 + 3, signed.len() * 8 - 1].into_iter().chain((0..4).map(|_| rng.below(signed.len() * 8))) {
+            let mut flipped = signed.clone();
+            flipped[bit / 8] ^= 1 << (bit % 8);
+            let result = Packet::decode(&flipped, &ID, Some(&KEY_A));
+            if bit == 8 + 7 {
+                assert!(result.is_none_or(|(_, verified)| !verified), "the signed flag cleared makes an unsigned datagram, never a verified one");
+            } else {
+                assert!(result.is_none(), "bit {bit} flipped is refused");
+            }
+        }
+    }
+
+    fn seeds(seeds: &mut Vec<Vec<u8>>) {
+        let body = [7u8; 40];
+        for (kind, body) in [(OPEN, &[][..]), (ACCEPT, &[]), (DATA, &body[..]), (ACK, &[]), (FIN, &[]), (PING, &[]), (RESET, &[]), (CHALLENGE, &body[..8]), (RESPONSE, &body[..8])] {
+            let packet = Packet { kind, number: 0x0102_0304_0506, seq: 0x1122_3344, ack: 0x5566_7788, credit: 0x99aa, echo: 0x0b0c_0d0e_0f10, body };
+            seeds.push(packet.encode(&ID, Some(&KEY_A)));
+            seeds.push(packet.encode(&ID, None));
+            // The input form of the same fields.
+            let mut fields = vec![KINDS.iter().position(|k| *k == kind).unwrap() as u8];
+            fields.extend_from_slice(&packet.number.to_be_bytes()[2..]);
+            fields.extend_from_slice(&packet.seq.to_be_bytes());
+            fields.extend_from_slice(&packet.ack.to_be_bytes());
+            fields.extend_from_slice(&packet.credit.to_be_bytes());
+            fields.extend_from_slice(&packet.echo.to_be_bytes()[2..]);
+            fields.extend_from_slice(body);
+            seeds.push(fields);
+        }
+    }
+
+    static TARGET: Target = Target { name: "stream_wire", run, seeds, dict: &[&[KIND], &[KIND, 0x80 | DATA], &[KIND, DATA]], max_len: 1300, smoke_execs: 2000, ..Target::BASE };
+
+    #[test]
+    fn fuzz_stream_wire() {
+        makepad_fuzz::run(&TARGET, &[])
+    }
+}

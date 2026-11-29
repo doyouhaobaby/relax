@@ -1265,3 +1265,139 @@ mod tests {
         assert_eq!(looking.next_wake(), at + 100, "at the burst pace");
     }
 }
+
+/// Fuzz target `punch`: a `Punch` that is punching toward one address, fed datagrams that carry
+/// no valid ack. The input is records `source u8 | len u8 | datagram (len bytes, cut short at the
+/// end)`; the source picks one of five addresses (the words' address, others), so a probe can come
+/// from where the words said or from a stranger. Seeds are built here with the module's writers;
+/// nothing is read from disk.
+///
+/// The rule, from `handle`, for each datagram in turn (time moves one millisecond per record):
+/// - not a punch datagram (`is_punch` false), or one under a tag the config does not accept, or an
+///   ack that does not echo our nonce or whose mac is not the pairing's key's over both nonces:
+///   no packets, no event; `state()`, `peer()`, `proven()` and `targets()` are unchanged. The one
+///   thing a tagged datagram does while no path is open is set `heard_unopened()` to now (a
+///   diagnostic), and it is checked: set by a tagged datagram, otherwise unchanged.
+/// - a probe under an accepted tag, from anyone: exactly two packets back to its source (an ack
+///   echoing the probe's own tag and nonce, and our probe), no event, no change of `state()`,
+///   `peer()` or `proven()`; its source is learned as a target at most (kept when already known;
+///   no more than `MAX_LEARNED` beyond the words' address; nothing else added or reordered).
+/// - an ack that echoes our nonce under the pairing's key (the input cannot make one without the
+///   key: the fuzzer never has it, but a seed or a dictionary entry might): the oracle stops, as
+///   that ack may open the path.
+///
+/// `is_punch` and `Packet::read` never panic on any bytes.
+#[cfg(test)]
+mod fuzz {
+    use super::*;
+    use makepad_fuzz::Target;
+
+    const KEY: Key = Key([0x6b; 32]);
+    const TAG: [u8; 8] = [1; 8];
+    const ACCEPTED: [u8; 8] = [2; 8];
+    const NONCE: [u8; 8] = [9; 8];
+
+    fn sources() -> [SocketAddr; 5] {
+        ["198.51.100.23:51820", "192.0.2.50:40000", "192.0.2.51:40001", "203.0.113.9:5000", "[2001:db8::5]:6000"].map(|a| a.parse().unwrap())
+    }
+
+    fn run(bytes: &[u8]) {
+        let _ = is_punch(bytes);
+        let _ = Packet::read(bytes);
+        let sources = sources();
+        let config = Config::new(TAG, KEY).accepting(&[ACCEPTED]);
+        let mut punch = Punch::new(config, sources[0], NONCE, 0);
+        let mut at = 0;
+        let mut now = 100;
+        while at + 2 <= bytes.len() {
+            let from = sources[bytes[at] as usize % sources.len()];
+            let end = (at + 2 + bytes[at + 1] as usize).min(bytes.len());
+            let datagram = &bytes[at + 2..end];
+            at = end;
+            now += 1;
+
+            let (state, peer, proven, targets, heard) = (punch.state(), punch.peer(), punch.proven(), punch.targets().to_vec(), punch.heard_unopened());
+            let read = Packet::read(datagram);
+            assert_eq!(read.is_some(), is_punch(datagram), "is_punch is Packet::read");
+            let tagged = read.filter(|p| config.accepts(&p.tag()));
+            if let Some(Packet::Ack { echo, nonce, mac, .. }) = tagged {
+                if echo == NONCE && mac == ack_mac(&KEY, &echo, &nonce) {
+                    return;
+                }
+            }
+            let (out, event) = punch.handle(from, datagram, now);
+            assert_eq!(event, None, "no event without an accepted ack");
+            assert_eq!((punch.state(), punch.peer(), punch.proven()), (state, peer, proven), "state, peer and proven are unchanged by {datagram:02x?} from {from}");
+            assert_eq!(punch.heard_unopened(), if tagged.is_some() { Some(now) } else { heard }, "heard_unopened is set by a tagged datagram only");
+            match tagged {
+                Some(Packet::Probe { tag, nonce }) => {
+                    assert_eq!(out, vec![(from, ack(&KEY, &tag, &nonce, &NONCE)), (from, probe(&TAG, &NONCE))], "a probe is answered where it came from, and probed back");
+                    if targets.contains(&from) {
+                        assert_eq!(punch.targets(), &targets[..], "a known source changes no target");
+                    } else {
+                        assert!(punch.targets().contains(&from) && punch.targets()[0] == sources[0], "a new source is learned, the words' address stays first");
+                        assert!(punch.targets().len() <= 1 + MAX_LEARNED, "the learned sources stay bounded: {:?}", punch.targets());
+                        assert!(punch.targets().iter().all(|t| *t == from || targets.contains(t)), "nothing but the source is added");
+                    }
+                }
+                _ => {
+                    assert!(out.is_empty(), "nothing is sent for {datagram:02x?} from {from}: {out:02x?}");
+                    assert_eq!(punch.targets(), &targets[..], "no target changes");
+                }
+            }
+        }
+    }
+
+    fn record(source: u8, datagram: &[u8], out: &mut Vec<u8>) {
+        out.extend_from_slice(&[source, datagram.len() as u8]);
+        out.extend_from_slice(datagram);
+    }
+
+    fn seeds(seeds: &mut Vec<Vec<u8>>) {
+        let mut forged = ack(&KEY, &TAG, &NONCE, &[3; 8]);
+        forged[ACK_LEN - 1] ^= 1;
+        let mut wrong_version = probe(&TAG, &[3; 8]);
+        wrong_version[1] = VERSION + 1;
+        let datagrams: Vec<Vec<u8>> = vec![
+            probe(&TAG, &[3; 8]),
+            probe(&ACCEPTED, &[4; 8]),
+            probe(&[7; 8], &[3; 8]),
+            ack(&KEY, &[2; 8], &NONCE, &[3; 8]),
+            ack(&KEY, &TAG, &[8; 8], &[3; 8]),
+            ack(&Key([0x6c; 32]), &TAG, &NONCE, &[3; 8]),
+            forged,
+            wrong_version,
+            [&[KIND, ACK][..], &[1; 8], &[9; 8]].concat(),
+            vec![KIND, VERSION, ACK, 1],
+            [&[KIND, VERSION, 7][..], &[1; 8], &[9; 8]].concat(),
+            vec![KIND],
+            vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42],
+        ];
+        for (n, datagram) in datagrams.iter().enumerate() {
+            let mut seed = Vec::new();
+            record(n as u8, datagram, &mut seed);
+            seeds.push(seed);
+        }
+        // A run: probes from every source, then forged acks.
+        let mut run = Vec::new();
+        for (n, datagram) in datagrams.iter().enumerate() {
+            record(n as u8 % 5, datagram, &mut run);
+        }
+        seeds.push(run);
+    }
+
+    static TARGET: Target = Target {
+        name: "punch",
+        run,
+        seeds,
+        dict: &[&[KIND, VERSION, PROBE], &[KIND, VERSION, ACK], &[KIND, VERSION], &[1; 8], &[2; 8], &[9; 8]],
+        max_len: 1200,
+        smoke_execs: 2000,
+        ..Target::BASE
+    };
+
+    #[test]
+    fn fuzz_punch() {
+        makepad_fuzz::run(&TARGET, &[])
+    }
+}
