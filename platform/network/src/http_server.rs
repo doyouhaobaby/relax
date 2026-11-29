@@ -288,11 +288,19 @@ enum PostAdmission {
 /// should only receive the completed `Vec<u8>`.
 pub struct HttpServerPendingBody {
     pub content_length: usize,
+    deadline: Instant,
     admission: Option<mpsc::SyncSender<PostAdmission>>,
     body: mpsc::Receiver<Result<Vec<u8>, ()>>,
 }
 
 impl HttpServerPendingBody {
+    /// The instant at which the connection stops waiting for this request's
+    /// response and answers 504 itself. A response must reach the response
+    /// sender with time left to write it, or it is not written.
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
     pub fn receive(mut self) -> Result<Vec<u8>, ()> {
         self.admission.take().ok_or(())?.send(PostAdmission::Read).map_err(|_| ())?;
         self.body.recv().map_err(|_| ())?
@@ -700,6 +708,7 @@ fn handle_post<S: HttpStream>(
                 headers: headers.clone(),
                 body: HttpServerPendingBody {
                     content_length: bytes_total,
+                    deadline,
                     admission: Some(admission_sender),
                     body: body_receiver,
                 },
@@ -1100,12 +1109,21 @@ mod tests {
         let (server, requests) = test_listener("127.0.0.1:0", HttpListenerOptions::default());
         let wait = Duration::from_secs(5);
         for complete in [true, false] {
+            let t0 = Instant::now();
             let mut client = TcpStream::connect(server.local_addr()).unwrap();
             client.set_read_timeout(Some(wait)).unwrap();
             client.write_all(b"POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nab").unwrap();
             let HttpServerRequest::PostPending { body, response, .. } = requests.recv_timeout(wait).unwrap() else {
                 panic!("expected POST admission");
             };
+            assert!(
+                t0 + API_CONNECTION_TIMEOUT <= body.deadline(),
+                "the pending POST deadline allows the full connection timeout from the start of the client connection"
+            );
+            assert!(
+                body.deadline() <= Instant::now() + API_CONNECTION_TIMEOUT,
+                "the pending POST deadline is at most one connection timeout after the dispatcher receives the request"
+            );
             let dispatcher = thread::current().id();
             let calls = observe_read(body);
             assert_eq!(calls.try_recv(), Err(mpsc::TryRecvError::Empty), "read_then returned with half the body outstanding");
@@ -1131,7 +1149,7 @@ mod tests {
         let pending = || {
             let (admission, receiver) = mpsc::sync_channel(1);
             let (_, body) = mpsc::sync_channel(1);
-            (HttpServerPendingBody { content_length: 4, admission: Some(admission), body }, receiver)
+            (HttpServerPendingBody { content_length: 4, deadline: Instant::now(), admission: Some(admission), body }, receiver)
         };
 
         // An expired admission deadline drops the receiver with its message still queued.
@@ -1323,6 +1341,7 @@ mod tests {
         drop(rejected);
         HttpServerPendingBody {
             content_length: 7,
+            deadline: Instant::now(),
             admission: Some(admission),
             body,
         }
