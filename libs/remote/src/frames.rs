@@ -7,6 +7,8 @@
 //! `h264` or `hevc`. Video DATA carries an encoded access unit, its `key` flag and its `pts` in
 //! 100 ns units. Its `chroma` is the opened format (`420` or `444`). Its first header adds `codecs` (strings) and `full_chroma` (an encoder capability).
 //! Send `key`, `kbps=N` or `fps=N` as UTF-8 DATA on that channel to steer the subscription.
+//! Open a video subscription with `credits=N` (N ≥ 0) to pace pictures with credits.
+//! Send `credit=N` (N ≥ 1) to add credits and release the newest waiting picture.
 
 use crate::conn::{Event, CLOSE_NORMAL};
 use crate::link::{Client, Error};
@@ -62,6 +64,8 @@ pub struct Request {
     pub codec: Option<&'static str>,
     /// Request 4:4:4 chroma from a video encoder. The default is 4:2:0.
     pub full_chroma: bool,
+    /// Initial video picture credits. `None` leaves capture unpaced by credits.
+    pub credits: Option<u32>,
     /// a fixed number of frames; none = until the channel is closed
     pub n: Option<usize>,
     pub fps: Option<f64>,
@@ -75,6 +79,9 @@ impl Request {
         let mut args = format!("{} kbps={kbps}", self.args());
         if let Some(qp) = max_qp {
             args.push_str(&format!(" maxqp={qp}"));
+        }
+        if let Some(credits) = self.credits {
+            args.push_str(&format!(" credits={credits}"));
         }
         args
     }
