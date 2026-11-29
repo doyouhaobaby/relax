@@ -9,6 +9,9 @@ const HTTP_ERROR_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const LOW_LEVEL_SECURITY_HEADERS: &str = "Cross-Origin-Opener-Policy: same-origin\r\n\
 Cross-Origin-Embedder-Policy: require-corp\r\n";
 
+/// An empty error reply must never be sniffed as a page or stored by a shared cache.
+const ERROR_REPLY_HEADERS: &str = "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n";
+
 /// Where a connection to a listener bound at `bound` goes, such as the one that wakes its
 /// blocking `accept` on stop: its own address, or its family's loopback for a wildcard bind.
 /// A connect to 0.0.0.0 or :: is no dial on every OS (Windows refuses it at once, so an
@@ -42,6 +45,7 @@ pub fn write_bytes_to_tcp_stream_no_error(tcp_stream: &mut TcpStream, bytes: &[u
 fn status_reason(code: u16) -> &'static str {
     match code {
         400 => "Bad Request",
+        404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         411 => "Length Required",
@@ -78,22 +82,25 @@ pub fn http_error_out_until<S: HttpStream>(
     }
 }
 
+fn http_error_head(code: u16, allow: Option<&str>) -> String {
+    let (allow_prefix, methods, allow_end) = match allow {
+        Some(methods) => ("Allow: ", methods, "\r\n"),
+        None => ("", "", ""),
+    };
+    format!(
+        "HTTP/1.1 {code} {}\r\n{LOW_LEVEL_SECURITY_HEADERS}{ERROR_REPLY_HEADERS}\
+         {allow_prefix}{methods}{allow_end}Content-Length: 0\r\nConnection: close\r\n\r\n",
+        status_reason(code)
+    )
+}
+
 fn write_http_error<S: HttpStream>(
     tcp_stream: &mut S,
     code: u16,
     allow: Option<&str>,
     write_deadline: Instant,
 ) -> bool {
-    let allow = allow.map(|value| format!("Allow: {value}\r\n")).unwrap_or_default();
-    write_bytes_to_tcp_stream_until(
-        tcp_stream,
-        format!(
-            "HTTP/1.1 {code} {}\r\n{LOW_LEVEL_SECURITY_HEADERS}{allow}Content-Length: 0\r\nConnection: close\r\n\r\n",
-            status_reason(code)
-        )
-        .as_bytes(),
-        write_deadline,
-    )
+    write_bytes_to_tcp_stream_until(tcp_stream, http_error_head(code, allow).as_bytes(), write_deadline)
 }
 
 /// Closes after a response when request bytes may still be unread or on their way. Closing at once
@@ -394,8 +401,8 @@ impl HttpServerHeaders {
 #[cfg(test)]
 mod tests {
     use super::{
-        close_after_response, http_error_out_until, parse_url_path, HttpHeadError, HttpServerHeaders,
-        MAX_HEAD_BYTES, MAX_HEADER_FIELDS,
+        close_after_response, http_error_head, http_error_out_until, parse_url_path, HttpHeadError,
+        HttpServerHeaders, MAX_HEAD_BYTES, MAX_HEADER_FIELDS,
     };
     use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
@@ -418,6 +425,47 @@ mod tests {
         );
         client.join().unwrap();
         result
+    }
+
+    #[test]
+    fn layer_error_replies_are_never_sniffed_or_stored() {
+        for (code, reason) in [
+            (400, "Bad Request"),
+            (404, "Not Found"),
+            (405, "Method Not Allowed"),
+            (408, "Request Timeout"),
+            (411, "Length Required"),
+            (413, "Content Too Large"),
+            (415, "Unsupported Media Type"),
+            (431, "Request Header Fields Too Large"),
+            (500, "Internal Server Error"),
+            (501, "Not Implemented"),
+            (503, "Service Unavailable"),
+            (504, "Gateway Timeout"),
+        ] {
+            for allow in [None, Some("GET, HEAD, OPTIONS")] {
+                let head = http_error_head(code, allow);
+                let mut lines = head.split("\r\n");
+                let status = format!("HTTP/1.1 {code} {reason}");
+                assert_eq!(lines.next(), Some(status.as_str()), "{code} status line");
+                for header in [
+                    "Cross-Origin-Opener-Policy: same-origin",
+                    "Cross-Origin-Embedder-Policy: require-corp",
+                    "X-Content-Type-Options: nosniff",
+                    "Cache-Control: no-store",
+                ] {
+                    assert_eq!(lines.next(), Some(header), "{code} must carry one {header} in order");
+                }
+                if let Some(methods) = allow {
+                    let header = format!("Allow: {methods}");
+                    assert_eq!(lines.next(), Some(header.as_str()), "{code} must carry the supplied Allow");
+                }
+                assert!(
+                    lines.eq(["Content-Length: 0", "Connection: close", "", ""]),
+                    "{code} with Allow {allow:?} must end with zero length, close, and an empty body"
+                );
+            }
+        }
     }
 
     #[test]
