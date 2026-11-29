@@ -32,6 +32,8 @@ pub struct BuildScript {
     /// its package's manifest keeps it (`[package.metadata.relax] build-script = "keep"`): it runs
     /// as a Relax program, unless a host answers it (`ScriptAnswer`)
     pub kept: bool,
+    /// Its build script reads the package units of the enclosing build.
+    pub wants_units: bool,
     /// what the script is told of its profile (PROFILE, OPT_LEVEL, DEBUG): a run's builds are
     /// release's, a test's its profile's (relax-compiler run.rs)
     pub profile: crate::resolve::ScriptProfile,
@@ -80,6 +82,7 @@ pub struct Graph {
     /// the package's bin (or lib when it has none)
     pub root: usize,
     pub build_scripts: Vec<BuildScript>,
+    pub build_units: Option<String>,
     /// per crate: (manifest dir, package name, package version)
     pub pkg: Vec<(String, String, String)>,
     /// per crate: extra cfgs from its build script (`name` or `name="value"`)
@@ -311,7 +314,7 @@ pub fn load(g: &Units, check_all_bins: bool, allow_c: bool) -> Result<Graph, Str
                 }
                 let build_deps = raw.get(*bu).map(|r| r.deps.clone()).unwrap_or_default();
                 script_of_run.insert(*i, build_scripts.len());
-                build_scripts.push(BuildScript { krate: ci, also: Vec::new(), src_path: p.clone(), edition: *ed, features: f.clone(), build_deps, links_deps: Vec::new(), kept: kept_script(&pkg[ci].0), profile: crate::resolve::ScriptProfile::RUN, host: false });
+                build_scripts.push(BuildScript { krate: ci, also: Vec::new(), src_path: p.clone(), edition: *ed, features: f.clone(), build_deps, links_deps: Vec::new(), kept: kept_script(&pkg[ci].0), wants_units: wants_units(&pkg[ci].0), profile: crate::resolve::ScriptProfile::RUN, host: false });
             }
         }
         c.deps = nd;
@@ -332,7 +335,7 @@ pub fn load(g: &Units, check_all_bins: bool, allow_c: bool) -> Result<Graph, Str
         let Some(Some((p, ed, f, bu))) = run_build.get(run) else { continue };
         let build_deps = raw.get(*bu).map(|r| r.deps.clone()).unwrap_or_default();
         script_of_run.insert(run, build_scripts.len());
-        build_scripts.push(BuildScript { krate: ci, also: Vec::new(), src_path: p.clone(), edition: *ed, features: f.clone(), build_deps, links_deps: Vec::new(), kept: kept_script(&pkg[ci].0), profile: crate::resolve::ScriptProfile::RUN, host: true });
+        build_scripts.push(BuildScript { krate: ci, also: Vec::new(), src_path: p.clone(), edition: *ed, features: f.clone(), build_deps, links_deps: Vec::new(), kept: kept_script(&pkg[ci].0), wants_units: wants_units(&pkg[ci].0), profile: crate::resolve::ScriptProfile::RUN, host: true });
     }
     // a script run's dependencies on other runs: those of its package's dependencies with `links`
     for (&run, &s) in &script_of_run {
@@ -466,7 +469,8 @@ pub fn load(g: &Units, check_all_bins: bool, allow_c: bool) -> Result<Graph, Str
     if bins.is_empty() && test_crates.contains(&root) && crates[root].bin {
         bins.push(root);
     }
-    Ok(Graph { crates, root, build_scripts, pkg, cfgs, env, link_libs: Vec::new(), link_search: Vec::new(), workspace_root: g.workspace_root.clone(), native: None, raw, bins })
+    let build_units = build_scripts.iter().any(|bs| bs.wants_units).then(|| g.to_json());
+    Ok(Graph { crates, root, build_scripts, build_units, pkg, cfgs, env, link_libs: Vec::new(), link_search: Vec::new(), workspace_root: g.workspace_root.clone(), native: None, raw, bins })
 }
 
 /// cargo's per-package environment (CARGO_MANIFEST_DIR, CARGO_MANIFEST_PATH, CARGO_PKG_*): its
@@ -599,6 +603,19 @@ fn relax_meta(dir: &str, key: &str) -> Option<String> {
 /// policy for third-party compile-time code (sandbox.rs `Policy`), whatever the role says.
 fn kept_script(dir: &str) -> bool {
     relax_meta(dir, "build-script").as_deref() == Some("\"keep\"")
+}
+
+fn wants_units(dir: &str) -> bool {
+    relax_meta(dir, "unit-graph").as_deref() == Some("true")
+}
+
+fn set_unit_graph(cmd: &mut std::process::Command, wants_units: bool, package: &str, path: Option<&str>) -> Result<(), String> {
+    if wants_units {
+        cmd.env("RELAX_UNIT_GRAPH", path.ok_or_else(|| format!("{package}'s build script requested the unit graph, but none was supplied"))?);
+    } else {
+        cmd.env_remove("RELAX_UNIT_GRAPH");
+    }
+    Ok(())
 }
 
 /// `[package.metadata.relax] window-host = true`: the package hosts a program's windows (an
@@ -848,6 +865,16 @@ pub fn run_build_scripts(sess: &std::sync::Arc<crate::Session>, g: &mut Graph, t
     // cargo builds the native packages (C compiles, a cold build's longest step) while Relax runs
     // the other scripts: they share nothing (each script's output is its own crate's)
     let gr: &Graph = g;
+    // One file beside the native receipts, shared by all scripts that asked for it.
+    let units_path = gr.build_units.as_deref().map(|json| -> Result<String, String> {
+        let path = format!("{target_dir}/build-units-{}.json", crate::sha256::sha256_hex(json.as_bytes()));
+        if !std::path::Path::new(&path).is_file() {
+            std::fs::create_dir_all(target_dir).and_then(|_| write_atomic_text(&path, json))
+                .map_err(|e| format!("{path}: {e}"))?;
+        }
+        Ok(path)
+    }).transpose()?;
+    let units_path = units_path.as_deref();
     let meta: LinksMeta = Default::default();
     let root = BuildRoot::new(sess, gr, target_dir, check_only, tool);
     let (native_built, results) = std::thread::scope(|scope| {
@@ -868,7 +895,7 @@ pub fn run_build_scripts(sess: &std::sync::Arc<crate::Session>, g: &mut Graph, t
             _ => Vec::new(),
         };
         let receipts: Vec<Option<&str>> = reach.iter().map(|&r| if r { receipt.as_deref() } else { None }).collect();
-        let mut results = relax_scripts(sess, gr, target_dir, &root, &native_krates, &check_skipped, &receipts, &meta, &|k| world.is_empty() || world[k]);
+        let mut results = relax_scripts(sess, gr, target_dir, &root, &native_krates, &check_skipped, &receipts, units_path, &meta, &|k| world.is_empty() || world[k]);
         let mut _kept = None;
         if let (Some(job), Some(done)) = (&native_job, scripts_done) {
             if !job.is_finished() {
@@ -887,7 +914,7 @@ pub fn run_build_scripts(sess: &std::sync::Arc<crate::Session>, g: &mut Graph, t
             }
         }
         if !world.is_empty() {
-            results.extend(relax_scripts(sess, gr, target_dir, &root, &native_krates, &check_skipped, &receipts, &meta, &|k| !world[k]));
+            results.extend(relax_scripts(sess, gr, target_dir, &root, &native_krates, &check_skipped, &receipts, units_path, &meta, &|k| !world[k]));
         }
         (native_job.map(|j| j.join().unwrap_or_else(|_| Err("--allow-c: the native build panicked".to_string()))), results)
     });
@@ -1035,7 +1062,7 @@ type LinksMeta = Mutex<std::collections::HashMap<usize, Result<Vec<(String, Stri
 /// depends on `links` packages runs after their scripts, given their metadata (cargo orders the
 /// runs the same way); most graphs have no such pair and run every script at once.
 fn relax_scripts(sess: &std::sync::Arc<crate::Session>, g: &Graph, target_dir: &str, root: &BuildRoot, native_krates: &[usize], check_skipped: &[(usize, &'static str)],
-    receipts: &[Option<&str>], meta: &LinksMeta,
+    receipts: &[Option<&str>], units_path: Option<&str>, meta: &LinksMeta,
     only: &(dyn Fn(usize) -> bool + Sync)) -> Vec<ScriptRun> {
     let results: Mutex<Vec<ScriptRun>> = Mutex::new(Vec::new());
     let done = |i: usize, r: Result<String, String>, out_dir: String, confined: bool| {
@@ -1181,7 +1208,7 @@ fn relax_scripts(sess: &std::sync::Arc<crate::Session>, g: &Graph, target_dir: &
                 let done = &done;
                 let receipt = receipts[i];
                 s.spawn(move || {
-                    let r = run_one(sess, bs, raw, &cenv, &dir, &link_bases, workspace_root, &pname, &ver, &name, target_dir, root, receipt);
+                    let r = run_one(sess, bs, raw, &cenv, &dir, &link_bases, workspace_root, &pname, &ver, &name, target_dir, root, receipt, units_path);
                     done(i, r.0, r.1, r.2);
                 });
             }
@@ -1773,7 +1800,7 @@ fn self_exe() -> std::io::Result<std::path::PathBuf> {
 /// itself is the only process it starts. A script of a git run reads its package through the
 /// VFS (RELAX_VFS / RELAX_WORKSPACE for the child), and writes only OUT_DIR (on disk).
 #[allow(clippy::too_many_arguments)]
-fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUnit], cenv: &[(String, String)], dir: &str, link_bases: &[String], workspace_root: &str, pname: &str, ver: &str, name: &str, target_dir: &str, root: &BuildRoot, receipt: Option<&str>) -> (Result<String, String>, String, bool) {
+fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUnit], cenv: &[(String, String)], dir: &str, link_bases: &[String], workspace_root: &str, pname: &str, ver: &str, name: &str, target_dir: &str, root: &BuildRoot, receipt: Option<&str>, build_units: Option<&str>) -> (Result<String, String>, String, bool) {
     if let Err(e) = crate::vfs::read(&bs.src_path) {
         return (Err(format!("{}: {}", bs.src_path, e)), String::new(), false);
     }
@@ -1895,6 +1922,9 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     // after the crate's environment, whose CARGO is the build's cargo (pkg_env). The runner
     // consumes `build-script` on entry, then marks tool calls.
     cmd.env("RUSTC", &exe).env("CARGO", &exe);
+    if let Err(e) = set_unit_graph(&mut cmd, bs.wants_units, pname, build_units) {
+        return (Err(e), out_dir, confined);
+    }
     // and no compiler wrapper: a person's RUSTC_WRAPPER wraps their rustc for cargo, while a
     // script's RUSTC here is Relax, which answers its probes itself (a caching wrapper refuses
     // Relax as a compiler, and the script's probe failed through it)
@@ -3566,7 +3596,26 @@ mod shared_script_tests {
         assert!(names_program(output, &out, &a) && !names_program(output, &out, &b), "a file in OUT_DIR naming it");
         let per_program = rerun_key(&keyed_output(output, false, true), &pkg, "env", None, None).unwrap();
         assert!(per_program.contains("\nx ") && declared_inputs(&keyed_output(output, false, true)).contains(PROGRAM_LINE), "its key and name hold the path: {per_program}");
+        let launch = |path| {
+            let wants_units = wants_units(&pkg);
+            let mut cmd = std::process::Command::new(&a);
+            cmd.env("RELAX_UNIT_GRAPH", "enclosing-build");
+            set_unit_graph(&mut cmd, wants_units, "pkg", Some(path)).unwrap();
+            let file = cmd.get_envs().find(|(k, _)| *k == "RELAX_UNIT_GRAPH")
+                .and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned());
+            (file, script_env_key(7, 1, cmd.get_envs(), &a))
+        };
+        // Different content-named paths when another package's features change.
+        let ordinary = (launch("before.json"), launch("after.json"));
+        std::fs::write(format!("{pkg}/Cargo.toml"), "[package.metadata.relax]\nunit-graph = true\n").unwrap();
+        let opted_in = (launch("before.json"), launch("after.json"));
+        let mut broken = Vec::new();
+        if ordinary.0.0.is_some() || ordinary.1.0.is_some() { broken.push("a script without the key must see no unit graph"); }
+        if ordinary.0.1 != ordinary.1.1 { broken.push("an unrelated feature change must preserve an ordinary script's rerun key"); }
+        if opted_in.0.0.as_deref() != Some("before.json") || opted_in.1.0.as_deref() != Some("after.json") { broken.push("an opted-in script must receive its build's unit graph"); }
+        if opted_in.0.1 == opted_in.1.1 { broken.push("a changed unit graph must change the opted-in script's rerun key"); }
         std::fs::remove_dir_all(&base).unwrap();
+        assert!(broken.is_empty(), "{}", broken.join("\n"));
     }
 
     /// `build/` keeps what the roots name: a pass names each build dir in its root before it uses

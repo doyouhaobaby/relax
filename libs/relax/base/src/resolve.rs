@@ -2541,7 +2541,7 @@ impl<'a> Feat<'a> {
 }
 
 /// One unit of a unit graph: the fields of cargo's `--unit-graph` JSON unit that Relax reads.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GraphUnit {
     pub pkg_id: String,
     /// target kinds (lib, rlib, proc-macro, bin, custom-build)
@@ -2568,7 +2568,7 @@ pub struct GraphUnit {
 }
 
 /// A unit graph: its units and the indexes of its roots.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Units {
     pub units: Vec<GraphUnit>,
     pub roots: Vec<usize>,
@@ -2610,7 +2610,7 @@ pub struct Unified {
 /// The folders of a confined build script's run, as its parent names them (relax-front
 /// unitgraph.rs `script_units`): a store's or a folder mount's path stays virtual. OUT_DIR, the
 /// one it writes, is its environment's.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ScriptFolders {
     /// its package's source root, which it reads
     pub read: Vec<String>,
@@ -2621,6 +2621,32 @@ pub struct ScriptFolders {
 }
 
 impl Units {
+    /// Cargo's unit-graph JSON for the packages in this build. Roots and library edges
+    /// use the new indices after removing Relax's sysroot units.
+    pub fn to_json(&self) -> String {
+        use crate::diag::quote;
+        let strings = |xs: &[String]| xs.iter().map(|x| quote(x)).collect::<Vec<_>>().join(",");
+        let mut index = vec![None; self.units.len()];
+        for (new, (old, _)) in self.units.iter().enumerate().filter(|(_, u)| !u.sysroot).enumerate() {
+            index[old] = Some(new);
+        }
+        let mut units = Vec::new();
+        for u in self.units.iter().filter(|u| !u.sysroot) {
+            let deps = u.deps.iter().filter_map(|(i, name)| index[*i].map(|i|
+                format!(r#"{{"index":{i},"extern_crate_name":{}}}"#, quote(name)))).collect::<Vec<_>>().join(",");
+            let profile = u.checks.map(|c| format!(r#","profile":{{"debug_assertions":{},"overflow_checks":{}}}"#,
+                c.debug_assertions, c.overflow_checks)).unwrap_or_default();
+            units.push(format!(concat!(r#"{{"pkg_id":{},"target":{{"kind":[{}],"name":{},"src_path":{},"edition":{}}},"#,
+                r#""mode":{},"relax_host":{},"features":[{}],"dependencies":[{}]{}}}"#),
+                quote(&u.pkg_id), strings(&u.kind), quote(&u.name), quote(&u.src_path), quote(&u.edition),
+                quote(&u.mode), u.host, strings(&u.features), deps, profile));
+        }
+        let roots = self.roots.iter().filter_map(|&r| index[r].map(|i| i.to_string())).collect::<Vec<_>>().join(",");
+        let script = self.script.as_ref().map(|s| format!(r#","relax_script":{{"read":[{}],"excluded":[{}],"cwd":{}}}"#,
+            strings(&s.read), strings(&s.excluded), quote(&s.cwd))).unwrap_or_default();
+        format!(r#"{{"version":1,"units":[{}],"roots":[{roots}],"workspace_root":{}{script}}}"#, units.join(","), quote(&self.workspace_root))
+    }
+
     /// A unit graph from cargo's `--unit-graph` JSON (a build script's child gets its units so).
     pub fn from_json(data: &[u8]) -> Result<Units, String> {
         let j = crate::json::parse(data)?;
