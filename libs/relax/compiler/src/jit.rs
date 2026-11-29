@@ -29009,6 +29009,7 @@ pub extern "C" fn __relax_exit(code: i32) {
     crate::domain::exit_current(code);
     let code = crate::check::finish_test_deps(code);
     let code = crate::check::finish_app_check(code);
+    crate::harness::live::plain_ended(code);
     // a run past a JIT error ends with the JIT error's verdict, not the program's code
     let code = crate::hot_failure::verdict(code).code();
     crate::tui::exit_code(code);
@@ -29057,6 +29058,7 @@ extern "C" fn recorded_exit(code: i32) -> ! {
     crate::domain::exit_current(code);
     let code = crate::check::finish_test_deps(code);
     let code = crate::check::finish_app_check(code);
+    crate::harness::live::plain_ended(code);
     // a run past a JIT error ends with the JIT error's verdict, not the program's code
     let code = crate::hot_failure::verdict(code).code();
     crate::tui::exit_code(code);

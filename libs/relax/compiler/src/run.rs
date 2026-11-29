@@ -410,6 +410,7 @@ fn run_ended(code: i32, json: bool, args: &[String], start: Instant) -> i32 {
         crate::hot_failure::pump();
     }
     let code = crate::check::finish_app_check(code);
+    crate::harness::live::plain_ended(code);
     let code = crate::hot_failure::verdict(code).code();
     crate::tui::exit_code(code);
     if let Some(exit) = EXIT_SUMMARY.get() {
@@ -1375,7 +1376,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     if driver_options.verbose { crate::tui::track_for_verbose(); }
     // the boot progress line (tui.rs): a terminal run of a program, with nothing asking for plain output
     unsafe { std::env::remove_var("RELAX_PROGRESS") };
-    if (live_tests && (!harness || no_live || check)) || (test_restart.is_some() && !live_tests) { return usage(); }
+    if (live_tests && ((!harness && !plain_test) || no_live || check)) || (test_restart.is_some() && !live_tests) { return usage(); }
     let test_save = live_tests.then(|| crate::reload::host::TestSave::at_boot(boot_start));
     if live_tests {
         if let Err(e) = crate::harness::live::start(test_restart) {
@@ -2552,8 +2553,9 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         match find_main(&prog, root) {
             Some(d) => Some(d),
             None => {
-                eprintln!("relax: the `harness = false` target {} has no `fn main` at its root", g.crates[subject_ci].src_path);
-                return 101;
+                let error = format!("the `harness = false` target {} has no `fn main` at its root", g.crates[subject_ci].src_path);
+                eprintln!("relax: {error}");
+                return compile_failure(101, &[error]);
             }
         }
     } else {
@@ -3093,6 +3095,15 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 return 1;
             }
             (false, None) => {}
+        }
+    }
+    // Arm after the compile checks and before the first constructor: it too can call exit.
+    if plain_test && !harness {
+        if let Some(save) = test_save {
+            let subject = &g.crates[subject_ci];
+            let name = units.roots.iter().map(|&i| &units.units[i]).find(|u| u.src_path == subject.src_path)
+                .map_or(&subject.name, |u| &u.name);
+            crate::harness::live::start_plain(name.clone(), save);
         }
     }
     // the platform's start code runs the program's constructors before its entry (sections.rs)

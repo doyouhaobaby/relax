@@ -52,8 +52,20 @@ static LIVE: OnceLock<(Mutex<State>, Condvar)> = OnceLock::new();
 
 pub(crate) fn enabled() -> bool { LIVE.get().is_some() }
 
-// Only the boot thread starts the replacement while the harness waits for a repair.
+// Only the thread holding a run for a save starts its replacement.
 static HELD_BY: OnceLock<std::thread::ThreadId> = OnceLock::new();
+
+struct PlainTest {
+    name: String,
+    started: std::time::Instant,
+    save: crate::reload::host::TestSave,
+}
+
+static PLAIN_TEST: OnceLock<PlainTest> = OnceLock::new();
+
+pub(crate) fn start_plain(name: String, save: crate::reload::host::TestSave) {
+    assert!(PLAIN_TEST.set(PlainTest { name, started: std::time::Instant::now(), save }).is_ok());
+}
 
 pub(crate) fn held() -> bool { HELD_BY.get().is_some() }
 
@@ -173,11 +185,35 @@ pub(super) struct Verdict {
     pub tests: Vec<TestResult>,
 }
 
-/// Park outside the compiler owner until the next verified edit.
-pub(super) fn complete(v: Verdict, ms: f64) -> Edit {
+impl Verdict {
+    fn plain(name: &str, code: i32) -> Self {
+        let passed = code == 0;
+        let failures = if passed { Vec::new() } else { vec![format!("{name} (exit status {code})")] };
+        let status = if passed { TestStatus::Passed } else { TestStatus::Failed };
+        Self {
+            ran: 1, passed: usize::from(passed), ignored: 0, failures, stale: Vec::new(), skipped: 0,
+            why: Some("a harness = false target: its exit status is its verdict".into()),
+            tests: vec![TestResult { name: name.to_string(), status, ran: true }],
+        }
+    }
+
+    fn summary(&self, edit: &Edit, ms: f64, borrow_errors: usize) -> (String, String) {
+        let Self { ran, passed, ignored, failures, stale, why, skipped, .. } = self;
+        let failed = failures.len() + usize::from(borrow_errors > 0);
+        let selected = if why.is_none() { "affected" } else { "all" };
+        let why_field = why.as_ref().map_or(String::new(), |s| format!(",\"why\":{}", json_str(s)));
+        let fields = format!("{},\"ran\":{ran},\"passed\":{passed},\"failed\":{failed},\"ignored\":{ignored},\"failures\":[{}],\"ms\":{ms},\"selected\":\"{selected}\",\"skipped\":{skipped},\"stale\":[{}]{why_field}",
+            edit.fields(), failures.iter().map(|n| json_str(n)).collect::<Vec<_>>().join(","),
+            stale.iter().map(|n| json_str(n)).collect::<Vec<_>>().join(","));
+        let line = format!("testverdict group={} ran={ran} passed={passed} failed={failed} ms={ms:.1} selected={selected} skipped={skipped}", edit.group);
+        (fields, line)
+    }
+}
+
+fn publish(v: Verdict, ms: f64) -> std::sync::MutexGuard<'static, State> {
     crate::hot_failure::pump();
     if crate::hot_failure::has_error() { std::process::exit(crate::hot_failure::verdict(101).code()); }
-    let (state, ready) = LIVE.get().unwrap();
+    let (state, _) = LIVE.get().unwrap();
     let mut s = state.lock().unwrap();
     s.runs += 1;
     s.harness_thread = crate::inspect::threads::self_os_id();
@@ -186,35 +222,30 @@ pub(super) fn complete(v: Verdict, ms: f64) -> Edit {
     crate::run::domain_present(format!("live test run {}", s.runs));
     // (its boot's deferred records: written now, not at an exit a signal never lets it reach)
     if s.runs == 1 { crate::jit::first_test_pass_done(); }
-    let Verdict { ran, passed, ignored, failures, stale, why, skipped, tests } = v;
     // a green needs the borrow check of what the tests ran: an error a save left makes the run red
     // with its first one (the tests ran its code, as a lazy build runs a body before its check)
     let borrow_errors: usize = s.borrows.values().map(Vec::len).sum();
     let borrow_first = s.borrows.values().flatten().next().map(|e| e.lines().take(2).map(str::trim).collect::<Vec<_>>().join(" "));
-    let failed = failures.len() + usize::from(borrow_errors > 0);
+    let (mut fields, line) = v.summary(&s.edit, ms, borrow_errors);
     // a run whose patched code faulted is no pass of the edit whatever its tests say (the fault
     // can be a thread no test waits for): the JIT undoes those groups and runs the tests again,
     // and that run's verdict names them as `reverted`
     let faulted = if s.faults.is_empty() { String::new() } else { format!(",\"faulted\":{:?}", s.faults) };
-    let selected = if why.is_none() { "affected" } else { "all" };
     let (statics, statics_note) = match s.statics.take() {
         Some((n, true)) if n > 0 => (format!(",\"statics_reset\":{n}"), format!(" statics_reset={n}")),
         Some((n, false)) => (format!(",\"statics_carried\":{n}"),
             format!(" statics_carried={n} (they hold an earlier run's values: the restart that gives a fresh run failed)")),
         _ => (String::new(), String::new()),
     };
-    let why_field = why.as_ref().map_or(String::new(), |s| format!(",\"why\":{}", json_str(s)));
     let borrowck_field = match &borrow_first {
         None => ",\"borrowck\":\"clean\"".to_string(),
         Some(first) => format!(",\"borrowck\":\"failed\",\"borrowck_errors\":{borrow_errors},\"borrowck_first\":{}", json_str(first)),
     };
     // the verdict stays small at any test count: each test's outcome is the `results` query's
-    let fields = format!("{},\"ran\":{ran},\"passed\":{passed},\"failed\":{failed},\"ignored\":{ignored},\"failures\":[{}],\"ms\":{ms},\"selected\":\"{selected}\",\"skipped\":{skipped},\"stale\":[{}]{why_field}{borrowck_field}{faulted}{statics},\"results\":\"test-results group={}\"",
-        s.edit.fields(), failures.iter().map(|n| json_str(n)).collect::<Vec<_>>().join(","),
-        stale.iter().map(|n| json_str(n)).collect::<Vec<_>>().join(","), s.edit.group);
-    s.results = Some((s.edit.group, s.edit.reverted.clone(), tests.into()));
+    fields += &format!("{borrowck_field}{faulted}{statics},\"results\":\"test-results group={}\"", s.edit.group);
+    s.results = Some((s.edit.group, s.edit.reverted.clone(), v.tests.into()));
     crate::inspect::events::emit("testverdict", &s.runs.to_string(), &fields);
-    let mut note = why.as_ref().map_or(String::new(), |s| format!(" why={s:?}"));
+    let mut note = v.why.as_ref().map_or(String::new(), |s| format!(" why={s:?}"));
     if !s.faults.is_empty() {
         note += &format!(" faulted={:?} (a fault in the patched code: no pass of the edit; the JIT undoes it and runs the tests again)", s.faults);
     }
@@ -227,13 +258,50 @@ pub(super) fn complete(v: Verdict, ms: f64) -> Edit {
         None => " borrowck=clean".to_string(),
         Some(first) => format!(" borrowck=failed errors={borrow_errors} first={first:?} (the borrow check of a body a save changed: no pass of the edit)"),
     };
-    println!("testverdict group={} ran={ran} passed={passed} failed={failed} ms={ms:.1} selected={selected} skipped={skipped}{note}", s.edit.group);
+    println!("{line}{note}");
     use std::io::Write;
     let _ = std::io::stdout().flush();
+    s
+}
+
+/// Park outside the compiler owner until the next verified edit.
+pub(super) fn complete(v: Verdict, ms: f64) -> Edit {
+    let ready = &LIVE.get().unwrap().1;
+    let mut s = publish(v, ms);
     s.waiting = true;
     ready.notify_all();
     while s.waiting { s = ready.wait(s).unwrap(); }
     s.edit.clone()
+}
+
+/// A return from main or an exit from any program thread ends one plain test run.
+pub(crate) fn plain_ended(code: i32) {
+    if let Some(run) = PLAIN_TEST.get() {
+        if crate::owner::in_fork_child() { return; }
+        // A detached thread may exit as main returns. Only the first thread runs exit handlers,
+        // including one that calls exit again, and waits for the save.
+        let thread = std::thread::current().id();
+        if *HELD_BY.get_or_init(|| thread) != thread {
+            loop { std::thread::park(); }
+        }
+        crate::os::proc::run_program_atexit();
+        let _k = crate::zone_alloc::kept();
+        plain_verdict(&run.name, code, run.started.elapsed().as_secs_f64() * 1000.0, &run.save);
+    }
+}
+
+fn plain_verdict(name: &str, code: i32, ms: f64, save: &crate::reload::host::TestSave) -> ! {
+    crate::reload::inputs_wake();
+    // The program's last write may have ended without a newline.
+    println!();
+    let edit = publish(Verdict::plain(name, code), ms).edit.clone();
+    // Leave the patch watcher at wait_initial: the next run starts with fresh statics and threads.
+    if let Err(e) = save.wait(crate::run::app_dirs()) {
+        eprintln!("relax test: watching for a save: {e}");
+    } else {
+        restart(edit, "source saved: the harness = false target runs again from its start");
+    }
+    std::process::exit(1);
 }
 
 /// Watcher startup waits for the initial verdict, including the test threads' cleanup.
@@ -375,5 +443,29 @@ pub(crate) fn restart_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsStr
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
     reset(&HELD_BY, OnceLock::new());
+    reset(&PLAIN_TEST, OnceLock::new());
     reset(&LIVE, OnceLock::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Edit, Verdict};
+    use crate::json::Json;
+
+    #[test]
+    fn plain_exit_status_is_the_live_verdict() {
+        for (code, passed, failed, failures, restarted) in [
+            (0, 1.0, 0.0, vec![], false),
+            (3, 0.0, 1.0, vec!["plain (exit status 3)"], true),
+        ] {
+            let edit = Edit { paths: Vec::new(), group: 0, compile_ms: None, restarted, changed: None, patch: None, reverted: Vec::new() };
+            let (fields, _) = Verdict::plain("plain", code).summary(&edit, 12.0, 0);
+            let event = crate::json::parse(format!("{{{fields}}}").as_bytes()).expect("verdict fields are JSON");
+            assert!(matches!(event.get("ran"), Some(Json::Num(n)) if *n == 1.0), "ran counts one invocation for exit {code}");
+            assert!(matches!(event.get("passed"), Some(Json::Num(n)) if *n == passed), "passed counts exit zero for exit {code}");
+            assert!(matches!(event.get("failed"), Some(Json::Num(n)) if *n == failed), "failed counts a nonzero exit for exit {code}");
+            assert!(matches!(event.get("failures"), Some(Json::Arr(v)) if v.iter().map(Json::str).eq(failures)), "failures names the target and exit status for exit {code}");
+            assert!(matches!(event.get("restarted"), Some(Json::Bool(b)) if *b == restarted), "restarted describes this edit for exit {code}");
+        }
+    }
 }

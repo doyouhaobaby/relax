@@ -12,7 +12,7 @@
 //! is an error that names the package's targets.
 //! A `harness = false` target runs as a plain program (`makepad run --plain-test --subject ..`),
 //! as cargo runs it: its exit status is its verdict.
-//! `--live` keeps one harness target (default: the lib, else the package's only harness target) running across source edits.
+//! `--live` runs one test target across source edits (default: the lib, else the package's only harness target).
 //! Every run builds with the cargo profile `cargo test` takes: `test` (debug assertions and
 //! overflow checks as the workspace's `[profile.test]` / `[profile.dev]` set them, both on by
 //! default), `release` with `--release`, another with `--profile <name>` (run.rs `--profile`,
@@ -245,7 +245,7 @@ pub fn cmd_test_package(args: &[String], grants: &[String]) -> i32 {
             return if live && !named { 2 } else { 101 };
         }
     };
-    if live && (runs.len() != 1 || runs[0].as_ref().is_some_and(|r| r.1)) { return live_usage(); }
+    if live && !live_accepts(&runs) { return live_usage(); }
     let exe = match crate::dirs::loader_exe() {
         Ok(e) => e,
         Err(e) => {
@@ -622,8 +622,12 @@ mod stop {
     }
 }
 
+fn live_accepts(runs: &[Option<(String, bool)>]) -> bool {
+    runs.len() == 1
+}
+
 fn live_usage() -> i32 {
-    eprintln!("usage: {tool} test --live <package> [--lib | --bin <name> | --test <name>] [-- <test args>] (exactly one harness target; default: the lib, else the package's only one)", tool = crate::tool_name());
+    eprintln!("usage: {tool} test --live <package> [--lib | --bin <name> | --test <name>] [-- <test args>] (exactly one test target; default: the lib, else the package's only harness target)", tool = crate::tool_name());
     2
 }
 
@@ -713,6 +717,16 @@ fn is_rust_block(info: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_accepts_one_test_target() {
+        use super::live_accepts;
+        let plain = Some(("tests/plain.rs".to_string(), true));
+        let harness = Some(("tests/suite.rs".to_string(), false));
+        assert!(live_accepts(std::slice::from_ref(&plain)), "one plain target runs live");
+        assert!(live_accepts(std::slice::from_ref(&harness)), "one harness target runs live");
+        assert!(!live_accepts(&[plain, harness]), "two targets cannot share a live run");
+    }
+
     #[test]
     fn a_selector_that_matches_nothing_names_the_real_targets() {
         use super::{select_tests, TestSelection};
