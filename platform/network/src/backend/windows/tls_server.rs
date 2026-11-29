@@ -12,6 +12,8 @@
 use std::ffi::c_void;
 use std::io;
 use std::net::TcpStream;
+use std::time::Instant;
+use crate::tls::ServerKey;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Once};
 use crate::tls::{engine::SocketPump, TlsEngine, TlsIdentity};
@@ -731,7 +733,10 @@ unsafe impl Sync for ServerCredential {}
 pub struct ServerConfig(Arc<ServerCredential>);
 
 impl ServerConfig {
-    pub fn new(cert_der: &[u8], key: &[u8; 97]) -> io::Result<Self> {
+    pub fn new(cert_der: &[u8], key: &ServerKey) -> io::Result<Self> {
+        let ServerKey::P256(key) = key else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "RSA server keys are served on Linux only"));
+        };
         Self::create(cert_der, key, false, SP_PROT_TLS1_2 | SP_PROT_TLS1_3)
     }
 
@@ -768,9 +773,9 @@ impl ServerConfig {
         Ok(Self(Arc::new(ServerCredential { cred, cert, _key: stored })))
     }
 
-    pub fn accept(&self, tcp: TcpStream) -> io::Result<ServerStream> {
+    pub fn accept(&self, tcp: TcpStream, deadline: Option<Instant>) -> io::Result<ServerStream> {
         let native = NativeEngine::new(Side::Server(self.clone()), false);
-        SocketPump::handshake(tcp, TlsEngine::start(native, None, false, None)?, None)
+        SocketPump::handshake(tcp, TlsEngine::start(native, None, false, None)?, deadline)
     }
 }
 
@@ -1266,8 +1271,8 @@ mod tests {
     #[test]
     fn each_server_config_deletes_the_key_it_stored() {
         let identity = crate::tls::TlsIdentity::in_memory(generate_p256().unwrap(), "makepad stored key test", None).unwrap();
-        let first = ServerConfig::new(&identity.cert_der, &identity.key).unwrap();
-        let second = ServerConfig::new(&identity.cert_der, &identity.key).unwrap();
+        let first = ServerConfig::new(&identity.cert_der, &crate::tls::ServerKey::P256(identity.key)).unwrap();
+        let second = ServerConfig::new(&identity.cert_der, &crate::tls::ServerKey::P256(identity.key)).unwrap();
         let (first_key, second_key) = (first.0._key.0.clone(), second.0._key.0.clone());
         assert_ne!(first_key, second_key, "one identity, a key per config");
         assert!(stored(&first_key) && stored(&second_key), "each config stored its key");
@@ -1328,7 +1333,7 @@ mod tests {
         });
         let (tcp, _) = listener.accept().unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let mut served = second.accept(tcp).expect("the remaining config still serves with its own key");
+        let mut served = second.accept(tcp, None).expect("the remaining config still serves with its own key");
         let mut byte = [0u8; 1];
         served.read_exact(&mut byte).unwrap();
         served.write_all(&byte).and_then(|()| served.flush()).unwrap();

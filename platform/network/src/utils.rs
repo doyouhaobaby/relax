@@ -1,5 +1,6 @@
+use crate::http_server::HttpStream;
 use std::io::prelude::*;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 pub const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -48,20 +49,21 @@ fn status_reason(code: u16) -> &'static str {
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "Error",
     }
 }
 
-pub fn http_error_out(tcp_stream: TcpStream, code: u16) {
+pub fn http_error_out<S: HttpStream>(tcp_stream: S, code: u16) {
     http_error_out_until(tcp_stream, code, None, Instant::now() + HTTP_ERROR_WRITE_TIMEOUT);
 }
 
 /// Writes the HTTP error and closes the connection. The write gets at least five
 /// seconds, even if the request deadline has passed, and keeps any later deadline.
-pub fn http_error_out_until(
-    mut tcp_stream: TcpStream,
+pub fn http_error_out_until<S: HttpStream>(
+    mut tcp_stream: S,
     code: u16,
     allow: Option<&str>,
     deadline: Instant,
@@ -76,11 +78,11 @@ pub fn http_error_out_until(
         .as_bytes(),
         deadline.max(Instant::now() + HTTP_ERROR_WRITE_TIMEOUT),
     );
-    let _ = tcp_stream.shutdown(Shutdown::Both);
+    tcp_stream.close();
 }
 
-pub fn write_bytes_to_tcp_stream_until(
-    tcp_stream: &mut TcpStream,
+pub fn write_bytes_to_tcp_stream_until<S: HttpStream>(
+    tcp_stream: &mut S,
     bytes: &[u8],
     deadline: Instant,
 ) -> bool {
@@ -104,7 +106,7 @@ pub fn write_bytes_to_tcp_stream_until(
     true
 }
 
-pub fn http_method_not_allowed_out(tcp_stream: TcpStream, allow: &str) {
+pub fn http_method_not_allowed_out<S: HttpStream>(tcp_stream: S, allow: &str) {
     http_error_out_until(
         tcp_stream,
         405,
@@ -196,7 +198,7 @@ fn find_head_end(buf: &[u8], search_from: usize) -> Option<usize> {
         .map(|p| start + p + 4)
 }
 
-fn set_remaining_read_timeout(stream: &TcpStream, deadline: Instant) -> Result<(), HttpHeadError> {
+fn set_remaining_read_timeout<S: HttpStream>(stream: &S, deadline: Instant) -> Result<(), HttpHeadError> {
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .filter(|duration| !duration.is_zero())
@@ -214,12 +216,12 @@ impl HttpServerHeaders {
             .find_map(|line| split_header_line(line, name))
     }
 
-    pub fn from_tcp_stream(tcp_stream: &mut TcpStream) -> Option<(HttpServerHeaders, Vec<u8>)> {
+    pub fn from_tcp_stream<S: HttpStream>(tcp_stream: &mut S) -> Option<(HttpServerHeaders, Vec<u8>)> {
         Self::from_tcp_stream_until(tcp_stream, Instant::now() + HTTP_READ_TIMEOUT).ok()
     }
 
-    pub fn from_tcp_stream_until(
-        tcp_stream: &mut TcpStream,
+    pub fn from_tcp_stream_until<S: HttpStream>(
+        tcp_stream: &mut S,
         deadline: Instant,
     ) -> Result<(HttpServerHeaders, Vec<u8>), HttpHeadError> {
         let addr = tcp_stream.peer_addr().map_err(|_| HttpHeadError::BadRequest)?;

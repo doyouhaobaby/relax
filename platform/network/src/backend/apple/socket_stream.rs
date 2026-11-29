@@ -181,7 +181,7 @@ impl NativeEngine {
     }
 
     pub(crate) fn strict_server(identity: &TlsIdentity) -> io::Result<Self> {
-        crate::tls::platform::ServerConfig::new(&identity.cert_der, &identity.key)?.engine(true)
+        crate::tls::platform::ServerConfig::new(&identity.cert_der, &crate::tls::ServerKey::P256(identity.key))?.engine(true)
     }
 
     pub(crate) fn server(identity: SecIdentityRef, strict: bool) -> io::Result<Self> {
@@ -475,7 +475,7 @@ mod tests {
     #[test]
     fn tls_strict_client_refuses_a_renegotiation_request() {
         let id = identity();
-        let config = crate::tls::platform::ServerConfig::new(&id.cert_der, &id.key).unwrap();
+        let config = crate::tls::platform::ServerConfig::new(&id.cert_der, &crate::tls::ServerKey::P256(id.key)).unwrap();
         let native = config.engine(false).unwrap();
         assert_eq!(unsafe { SSLSetSessionOption(native.ssl_context, ALLOW_RENEGOTIATION, true) }, SSL_OK);
         let mut server = TlsEngine::start(native, None, false, None).unwrap();
@@ -497,7 +497,7 @@ mod tests {
     #[test]
     fn tls_strict_server_requires_a_full_certificate_handshake() {
         let id = identity();
-        let config = crate::tls::platform::ServerConfig::new(&id.cert_der, &id.key).unwrap();
+        let config = crate::tls::platform::ServerConfig::new(&id.cert_der, &crate::tls::ServerKey::P256(id.key)).unwrap();
         let cache_key = next_peer_id();
         // Request resumption from the second connection, with the same key
         // and server certificate. A server-auth break proves a full handshake.

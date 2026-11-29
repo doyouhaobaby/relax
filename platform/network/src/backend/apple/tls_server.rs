@@ -5,6 +5,8 @@
 use std::ffi::c_void;
 use std::io;
 use std::net::TcpStream;
+use std::time::Instant;
+use crate::tls::ServerKey;
 use std::ptr;
 
 use makepad_apple_sys::{
@@ -292,7 +294,10 @@ unsafe impl Send for ServerConfig {}
 unsafe impl Sync for ServerConfig {}
 
 impl ServerConfig {
-    pub fn new(cert_der: &[u8], key: &[u8; 97]) -> io::Result<Self> {
+    pub fn new(cert_der: &[u8], key: &ServerKey) -> io::Result<Self> {
+        let ServerKey::P256(key) = key else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "RSA server keys are served on Linux only"));
+        };
         let key = load_key(key)?;
         unsafe {
             let data = CFDataCreate(ptr::null(), cert_der.as_ptr(), cert_der.len() as isize);
@@ -314,9 +319,9 @@ impl ServerConfig {
         NativeEngine::server(self.identity, strict)
     }
 
-    pub fn accept(&self, tcp: TcpStream) -> io::Result<ServerStream> {
+    pub fn accept(&self, tcp: TcpStream, deadline: Option<Instant>) -> io::Result<ServerStream> {
         let engine = crate::tls::TlsEngine::start(self.engine(false)?, None, false, None)?;
-        ServerStream::handshake(tcp, engine, None)
+        ServerStream::handshake(tcp, engine, deadline)
     }
 }
 
