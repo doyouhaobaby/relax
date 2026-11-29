@@ -235,6 +235,9 @@ pub struct Punch {
     next_probe_at: u64,
     last_sent: u64,
     last_heard: u64,
+    /// The next keepalive on an open path after [`Punch::local_changed`], at the burst pace, until
+    /// the peer is heard again.
+    hurry: Option<u64>,
 }
 
 /// Whether `packet` is a punch datagram of this version (for the caller's demultiplexing).
@@ -282,6 +285,7 @@ impl Punch {
             next_probe_at: now,
             last_sent: now,
             last_heard: now,
+            hurry: None,
         }
     }
 
@@ -368,6 +372,7 @@ impl Punch {
         self.add(addr, Turn::Every);
         self.state = State::Open { peer: addr, since: now };
         self.last_heard = now;
+        self.hurry = None;
         self.held = None;
         self.heard_unopened = None;
         event
@@ -385,6 +390,19 @@ impl Punch {
             self.config.slow_interval_ms
         } else {
             self.config.idle_interval_ms
+        }
+    }
+
+    /// This side's own address may have changed: its socket was bound again, or its route out
+    /// changed. On an open path a probe goes to the peer at once, and the keepalives keep the burst
+    /// pace until the peer is heard again, so the way out from the new place opens and the peer
+    /// hears it within a round trip. A punch still looking probes every target at once, at the
+    /// burst pace. It selects nothing: only a verified ack, or the channel on top, moves a path.
+    pub fn local_changed(&mut self, now: u64) {
+        self.burst_from = now;
+        self.next_probe_at = now;
+        if let State::Open { .. } = self.state {
+            self.hurry = Some(now);
         }
     }
 
@@ -411,6 +429,7 @@ impl Punch {
                 }
                 self.held = None;
                 self.first_heard = None;
+                self.hurry = None;
                 self.burst_from = now;
                 self.next_probe_at = now;
                 event = Some(Event::Quiet(peer));
@@ -423,7 +442,11 @@ impl Punch {
         let mut out = Vec::new();
         match self.state {
             State::Open { peer, .. } => {
-                if now.saturating_sub(self.last_sent) >= self.config.keepalive_ms {
+                if self.hurry.is_some_and(|at| now >= at) {
+                    out.push((peer, probe(&self.config.tag, &self.nonce)));
+                    self.last_sent = now;
+                    self.hurry = Some(now + self.probe_interval(now).min(self.config.keepalive_ms));
+                } else if now.saturating_sub(self.last_sent) >= self.config.keepalive_ms {
                     out.push((peer, probe(&self.config.tag, &self.nonce)));
                     self.last_sent = now;
                 }
@@ -449,7 +472,8 @@ impl Punch {
     /// When [`Punch::poll`] next has something to do.
     pub fn next_wake(&self) -> u64 {
         match self.state {
-            State::Open { .. } => (self.last_sent + self.config.keepalive_ms).min(self.last_heard + self.config.quiet_ms),
+            State::Open { .. } => (self.last_sent + self.config.keepalive_ms).min(self.last_heard + self.config.quiet_ms)
+                .min(self.hurry.unwrap_or(u64::MAX)),
             State::Punching { .. } | State::Quiet { .. } => self.held_candidate().map_or(self.next_probe_at, |(_, deadline)| self.next_probe_at.min(deadline)),
         }
     }
@@ -500,6 +524,7 @@ impl Punch {
                 let event = match self.peer() {
                     Some(peer) if peer == from => {
                         self.last_heard = now;
+                        self.hurry = None;
                         None
                     }
                     Some(_) if self.preferred.is_some() => None,
@@ -523,6 +548,7 @@ impl Punch {
     pub fn note_heard(&mut self, from: SocketAddr, now: u64) {
         if self.peer() == Some(from) {
             self.last_heard = self.last_heard.max(now);
+            self.hurry = None;
         }
     }
 }
@@ -1106,5 +1132,49 @@ mod tests {
         assert_eq!(punch.next_wake(), last + 2_000, "an ack brings the next probe at once");
         assert_eq!(punch.poll(last + 2_000).0.len(), 2, "to both targets");
         assert_eq!(punch.next_wake(), last + 2_100, "and the fast pace is back");
+    }
+
+    #[test]
+    fn a_local_change_probes_the_open_peer_at_once_and_hurries_until_it_is_heard() {
+        let peer: SocketAddr = "198.51.100.23:51820".parse().unwrap();
+        let mut punch = Punch::new(Config::new([1; 8], KEY), peer, [9; 8], 0);
+        punch.handle(peer, &ack(&KEY, &[1; 8], &[9; 8], &[7; 8]), 10);
+        assert!(matches!(punch.state(), State::Open { .. }), "the peer's ack opens the path");
+        let keepalive = punch.config.keepalive_ms;
+        assert_eq!(punch.poll(keepalive).0, [(peer, probe(&[1; 8], &[9; 8]))], "an open path keeps alive at its pace");
+        // The socket was bound again at 20 s: the peer hears from the new place at once.
+        let t = 20_000;
+        punch.local_changed(t);
+        assert_eq!(punch.next_wake(), t, "a local change wakes the punch at once");
+        let (sent, event) = punch.poll(t);
+        assert_eq!((sent, event), (vec![(peer, probe(&[1; 8], &[9; 8]))], None), "one probe to the open peer, and no new path");
+        assert_eq!(punch.next_wake(), t + 100, "then the burst pace");
+        let mut hurried = 0;
+        let mut at = t + 100;
+        while at < t + 1_000 {
+            hurried += punch.poll(at).0.len();
+            at = punch.next_wake();
+        }
+        assert_eq!(hurried, 9, "a probe every 100 ms while the peer is not heard");
+        assert_eq!(punch.peer(), Some(peer), "hurrying moves nothing");
+        // The peer's answer ends it, and the keepalive pace is back.
+        punch.handle(peer, &ack(&KEY, &[1; 8], &[9; 8], &[7; 8]), at);
+        assert_eq!(punch.next_wake(), at - 100 + keepalive, "hearing the peer ends the hurry");
+        // So does an authenticated datagram from the layer above.
+        punch.local_changed(at + 1);
+        punch.poll(at + 1);
+        punch.note_heard(peer, at + 2);
+        assert_eq!(punch.next_wake(), at + 1 + keepalive, "the channel on top hearing the peer ends it too");
+        // A punch still looking goes back to its burst.
+        let mut looking = Punch::new(Config::new([1; 8], KEY).idle(10_000, 17_000), peer, [9; 8], 0);
+        let mut at = 0;
+        while at < 12_000 { looking.poll(at); at = looking.next_wake().max(at + 1); }
+        looking.poll(at);
+        assert_eq!(looking.next_wake(), at + 17_000, "the looking punch reached its idle pace");
+        let at = at + 1;
+        looking.local_changed(at);
+        assert_eq!(looking.next_wake(), at, "a looking punch probes at once after a local change");
+        looking.poll(at);
+        assert_eq!(looking.next_wake(), at + 100, "at the burst pace");
     }
 }

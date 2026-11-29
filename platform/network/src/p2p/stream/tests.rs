@@ -294,6 +294,65 @@ fn rebound_nat_waits_for_the_challenge_echo() {
 }
 
 #[test]
+fn a_ping_after_a_local_change_moves_the_peer_within_a_round_trip() {
+    let mut w = Pair::new(36);
+    w.open();
+    w.keys();
+    // Both sides are quiet: the keepalive is 15 s away.
+    assert_eq!(w.streams[0].write(b"hello"), 5, "one write ends the unsigned cutover");
+    w.until(|w| !w.streams[1].rx.ready.is_empty());
+    drain(&mut w.streams[1], &mut Vec::new());
+    // Run past the first keepalive, so the next one is 15 s off.
+    let quiet_until = w.net.now() + 16_000;
+    w.until(|w| {
+        let now = w.net.now();
+        now >= quiet_until && w.net.next_at().is_none()
+            && w.streams.iter().all(|s| s.next_timeout().is_some_and(|at| at > now + 10_000))
+    });
+    let old = w.streams[1].peer();
+    // The client's way out changed (its socket was bound again behind a NAT that forgot it).
+    w.net.flush_mappings(w.nat[0]);
+    let changed = w.net.now();
+    w.streams[0].ping_now();
+    assert!(w.streams[0].next_timeout().is_some_and(|at| at <= changed), "a ping is due at once, not at the keepalive");
+    w.until(|w| w.streams[1].peer() != old);
+    assert!(w.net.now() < changed + 1_000, "the server validated the new path within a round trip, not at the keepalive: {} ms",
+        w.net.now() - changed);
+    assert_eq!(w.streams.each_ref().map(Stream::state), [State::Open; 2], "the stream stays open across the move");
+    assert_eq!(w.streams[1].write(b"back"), 4, "the server writes on the new path");
+    w.until(|w| !w.streams[0].rx.ready.is_empty());
+    let mut back = Vec::new();
+    drain(&mut w.streams[0], &mut back);
+    assert_eq!(back, b"back", "and the client reads it");
+}
+
+#[test]
+fn a_short_keepalive_pings_every_period_and_the_usual_one_comes_back() {
+    let mut w = Pair::new(37);
+    w.open();
+    w.keys();
+    let quiet = |w: &mut Pair, period: u64| {
+        let mut pings = Vec::new();
+        let until = w.net.now() + 5 * period;
+        while w.net.now() < until {
+            let now = w.net.now();
+            w.step_with(|i, _, bytes| { if i == 0 && kind(bytes) == PING { pings.push(now); } true });
+        }
+        pings
+    };
+    w.streams[0].set_keepalive(Some(1_000));
+    let pings = quiet(&mut w, 1_000);
+    assert!(pings.len() >= 4 && pings.windows(2).all(|p| p[1] - p[0] <= 1_000),
+        "a quiet stream with a 1 s keepalive pings every second: {pings:?}");
+    assert_eq!(w.streams.each_ref().map(Stream::state), [State::Open; 2], "and stays open");
+    w.streams[0].set_keepalive(None);
+    let start = w.net.now();
+    let pings = quiet(&mut w, KEEPALIVE);
+    assert!(pings.iter().all(|t| *t >= start + KEEPALIVE - 1_000) && pings.windows(2).all(|p| p[1] - p[0] >= KEEPALIVE),
+        "the usual keepalive is back once the short one is cleared: {pings:?}");
+}
+
+#[test]
 fn both_peers_move_and_unreachable_peers_time_out() {
     let mut w = Pair::new(44);
     w.open();

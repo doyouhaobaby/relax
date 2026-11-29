@@ -229,6 +229,10 @@ pub struct Stream {
     linger_until: Option<u64>,
     pace: Option<Pace>,
     sent_bytes: u64,
+    /// The layer above asked for a datagram now ([`Stream::ping_now`]).
+    ping_due: bool,
+    /// How long the stream stays quiet before a PING ([`Stream::set_keepalive`]).
+    keepalive: u64,
 }
 
 impl Stream {
@@ -268,6 +272,8 @@ impl Stream {
             linger_until: None,
             pace: None,
             sent_bytes: 0,
+            ping_due: false,
+            keepalive: KEEPALIVE,
         }
     }
 
@@ -298,6 +304,19 @@ impl Stream {
 
     /// Bytes of every datagram this stream has handed out to send, of every kind, since it was
     /// made.
+    /// This side's own address may have changed. The next poll sends at least a PING, verified
+    /// once keys are installed, so the peer validates the new path within a round trip instead of
+    /// at the next keepalive.
+    pub fn ping_now(&mut self) {
+        self.ping_due = self.state == State::Open;
+    }
+
+    /// How long the stream may stay quiet before it sends a PING: `None` is the usual 15 s. A
+    /// shorter time lets the peer see a changed path sooner, at one small datagram per period.
+    pub fn set_keepalive(&mut self, period_ms: Option<u64>) {
+        self.keepalive = period_ms.unwrap_or(KEEPALIVE).max(ACK_DELAY);
+    }
+
     pub fn sent_bytes(&self) -> u64 {
         self.sent_bytes
     }
@@ -544,7 +563,7 @@ impl Stream {
         } else if self.rx.ack_at.is_some_and(|at| at <= now_ms) {
             ACK
         } else {
-            if (!probe_due && now_ms < self.last_sent + KEEPALIVE) || self.linger_until.is_some() {
+            if (!probe_due && !self.ping_due && now_ms < self.last_sent + self.keepalive) || self.linger_until.is_some() {
                 return None;
             }
             self.probe_at = now_ms + probe_interval;
@@ -567,6 +586,7 @@ impl Stream {
         }
         if !matches!(kind, CHALLENGE | RESPONSE) {
             self.last_sent = now_ms;
+            self.ping_due = false;
             self.rx.ack_at = None;
             self.rx.echo = 0;
             self.rx.unacked = 0;
@@ -603,7 +623,7 @@ impl Stream {
                 if self.tx.blocked_on_credit() {
                     at = at.min(self.probe_at);
                 }
-                at = at.min(self.last_sent + KEEPALIVE);
+                at = at.min(if self.ping_due { self.now } else { self.last_sent + self.keepalive });
             }
         }
         Some(at)
