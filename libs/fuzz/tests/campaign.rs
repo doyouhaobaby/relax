@@ -1,15 +1,14 @@
-//! Campaign deaths. The parent test re-executes this test binary: `fuzz_toy_deep` and
-//! `fuzz_toy_abort` are the children it runs. In a plain test run they have no seeds and no smoke
-//! budget, so they do nothing.
+//! Campaign deaths and hangs. The parent re-executes this test binary for each toy target.
+//! In a plain test run the toys have no seeds or smoke budget and return on the empty input.
 
 #![cfg(unix)]
 
 use std::hint::black_box;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use makepad_fuzz::campaign::{classify_death, parent, CampaignConfig};
-use makepad_fuzz::{Class, Finding, Target};
+use makepad_fuzz::campaign::{classify_death, parent, CampaignConfig, HANG_FLOOR};
+use makepad_fuzz::{stage, Class, Finding, Stage, Target};
 
 fn recurse(depth: u64) -> u64 {
     let mut frame = [0u8; 256];
@@ -37,6 +36,39 @@ fn abort(input: &[u8]) {
 static TOY_DEEP: Target = Target { name: "toy_deep", run: deep, dict: &[b"deep"], max_len: 8, stack_bytes: 256 << 10, smoke_execs: 0, ..Target::BASE };
 static TOY_ABORT: Target = Target { name: "toy_abort", run: abort, dict: &[b"abrt"], max_len: 8, stack_bytes: 256 << 10, smoke_execs: 0, ..Target::BASE };
 
+static READ: Stage = Stage("read");
+static WAIT: Stage = Stage("wait");
+
+fn sleep_forever() -> ! {
+    loop {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn hang(input: &[u8]) {
+    if input.is_empty() {
+        return;
+    }
+    stage(&READ, input.len() as u64);
+    if input.windows(4).any(|window| window == b"hang") {
+        stage(&WAIT, 7);
+        sleep_forever();
+    }
+}
+
+fn spin(input: &[u8]) {
+    if input.is_empty() {
+        return;
+    }
+    if input.windows(4).any(|window| window == b"spin") {
+        sleep_forever();
+    }
+    stage(&READ, input.len() as u64);
+}
+
+static TOY_HANG: Target = Target { name: "toy_hang", run: hang, dict: &[b"hang"], max_len: 8, stack_bytes: 256 << 10, smoke_execs: 0, ..Target::BASE };
+static TOY_SPIN: Target = Target { name: "toy_spin", run: spin, dict: &[b"spin"], max_len: 8, stack_bytes: 256 << 10, smoke_execs: 0, ..Target::BASE };
+
 #[test]
 fn fuzz_toy_deep() {
     makepad_fuzz::run(&TOY_DEEP, &[]);
@@ -47,10 +79,20 @@ fn fuzz_toy_abort() {
     makepad_fuzz::run(&TOY_ABORT, &[]);
 }
 
-fn campaign(target: &Target, test: &str) -> Vec<Finding> {
+#[test]
+fn fuzz_toy_hang() {
+    makepad_fuzz::run(&TOY_HANG, &[]);
+}
+
+#[test]
+fn fuzz_toy_spin() {
+    makepad_fuzz::run(&TOY_SPIN, &[]);
+}
+
+fn campaign(target: &Target, test: &str, hang_floor: Duration) -> Vec<Finding> {
     let root = option_env!("CARGO_TARGET_TMPDIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let dir = root.join(format!("makepad-fuzz-campaign-{}-{}", target.name, std::process::id()));
-    let config = CampaignConfig { seconds: 20.0, seed: 1, dir: dir.clone(), test_name: test.to_string(), stop_after_findings: Some(1) };
+    let config = CampaignConfig { seconds: 20.0, seed: 1, dir: dir.clone(), test_name: test.to_string(), stop_after_findings: Some(1), hang_floor };
     let findings = parent(target, &[], &config);
     std::fs::remove_dir_all(&dir).unwrap_or_else(|error| panic!("remove {}: {error}", dir.display()));
     findings
@@ -59,18 +101,40 @@ fn campaign(target: &Target, test: &str) -> Vec<Finding> {
 #[test]
 fn a_child_death_is_classified_and_its_input_kept() {
     let started = Instant::now();
-    let deep = campaign(&TOY_DEEP, "fuzz_toy_deep");
+    let deep = campaign(&TOY_DEEP, "fuzz_toy_deep", HANG_FLOOR);
     assert_eq!(deep.len(), 1, "one finding from the deep toy: {deep:?}");
     assert_eq!(deep[0].class, Class::StackOverflow, "{:?}", deep[0]);
     assert_eq!(deep[0].input, b"deep", "minimised to the marker");
     assert!(!deep[0].flaky, "a stack overflow happens again on replay");
 
-    let abort = campaign(&TOY_ABORT, "fuzz_toy_abort");
+    let abort = campaign(&TOY_ABORT, "fuzz_toy_abort", HANG_FLOOR);
     assert_eq!(abort.len(), 1, "one finding from the abort toy: {abort:?}");
     assert_eq!(abort[0].class, Class::Abort, "{:?}", abort[0]);
     assert_eq!(abort[0].signature, "abort:SIGABRT");
     assert_eq!(abort[0].input, b"abrt", "minimised to the marker");
     eprintln!("two campaign deaths found and minimised in {:?}", started.elapsed());
+}
+
+#[test]
+fn a_hang_names_the_stage_it_stopped_in() {
+    let floor = Duration::from_millis(500);
+    let started = Instant::now();
+    let hang = campaign(&TOY_HANG, "fuzz_toy_hang", floor);
+    let elapsed = started.elapsed();
+    assert_eq!(hang.len(), 1, "one finding from the hang toy: {hang:?}");
+    assert_eq!(hang[0].class, Class::Hang, "the wait in the named stage is a hang");
+    let report = hang[0].stage.as_ref().expect("the hang has a stage report");
+    assert_eq!((&*report.name, report.n), ("wait", 7), "the last stage and number survive the hang");
+    assert!(hang[0].message.contains("wait 7"), "the hang message names the stage and number: {}", hang[0].message);
+    assert!(report.for_ms >= 250, "unchanged samples must retain the entry time: {report:?}");
+    assert!(u128::from(report.for_ms) <= elapsed.as_millis(), "time in the stage fits within the campaign's {elapsed:?}: {report:?}");
+
+    let spin = campaign(&TOY_SPIN, "fuzz_toy_spin", floor);
+    assert_eq!(spin.len(), 1, "one finding from the spin toy: {spin:?}");
+    assert_eq!(spin[0].class, Class::Hang, "the wait before the first stage is a hang");
+    assert_eq!(spin[0].stage, None, "the current exec cannot inherit the previous exec's read stage");
+    assert_eq!(spin[0].message, "no progress, no stage reached in this exec", "the message distinguishes an exec with no stage");
+    eprintln!("two campaign hangs reported in {:?}", started.elapsed());
 }
 
 #[test]

@@ -5,6 +5,7 @@
 //! times, minimises it there, and restarts the child after that input.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
@@ -14,11 +15,11 @@ use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::mutate::Mutator;
 use crate::rng::{self, Rng};
-use crate::{catch, cov, env, env_u64, fnv1a64, hex, minimise_with, parse_hex, Class, Finding, MinimiseProgress, Origin, Target, MINIMISE_TESTS};
+use crate::{catch, cov, env, env_u64, fnv1a64, hex, minimise_with, parse_hex, stage, Class, Finding, MinimiseProgress, Origin, StageReport, Target, MINIMISE_TESTS};
 
 /// The child's ASan settings: stop at the first report, no leak checks, and huge allocations or
 /// runaway memory end as a clean, classifiable report instead of taking the box down.
@@ -31,12 +32,13 @@ pub const ASAN_OPTIONS: &str = "abort_on_error=1:detect_leaks=0:max_allocation_s
 /// How much of a child's stderr the parent keeps to classify its death.
 const STDERR_TAIL: usize = 64 << 10;
 /// A hang is at least this long without the journal moving.
-const HANG_FLOOR: Duration = Duration::from_secs(20);
+pub const HANG_FLOOR: Duration = Duration::from_secs(20);
 /// Or this many median execs, when that is longer.
 const HANG_EXECS: f64 = 1000.0;
 /// How many recent poll windows the median exec time is taken over.
 const RATE_WINDOWS: usize = 64;
 const POLL: Duration = Duration::from_millis(20);
+const STAGE_POLL: Duration = Duration::from_millis(100);
 const REPLAYS: usize = 3;
 const CHILD_LINE: &str = "FUZZ-CHILD-FINDING";
 /// The child's coverage line, about once a minute; the parent prints it with the campaign's time.
@@ -62,6 +64,8 @@ pub struct CampaignConfig {
     pub test_name: String,
     /// End once this many distinct signatures are found.
     pub stop_after_findings: Option<usize>,
+    /// At least this long without the journal moving is a hang.
+    pub hang_floor: Duration,
 }
 
 pub(crate) fn parent_from_env(target: &Target, regress: &[(&str, &[u8])], test_name: String) {
@@ -70,7 +74,7 @@ pub(crate) fn parent_from_env(target: &Target, regress: &[(&str, &[u8])], test_n
         .expect("role campaign needs MAKEPAD_FUZZ_SECONDS, the campaign's length in seconds");
     let dir = env("MAKEPAD_FUZZ_DIR").expect("role campaign needs MAKEPAD_FUZZ_DIR, a scratch directory");
     let seed = fnv1a64(target.name.as_bytes()) ^ env_u64("MAKEPAD_FUZZ_SEED").unwrap_or(0);
-    let config = CampaignConfig { seconds, seed, dir: PathBuf::from(dir), test_name, stop_after_findings: None };
+    let config = CampaignConfig { seconds, seed, dir: PathBuf::from(dir), test_name, stop_after_findings: None, hang_floor: HANG_FLOOR };
     let findings = parent(target, regress, &config);
     let commit = env("MAKEPAD_FUZZ_COMMIT").unwrap_or_else(|| String::from("unknown"));
     let rustc = env("MAKEPAD_FUZZ_RUSTC").unwrap_or_else(|| String::from("unknown"));
@@ -83,12 +87,13 @@ pub(crate) fn parent_from_env(target: &Target, regress: &[(&str, &[u8])], test_n
 }
 
 /// `FUZZ-FINDING <target> <class> <signature after its first ':'> [flaky] len=.. seed=.. exec=..
-/// commit=.. rustc=.. arch=.. hex=..`
+/// [stage=<name>:<n> stage_ms=..] commit=.. rustc=.. arch=.. hex=..`
 pub fn finding_line(target: &str, finding: &Finding, commit: &str, rustc: &str) -> String {
     let rest = finding.signature.split_once(':').map_or(finding.signature.as_str(), |(_, rest)| rest);
     let flaky = if finding.flaky { " flaky" } else { "" };
+    let stage = finding.stage.as_ref().map_or_else(String::new, |s| format!(" stage={}:{} stage_ms={}", s.name, s.n, s.for_ms));
     format!(
-        "FUZZ-FINDING {target} {} {rest}{flaky} len={} seed={:#x} exec={} commit={commit} rustc={rustc} arch={} hex={}",
+        "FUZZ-FINDING {target} {} {rest}{flaky} len={} seed={:#x} exec={}{stage} commit={commit} rustc={rustc} arch={} hex={}",
         finding.class.name(),
         finding.input.len(),
         finding.seed,
@@ -103,6 +108,7 @@ pub fn parent(target: &Target, regress: &[(&str, &[u8])], config: &CampaignConfi
     let _ = regress; // the child builds its pool from the same table
     fs::create_dir_all(&config.dir).unwrap_or_else(|error| panic!("create {}: {error}", config.dir.display()));
     let journal = config.dir.join("journal");
+    let stage_path = config.dir.join("stage");
     let deadline = Instant::now() + Duration::from_secs_f64(config.seconds.max(0.0));
     let enough = |found: &BTreeMap<String, Finding>| config.stop_after_findings.is_some_and(|n| found.len() >= n);
     let mut found: BTreeMap<String, Finding> = BTreeMap::new();
@@ -113,15 +119,28 @@ pub fn parent(target: &Target, regress: &[(&str, &[u8])], config: &CampaignConfi
     let mut skip = BTreeSet::new();
     while Instant::now() < deadline && !enough(&found) {
         let _ = fs::remove_file(&journal);
+        let _ = fs::remove_file(&stage_path);
         let mut child = Running::spawn(config, start, began, &skip);
-        let end = child.watch(deadline, &journal, &mut median, &mut found, &enough);
+        let end = child.watch(deadline, &journal, &mut median, config.hang_floor, &mut found, &enough);
         let stderr = child.finish();
         match end {
             End::Deadline | End::Enough => break,
             End::Hung => {
                 let (exec, input) = read_journal(&journal).expect("a hung child journaled its input");
                 skip.insert(fnv1a64(&input));
-                found.entry(String::from("hang")).or_insert_with(|| campaign_finding(Class::Hang, "hang", "no progress", input, config.seed, exec, false));
+                found.entry(String::from("hang")).or_insert_with(|| {
+                    let mut finding = campaign_finding(Class::Hang, "hang", "no progress", input, config.seed, exec, false);
+                    if let Some((name, n, entered_ms)) = read_stage(&stage_path, exec) {
+                        if name == "-" {
+                            finding.message.push_str(", no stage reached in this exec");
+                        } else {
+                            let for_ms = epoch_ms().saturating_sub(entered_ms);
+                            let _ = write!(finding.message, " in stage {name} {n} for {:.1} s", for_ms as f64 / 1000.0);
+                            finding.stage = Some(StageReport { name, n, for_ms });
+                        }
+                    }
+                    finding
+                });
                 start = exec + 1;
             }
             End::Died(status) => {
@@ -142,7 +161,7 @@ pub fn parent(target: &Target, regress: &[(&str, &[u8])], config: &CampaignConfi
                 if found.contains_key(&signature) {
                     continue;
                 }
-                let limit = median.hang_limit();
+                let limit = median.hang_limit(config.hang_floor);
                 let same = |candidate: &[u8]| replay(config, candidate, limit).is_some_and(|(_, other)| other == signature);
                 let again = (0..REPLAYS).filter(|_| same(&input)).count();
                 let finding = if again == 0 {
@@ -171,7 +190,7 @@ pub fn parent(target: &Target, regress: &[(&str, &[u8])], config: &CampaignConfi
 }
 
 fn campaign_finding(class: Class, signature: &str, message: &str, input: Vec<u8>, seed: u64, exec: u64, flaky: bool) -> Finding {
-    Finding { class, signature: signature.to_string(), message: message.to_string(), input, original: Vec::new(), origin: Origin::Campaign, seed, exec, flaky }
+    Finding { class, signature: signature.to_string(), message: message.to_string(), input, original: Vec::new(), origin: Origin::Campaign, seed, exec, stage: None, flaky }
 }
 
 enum End {
@@ -195,13 +214,13 @@ impl Median {
         self.windows.push(seconds_per_exec);
     }
 
-    fn hang_limit(&self) -> Duration {
+    fn hang_limit(&self, floor: Duration) -> Duration {
         if self.windows.is_empty() {
-            return HANG_FLOOR;
+            return floor;
         }
         let mut sorted = self.windows.clone();
         sorted.sort_by(f64::total_cmp);
-        HANG_FLOOR.max(Duration::from_secs_f64(sorted[sorted.len() / 2] * HANG_EXECS))
+        floor.max(Duration::from_secs_f64(sorted[sorted.len() / 2] * HANG_EXECS))
     }
 }
 
@@ -250,7 +269,7 @@ impl Running {
         Running { child, findings, stdout: Some(stdout), stderr: Some(stderr), tail }
     }
 
-    fn watch(&mut self, deadline: Instant, journal: &Path, median: &mut Median, found: &mut BTreeMap<String, Finding>, enough: &dyn Fn(&BTreeMap<String, Finding>) -> bool) -> End {
+    fn watch(&mut self, deadline: Instant, journal: &Path, median: &mut Median, hang_floor: Duration, found: &mut BTreeMap<String, Finding>, enough: &dyn Fn(&BTreeMap<String, Finding>) -> bool) -> End {
         let mut last_exec = None;
         let mut last_move = Instant::now();
         loop {
@@ -280,7 +299,7 @@ impl Running {
                 }
                 last_exec = exec;
                 last_move = now;
-            } else if now.duration_since(last_move) > median.hang_limit() {
+            } else if now.duration_since(last_move) > median.hang_limit(hang_floor) {
                 return End::Hung;
             }
             thread::sleep(POLL);
@@ -351,7 +370,7 @@ fn parse_child_line(line: &str, seed: u64) -> Option<Finding> {
     let exec = fields.next()?.parse().ok()?;
     let input = parse_hex(fields.next()?)?;
     let message = fields.next().unwrap_or("").replace("\\n", "\n");
-    Some(Finding { class, signature, message, input, original: Vec::new(), origin: Origin::Campaign, seed, exec, flaky: false })
+    Some(Finding { class, signature, message, input, original: Vec::new(), origin: Origin::Campaign, seed, exec, stage: None, flaky: false })
 }
 
 /// The journal: `[exec u64 LE][len u32 LE][bytes]`, rewritten at offset 0 before every exec.
@@ -366,6 +385,22 @@ fn read_journal_exec(path: &Path) -> Option<u64> {
     let mut head = [0u8; 8];
     File::open(path).ok()?.read_exact_at(&mut head, 0).ok()?;
     Some(u64::from_le_bytes(head))
+}
+
+/// Reads the name, number and entry time from a complete record for the journaled exec.
+fn read_stage(path: &Path, exec: u64) -> Option<(String, u64, u64)> {
+    let record = fs::read_to_string(path).ok()?;
+    let mut fields = record.strip_suffix('\n')?.split(' ');
+    if fields.next()?.parse::<u64>().ok()? != exec {
+        return None;
+    }
+    let entered_ms = fields.next()?.parse().ok()?;
+    let n = fields.next()?.parse().ok()?;
+    let name = fields.next()?;
+    if name.is_empty() || name.contains(char::is_whitespace) || fields.next().is_some() {
+        return None;
+    }
+    Some((name.to_string(), n, entered_ms))
 }
 
 /// Runs `input` once in a fresh process (role `one`). `None` when it passed; a run longer than
@@ -579,9 +614,38 @@ pub(crate) fn child_from_env(target: &Target, regress: &[(&str, &[u8])]) {
             }
         }
     });
+    let stage_dir = dir.clone();
+    thread::Builder::new().name(String::from("fuzz-stage")).spawn(move || poll_stage(&stage_dir)).expect("spawn the campaign stage sampler");
     let journal = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("journal")).expect("open the journal");
     catch::install_hook();
     crate::on_thread(target.stack_bytes, true, || child_loop(target, regress, seed, start, &journal, &dir));
+}
+
+fn epoch_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+/// Replaces the stage record on a change. The timestamp is when the sampler first saw it.
+fn poll_stage(dir: &Path) {
+    let tmp = dir.join("stage.tmp");
+    let path = dir.join("stage");
+    let mut last = None;
+    let mut line = String::new();
+    loop {
+        let (exec, at, n) = stage::sample();
+        let sample = (exec, at.map(std::ptr::from_ref), n);
+        if last != Some(sample) {
+            let entered_ms = epoch_ms();
+            last = Some(sample);
+            line.clear();
+            let _ = write!(line, "{exec} {entered_ms} {n} ");
+            let name = at.map_or("-", |stage| stage.0);
+            line.extend(name.chars().map(|c| if c.is_whitespace() || c == ':' { '_' } else { c }));
+            line.push('\n');
+            let _ = fs::write(&tmp, &line).and_then(|()| fs::rename(&tmp, &path));
+        }
+        thread::sleep(STAGE_POLL);
+    }
 }
 
 /// A corpus entry: kept for the rest of the child's life, which ends with the campaign.
@@ -619,8 +683,10 @@ fn child_loop(target: &Target, regress: &[(&str, &[u8])], seed: u64, start: u64,
     // Each entry runs once first, so the map starts from what the corpus already reaches. These
     // runs take the first exec numbers, so the parent sees them move like any other.
     for (index, &entry) in corpus.iter().enumerate() {
-        journal_input(journal, &mut record, start + index as u64, entry);
+        let exec = start + index as u64;
+        journal_input(journal, &mut record, exec, entry);
         cov::reset();
+        stage::begin(exec);
         let _ = catch::call(target.run, entry);
         cov::merge_new(&mut virgin);
     }
@@ -649,6 +715,7 @@ fn child_loop(target: &Target, regress: &[(&str, &[u8])], seed: u64, start: u64,
         }
         journal_input(journal, &mut record, k, &input);
         cov::reset();
+        stage::begin(k);
         let failure = catch::call(target.run, &input);
         let new = cov::merge_new(&mut virgin);
         match failure {
@@ -689,6 +756,17 @@ fn child_loop(target: &Target, regress: &[(&str, &[u8])], seed: u64, start: u64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finding_line_names_the_hung_stage() {
+        let mut finding = campaign_finding(Class::Hang, "hang", "no progress", vec![0xab], 1, 3, false);
+        finding.stage = Some(crate::StageReport { name: String::from("wait"), n: 7, for_ms: 812 });
+        assert_eq!(
+            finding_line("toy", &finding, "abc", "test"),
+            format!("FUZZ-FINDING toy hang hang len=1 seed=0x1 exec=3 stage=wait:7 stage_ms=812 commit=abc rustc=test arch={} hex=ab", std::env::consts::ARCH),
+            "the stage fields follow the exec in the finding line",
+        );
+    }
 
     #[test]
     fn a_minimising_line_reads_as_a_stats_line() {

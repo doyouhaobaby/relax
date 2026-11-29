@@ -19,6 +19,9 @@
 //!   `MAKEPAD_FUZZ_SECONDS` prints one `FUZZ-FINDING` line per distinct signature (exit 3 if any).
 //! - `child`: a campaign's mutate-run loop, journaling each input before it runs.
 //! - `one`: runs the single input at `MAKEPAD_FUZZ_INPUT` once, uncaught.
+//!
+//! A target can call [`stage()`] with a static [`Stage`] and a number. A campaign hang reports
+//! the last stage sampled for that input and how long ago the engine first saw it.
 
 mod catch;
 pub mod cov;
@@ -26,12 +29,14 @@ mod minimise;
 pub mod gen;
 pub mod mutate;
 pub mod rng;
+mod stage;
 #[cfg(unix)]
 pub mod campaign;
 
 pub use catch::Failure;
 pub use minimise::{minimise, minimise_with, MinimiseProgress, MINIMISE_TESTS};
 pub use rng::{fnv1a64, Rng};
+pub use stage::{stage, Stage, StageReport};
 
 use mutate::Mutator;
 
@@ -134,6 +139,8 @@ pub struct Finding {
     pub origin: Origin,
     pub seed: u64,
     pub exec: u64,
+    /// The last named stage sampled for this exec, when it hung.
+    pub stage: Option<StageReport>,
     /// A campaign death that did not happen again on replay.
     pub flaky: bool,
 }
@@ -288,7 +295,7 @@ pub(crate) fn build_input(target: &Target, mutator: &mut Mutator, pool: &[&[u8]]
 /// Minimises an in-process failure into a finding.
 fn finish(target: &Target, failure: Failure, input: &[u8], origin: Origin, seed: u64, exec: u64) -> Finding {
     let small = minimise(input, |candidate| catch::call(target.run, candidate).is_some_and(|other| other.signature == failure.signature), MINIMISE_TESTS);
-    Finding { class: failure.class, signature: failure.signature, message: failure.message, input: small, original: input.to_vec(), origin, seed, exec, flaky: false }
+    Finding { class: failure.class, signature: failure.signature, message: failure.message, input: small, original: input.to_vec(), origin, seed, exec, stage: None, flaky: false }
 }
 
 /// Runs `body` on a thread with `stack_bytes` of stack; `mark` makes it a fuzz thread. A panic
