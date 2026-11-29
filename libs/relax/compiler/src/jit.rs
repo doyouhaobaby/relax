@@ -18091,7 +18091,11 @@ fn provided_bridge(u: &Unit, d: DefId) -> Result<Option<relax_backend::rir::Func
     let Some((_, pc)) = u.provided.iter().find(|(k, _)| *k == krate) else {
         return Ok(None);
     };
-    if crate::provided::unbound_reason(&u.prog, &u.tcx, krate, d, &|a| u.provided_types.contains_key(&a)).is_some() {
+    if let Some(why) = crate::provided::unbound_reason(&u.prog, &u.tcx, krate, d, &|a| u.provided_types.contains_key(&a)) {
+        let key = crate::provided::key(&u.prog, &u.tcx, d);
+        if pc.shims.contains_key(key.as_str()) {
+            warn_unbound_op(u, d, &key, &pc.name, &format!("this side reads it as unbound ({why})"));
+        }
         return Ok(None);
     }
     let key = crate::provided::key(&u.prog, &u.tcx, d);
@@ -18135,8 +18139,38 @@ fn provided_bridge(u: &Unit, d: DefId) -> Result<Option<relax_backend::rir::Func
             Ok(crate::lower::bridge_func(u, d, name, shim, last))
         }
         // not marked #[relax_api]: compiled from source
-        None => Ok(None),
+        None => {
+            // (a handle's listed Clone/PartialEq/Hash/Debug is rustc's through its own path,
+            // provided_fmt_hash: no op of this one)
+            if let Some(op) = pc.op_tails.get(&crate::provided::key_tail(&key)).filter(|_| opaque_impl_op(u, d).is_none()) {
+                warn_unbound_op(u, d, &key, &pc.name, &format!("no shim under its key `{key}`; the loader's op of that name is `{op}`"));
+            }
+            Ok(None)
+        }
     }
+}
+
+/// The ops whose source body a build lowered instead of their shim (warn_unbound_op), by key:
+/// each said once.
+static UNBOUND_OPS: relax_session::sync::Mutex<Vec<Box<str>>> = relax_session::sync::Mutex::new(Vec::new());
+
+/// An op of a provided crate (the loader has a shim for it) whose build lowers its source body:
+/// what that body reaches of the loader's side (a loader-only fn, a static rustc's std runs) is
+/// then a compile error in JIT code, far from the op. 3% of a Town's cold starts had such errors
+/// in the HAL (`<Hal>::new`, World::new's closure, `a11y::consumer_bits`, all in the body of
+/// `dispatch_ui`), none in some 190 starts of a rig (11-25..28): always on, one warning line per
+/// op, in the form a live session's round shows, so the next one names the op and the reason.
+fn warn_unbound_op(u: &Unit, d: DefId, key: &str, krate: &str, why: &str) {
+    {
+        let mut said = UNBOUND_OPS.lock().unwrap_or_else(|e| e.into_inner());
+        if said.iter().any(|k| **k == *key) {
+            return;
+        }
+        crate::zone_alloc::kept_with(|| said.push(Box::from(key)));
+    }
+    let def = u.prog.def(d);
+    let at = u.pos_str(def.file, u.prog.files[def.file as usize].ast.item(def.item).lo);
+    eprintln!("{at}: warning: op `{key}` of provided crate `{krate}` is compiled from source, not bound to the loader's shim: {why}");
 }
 
 thread_local! {
@@ -37715,6 +37749,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&QUIT_COMPILES, [const { AtomicU64::new(0) }; 2]);
     reset(&PENDING_RECORDS, std::sync::atomic::AtomicUsize::new(0));
     reset(&PARK_NOTED, relax_session::sync::Mutex::new(Vec::new()));
+    reset(&UNBOUND_OPS, relax_session::sync::Mutex::new(Vec::new()));
     reset(&FRAMES, relax_session::sync::Mutex::new(Vec::new()));
     reset(&FRAME_SLOTS, relax_session::sync::Mutex::new(Vec::new()));
     reset(&O2_LATER, relax_session::sync::Mutex::new(Vec::new()));

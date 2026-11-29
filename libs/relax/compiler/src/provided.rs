@@ -55,6 +55,9 @@ pub struct ProvidedCrate {
     pub name: String,
     /// key (`type_name` of the fn item; a handle's trait ops `<path as Clone>::clone` ..) -> op
     pub shims: HashMap<String, Shim>,
+    /// each op's [`key_tail`] -> its key: the op a fn is when its key reads another path
+    /// (jit.rs warn_unbound_op)
+    pub op_tails: HashMap<String, String>,
     /// opaque handles by def path: (size, align, drop, a struct's field offsets in declaration
     /// order: same_layout_handles, primitive-repr enum layout table)
     pub types: HashMap<String, (u64, u64, Option<DropFn>, &'static [u64], &'static [u64])>,
@@ -96,7 +99,7 @@ impl ProvidedCrate {
 
 impl Clone for ProvidedCrate {
     fn clone(&self) -> Self {
-        ProvidedCrate { name: self.name.clone(), shims: self.shims.clone(), types: self.types.clone(), layouts: self.layouts.clone(), per_side: self.per_side.clone(), shared: self.shared.clone(), loader: self.loader.clone(), last_panic: self.last_panic, source: self.source, binding: self.binding, manifest: self.manifest, table: self.table.clone() }
+        ProvidedCrate { name: self.name.clone(), shims: self.shims.clone(), op_tails: self.op_tails.clone(), types: self.types.clone(), layouts: self.layouts.clone(), per_side: self.per_side.clone(), shared: self.shared.clone(), loader: self.loader.clone(), last_panic: self.last_panic, source: self.source, binding: self.binding, manifest: self.manifest, table: self.table.clone() }
     }
 }
 
@@ -134,7 +137,8 @@ pub fn register(
     let name = name.replace('-', "_");
     let loader: HashMap<String, &'static str> = table.iter().filter(|e| e.kind == relax_api::LOADER).map(|e| (norm((e.key)()), (e.sig)())).collect();
     let binding = binding_identity(&name, &shims, &types, &layouts, &per_side, &shared, &loader);
-    REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).push(ProvidedCrate { name, shims, types, layouts, per_side, shared, loader, last_panic, source, binding, manifest, table });
+    let op_tails = shims.keys().map(|k| (key_tail(k), k.clone())).collect();
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).push(ProvidedCrate { name, shims, op_tails, types, layouts, per_side, shared, loader, last_panic, source, binding, manifest, table });
 }
 
 /// The identity of what JIT code depends on in a provided crate beyond its source text (which
@@ -1370,6 +1374,20 @@ pub fn key(prog: &Program, tcx: &Tcx, d: DefId) -> String {
     norm(&crate::typeck::item_path(prog, tcx, d))
 }
 
+/// An op key's owner and trait, each by its last segment, and its name ([`norm`]ed keys:
+/// `<makepad_hal::world::Hal>::new` is `Hal::new`, `<a::Hal as core::Clone>::clone`
+/// `Hal as Clone::clone`, `makepad_hal::a11y::dispatch_ui` `a11y::dispatch_ui`): what two spellings
+/// of one op's key share when they name its paths differently.
+pub fn key_tail(key: &str) -> String {
+    let Some((owner, name)) = key.rsplit_once("::") else { return key.to_string() };
+    let owner = owner.strip_prefix('<').unwrap_or(owner);
+    let last = |p: &str| p.split(['<', '>']).next().unwrap_or(p).rsplit("::").next().unwrap_or("").to_string();
+    match owner.split_once(" as ") {
+        Some((ty, tr)) => format!("{} as {}::{}", last(ty), last(tr), name),
+        None => format!("{}::{}", last(owner), name),
+    }
+}
+
 /// A key or signature as both sides compare it: no lifetimes, no spaces, no empty `<>` (rustc
 /// prints `ScriptVm<'_>`, Relax `ScriptVm`), std's items as `core::<name>` (rustc's
 /// `alloc::string::String` is Relax's `core::string::String`, `core::ops::deref::Deref` its
@@ -1897,6 +1915,23 @@ mod layout_tests {
             ("Option<std::rc::Rc<u8>>", "Option<core::Rc<u8>>"),
         ] {
             assert_eq!(norm(path), key, "the key of {path}");
+        }
+    }
+
+    /// An op's key tail keeps the owner, the trait and the name by their last segments, so a key
+    /// that names the op's paths otherwise still finds it (jit.rs warn_unbound_op), and a method
+    /// of another trait does not.
+    #[test]
+    fn key_tails_name_an_op_by_its_last_segments() {
+        for (key, tail) in [
+            ("<makepad_hal::world::Hal>::new", "Hal::new"),
+            ("<makepad_hal::Hal>::new", "Hal::new"),
+            ("makepad_hal::a11y::dispatch_ui", "a11y::dispatch_ui"),
+            ("<a::Foo<core::String>>::get", "Foo::get"),
+            (&norm("<a::Hal as core::clone::Clone>::clone"), "Hal as Clone::clone"),
+            (&norm("<a::Hal as core::fmt::Debug>::clone"), "Hal as Debug::clone"),
+        ] {
+            assert_eq!(key_tail(key), tail, "the tail of {key}");
         }
     }
 
