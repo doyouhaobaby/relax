@@ -147,6 +147,7 @@ extern "C" {
 extern "C" {
     pub fn dispatch_queue_create(label: *const u8, attr: ObjcId) -> ObjcId;
     pub fn dispatch_get_global_queue(ident: u64, flags: u64) -> ObjcId;
+    pub fn dispatch_async_f(queue: ObjcId, context: *mut c_void, work: unsafe extern "C" fn(*mut c_void));
     pub fn dispatch_release(object: ObjcId);
     pub fn _NSGetExecutablePath(buf: *mut u8, buf_size: &mut u32);
 
@@ -576,6 +577,10 @@ extern "C" {
 
     pub fn CMTimeMakeWithSeconds(seconds: f64, preferredTimescale: i32) -> CMTime;
     pub fn CMTimeGetSeconds(time: CMTime) -> f64;
+    pub static kCMTimeZero: CMTime;
+    pub fn CMTimeRangeGetIntersection(range: CMTimeRange, other: CMTimeRange) -> CMTimeRange;
+    pub fn CMTimeAdd(lhs: CMTime, rhs: CMTime) -> CMTime;
+    pub fn CMTimeCompare(lhs: CMTime, rhs: CMTime) -> i32;
 
     // Video file codec seam (AVAssetReader/Writer backends).
     pub fn CMAudioFormatDescriptionCreate(
