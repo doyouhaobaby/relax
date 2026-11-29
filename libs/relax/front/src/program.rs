@@ -2450,21 +2450,24 @@ impl Program {
             self.import_versions.insert(new, vec![e]);
         }
         let fwd: HashMap<u32, u32> = pairs.iter().copied().collect();
-        // block modules: the same (paired) items under a block (block ids shift with the edit)
+        // Block ids shift with an edit. Carry the module only when its items and their members pair.
         let mut by_items: HashMap<Vec<u32>, u32> = HashMap::default();
-        for (b, (items, _)) in self.file_blocks[old as usize].iter() {
-            if !items.is_empty() {
-                if let Some(&m) = self.block_mods.get(&(old, *b)) {
-                    if let Some(k) = items.iter().map(|i| fwd.get(&i.0).copied()).collect::<Option<Vec<u32>>>() {
-                        by_items.insert(k, m);
-                    }
-                }
+        'blocks: for (b, (items, _)) in self.file_blocks[old as usize].iter() {
+            if items.is_empty() { continue; }
+            let Some(&m) = self.block_mods.get(&(old, *b)) else { continue };
+            let mut key = Vec::with_capacity(items.len());
+            block_item_ids(&self.files[old as usize].ast, items, &mut key);
+            for id in &mut key {
+                let Some(&new_id) = fwd.get(id) else { continue 'blocks };
+                *id = new_id;
             }
+            by_items.insert(key, m);
         }
         for (b, (items, _)) in v.blocks.iter() {
             if !items.is_empty() {
-                let k: Vec<u32> = items.iter().map(|i| i.0).collect();
-                if let Some(&m) = by_items.get(&k) {
+                let mut key = Vec::with_capacity(items.len());
+                block_item_ids(&v.pf.ast, items, &mut key);
+                if let Some(&m) = by_items.get(&key) {
                     self.block_mods.insert((new, *b), m);
                 }
             }
@@ -6868,6 +6871,21 @@ fn ident_ranges(pf: &ParsedFile) -> Vec<(u32, u32)> {
         }
     }
     out
+}
+
+/// Append items in pre-order for a block's carry key. Nested body blocks have their own keys.
+fn block_item_ids(ast: &Ast, items: &[ItemId], key: &mut Vec<u32>) {
+    for &item in items {
+        key.push(item.0);
+        let children = match &ast.item(item).kind {
+            ItemKind::Trait(r) => ast.row(*r).items,
+            ItemKind::Impl(r) => ast.row(*r).items,
+            ItemKind::Mod(Opt::Some(items)) => *items,
+            ItemKind::ForeignMod(r) => ast.row(*r).items,
+            _ => continue,
+        };
+        block_item_ids(ast, ast.list(children), key);
+    }
 }
 
 /// cfg-strips every body block (like rustc before type checking: inactive `let` / expression
