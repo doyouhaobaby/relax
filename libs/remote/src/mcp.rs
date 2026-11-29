@@ -63,6 +63,8 @@ struct Adapter {
     opts: Options,
     client: Option<Client>,
     active: Option<Arc<Mutex<Cancellation>>>,
+    /// The (service, tool) pairs this server last listed. A call dispatches only one of these.
+    advertised: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -125,7 +127,7 @@ pub fn serve_with(opts: Options, input: impl BufRead + Send + 'static, mut out: 
         eprintln!("cannot read MCP requests: {err}");
         return 1;
     }
-    let mut adapter = Adapter { opts, client: None, active: None };
+    let mut adapter = Adapter { opts, client: None, active: None, advertised: Vec::new() };
     for (line, token) in rx {
         adapter.active = token;
         let reply = adapter.handle(&line);
@@ -252,15 +254,25 @@ impl Adapter {
                 });
             }
         }
+        self.advertised = tools.iter().map(|t| (t.service.clone(), t.name.clone())).collect();
         Ok(tools)
     }
 
+    /// The listed route for an MCP name. If two service/tool pairs spell the same name, the
+    /// first-separator route wins.
+    fn advertised_route(&self, name: &str) -> Option<(String, String)> {
+        self.advertised.iter().filter(|(service, tool)| format!("{service}__{tool}") == name)
+            .min_by_key(|(service, _)| service.len()).cloned()
+    }
+
     fn call(&mut self, name: &str, args: &str) -> Result<Value, String> {
-        // If two service/tool pairs spell the same name, preserve the first-separator route.
-        let listed = self.tools()?.into_iter().filter(|tool| tool.mcp_name() == name)
-            .min_by_key(|tool| tool.service.len())
-            .ok_or_else(|| format!("unknown tool `{name}`"))?;
-        let (service, tool) = (listed.service.as_str(), listed.name.as_str());
+        // Only a name this server listed is dispatched. A name missing from the last list is
+        // checked once against a fresh list, so a tool the app added since stays callable.
+        let route = match self.advertised_route(name) {
+            Some(route) => route,
+            None => { self.tools()?; self.advertised_route(name).ok_or_else(|| format!("unknown tool `{name}`"))? }
+        };
+        let (service, tool) = (route.0.as_str(), route.1.as_str());
         if CLIENT_SIDE.contains(&(service, tool)) {
             return client_side(&self.client()?, &tool.replace('_', " "), args);
         }
@@ -506,7 +518,7 @@ mod tests {
 
     #[test]
     fn the_handshake_and_errors_need_no_app() {
-        let mut a = Adapter { opts: Options { target: "nobody-runs-this-app".into(), builtins: true, launch: Vec::new(), caller: None }, client: None, active: None };
+        let mut a = Adapter { opts: Options { target: "nobody-runs-this-app".into(), builtins: true, launch: Vec::new(), caller: None }, client: None, active: None, advertised: Vec::new() };
         let init = a.handle(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#).unwrap();
         assert!(init.contains(r#""protocolVersion":"2025-03-26""#) && init.contains(r#""tools":{}"#), "{init}");
         assert!(a.handle(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
@@ -524,8 +536,11 @@ mod tests {
         let (dispatched, calls) = mpsc::channel();
         let advertised = Arc::new(Mutex::new("read"));
         let current = advertised.clone();
+        let lists = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listed = lists.clone();
         endpoint.register("app", 1, Arc::new(move |_, open| {
             let answer = if open.args == "list" {
+                listed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let name = *current.lock().unwrap();
                 ["ui", "edit", "logs", "inspect", "notes", "notes__archive"].map(|service| {
                     json::obj(vec![("Instance", json::obj(vec![("manifest", json::obj(vec![
@@ -544,7 +559,7 @@ mod tests {
         let addr = crate::carrier::loopback::serve(&endpoint, &key).unwrap().to_string();
         let client = Client::new(Target::Loopback(addr, key), "test");
         let mut adapter = Adapter { opts: Options { target: String::new(), builtins: false, launch: vec![],
-            caller: None }, client: Some(client.clone()), active: None };
+            caller: None }, client: Some(client.clone()), active: None, advertised: Vec::new() };
         let refused = |adapter: &mut Adapter, name: &str| {
             assert_eq!(adapter.call(name, "{}"), Err(format!("unknown tool `{name}`")));
             assert!(calls.try_recv().is_err(), "a refused call must not reach the endpoint");
@@ -555,11 +570,18 @@ mod tests {
         adapter.opts.builtins = true;
         adapter.call("logs__read", "{}").unwrap();
         assert_eq!(calls.try_recv().unwrap(), "call logs.read\n{}");
+        let count = || lists.load(std::sync::atomic::Ordering::SeqCst);
+        let before = count();
+        adapter.call("logs__read", "{}").unwrap();
+        assert_eq!(calls.try_recv().unwrap(), "call logs.read\n{}");
+        assert_eq!(count(), before, "a call to a listed tool costs no extra list");
         refused(&mut adapter, "notes__missing");
+        assert_eq!(count(), before + 1, "a miss checks one fresh list before refusing");
+        // The app replaces each service's tool after the last list: the new one is still callable.
         *advertised.lock().unwrap() = "lookup";
-        refused(&mut adapter, "logs__read");
-        adapter.call("notes__lookup", "{}").unwrap();
+        adapter.call("notes__lookup", "{}").expect("a tool the app added after the last list");
         assert_eq!(calls.try_recv().unwrap(), "call notes.lookup\n{}");
+        refused(&mut adapter, "logs__read");
         adapter.call("notes__archive__lookup", "{}").expect("a listed service ID may contain underscores");
         assert_eq!(calls.try_recv().unwrap(), "call notes__archive.lookup\n{}");
         client.close();
@@ -592,7 +614,7 @@ mod tests {
         let (line, token) = rx.recv().unwrap();
         let call = thread::spawn(move || {
             let mut adapter = Adapter { opts: Options { target: String::new(), builtins: false,
-                launch: vec![], caller: None }, client: Some(client), active: token };
+                launch: vec![], caller: None }, client: Some(client), active: token, advertised: Vec::new() };
             let reply = adapter.handle(&line).unwrap();
             adapter.active = None;
             (adapter, reply)
