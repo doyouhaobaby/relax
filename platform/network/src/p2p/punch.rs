@@ -238,6 +238,8 @@ pub struct Punch {
     /// The next keepalive on an open path after [`Punch::local_changed`], at the burst pace, until
     /// the peer is heard again.
     hurry: Option<u64>,
+    /// One-off probes to send at the next poll ([`Punch::probe_once`]).
+    once: Vec<SocketAddr>,
 }
 
 /// Whether `packet` is a punch datagram of this version (for the caller's demultiplexing).
@@ -286,6 +288,7 @@ impl Punch {
             last_sent: now,
             last_heard: now,
             hurry: None,
+            once: Vec::new(),
         }
     }
 
@@ -379,6 +382,15 @@ impl Punch {
         if !matches!(self.state, State::Open { .. }) {
             self.burst_from = now;
             self.next_probe_at = now;
+        }
+    }
+
+    /// Sends one probe to `addr` at the next poll, in any state: the caller has news that the
+    /// peer may be there. It selects nothing and leaves the open path's pace alone; only a
+    /// verified ack, or the channel on top, moves a path.
+    pub fn probe_once(&mut self, addr: SocketAddr) {
+        if !self.once.contains(&addr) {
+            self.once.push(addr);
         }
     }
 
@@ -494,11 +506,17 @@ impl Punch {
                 }
             }
         }
+        for addr in self.once.drain(..) {
+            out.push((addr, probe(&self.config.tag, &self.nonce)));
+        }
         (out, event)
     }
 
     /// When [`Punch::poll`] next has something to do.
     pub fn next_wake(&self) -> u64 {
+        if !self.once.is_empty() {
+            return 0;
+        }
         match self.state {
             State::Open { .. } => (self.last_sent + self.config.keepalive_ms).min(self.last_heard + self.config.quiet_ms)
                 .min(self.hurry.unwrap_or(u64::MAX)),
@@ -1191,6 +1209,16 @@ mod tests {
         let open = punch.next_wake();
         punch.hurry(open);
         assert_eq!(punch.next_wake(), open, "a hurry leaves an open path's pace alone");
+        // A one-off probe goes out once, from an open path, and moves nothing.
+        let elsewhere: SocketAddr = "203.0.113.41:41000".parse().unwrap();
+        punch.probe_once(elsewhere);
+        assert_eq!(punch.next_wake(), 0, "a one-off probe is due at once");
+        let (sent, _) = punch.poll(at + 300);
+        assert_eq!(sent.iter().filter(|(to, _)| *to == elsewhere).count(), 1, "one probe goes to the noted place");
+        assert_eq!(punch.next_wake(), open, "and the open path keeps its pace");
+        let (sent, _) = punch.poll(open);
+        assert!(!sent.iter().any(|(to, _)| *to == elsewhere), "only once");
+        assert_eq!(punch.peer(), Some(claimed), "a one-off probe selects nothing");
     }
 
     #[test]

@@ -317,6 +317,18 @@ impl Stream {
         self.keepalive = period_ms.unwrap_or(KEEPALIVE).max(ACK_DELAY);
     }
 
+    /// The current keepalive period ([`Stream::set_keepalive`]): a healthy peer is heard within
+    /// about this long.
+    pub fn keepalive(&self) -> u64 {
+        self.keepalive
+    }
+
+    /// When the peer was last heard: its newest verified packet, or the keys' installation. The
+    /// idle timeout runs from here.
+    pub fn heard_at(&self) -> u64 {
+        self.deadline.saturating_sub(IDLE)
+    }
+
     pub fn sent_bytes(&self) -> u64 {
         self.sent_bytes
     }
