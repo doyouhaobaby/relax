@@ -476,7 +476,10 @@ fn dispatch_command(req: &Req, out: &mut Out) {
             }
         }
         "pf" => out.err(&format!("pf is answered by the client: {tool} inspect <app> pf <query> (it attaches to the app's prof stream)", tool = crate::tool_name())),
-        "ping" => out.line(&format!("{{\"pid\":{},\"app\":{},\"ms\":{}}}", std::process::id(), json_str(&APP.lock().unwrap()), now_ms())),
+        "ping" => {
+            let parent = crate::restart_parent::parent_pid().map(|pid| format!(",\"restart_parent\":{pid}")).unwrap_or_default();
+            out.line(&format!("{{\"pid\":{},\"app\":{},\"ms\":{}{parent}}}", std::process::id(), json_str(&APP.lock().unwrap()), now_ms()));
+        }
         "threads" => cmd_threads(out),
         "jit" => cmd_jit(req, out),
         "cpu" => cmd_cpu(out),
