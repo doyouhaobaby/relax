@@ -250,6 +250,31 @@ pub struct Edit {
     pub src: Vec<u8>,
 }
 
+/// What an installed edit changed besides fn bodies, for the program (std::relax::Changed): what
+/// it built from code at run time it builds again by it (makepad's designs: an edit of a design's
+/// text, or of a value it may read, reloads it; one of a layout or an item alone keeps what code
+/// set).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Beyond {
+    /// a const's or a static's value
+    pub values: bool,
+    /// a type's layout: a field added, removed or retyped, values moved to a new layout
+    pub layouts: bool,
+    /// an item added or removed
+    pub items: bool,
+    /// how items are declared: an attribute, a `macro_rules!`, a visibility
+    pub declarations: bool,
+}
+
+impl Beyond {
+    /// what an edit no classification saw may have changed: everything
+    pub const ALL: Beyond = Beyond { values: true, layouts: true, items: true, declarations: true };
+
+    fn kinds(self) -> [bool; 4] {
+        [self.values, self.layouts, self.items, self.declarations]
+    }
+}
+
 pub struct Outcome {
     pub rung: Rung,
     /// A compiler panic is a failed hot load even though a fresh load can take it.
@@ -267,6 +292,9 @@ pub struct Outcome {
     pub changed: usize,
     /// Body definitions, including uninstantiated fns; None requires a full test run.
     pub test_changes: Option<Vec<DefId>>,
+    /// what the edit changed besides fn bodies (std::relax::patched); ALL where it was not
+    /// classified
+    pub beyond: Beyond,
     /// the body owners whose bodies the edit changed (a test session lints them: test_edit)
     pub bodies: Vec<DefId>,
     /// per changed body (`bodies`), before this edit installed anything: the earliest time one of
@@ -5744,12 +5772,12 @@ unsafe fn apply_mode(up: *mut Unit, edits: Vec<Edit>, sources: &[Edit], partial:
     // an earlier transaction panicked: the program's tables may be half-way through it, and no
     // edit applies to them again -- the restart that recovery offers applies this one
     if let Some(why) = unit_suspect() {
-        return Outcome { failure: Some(makepad_remote::hot::Outcome::Panic), kept: 0, pending: false, rung: Rung::Restart, files, lines: vec![format!("not applied to a program an earlier edit left half-made ({why}): a process restart applies it")], names: Vec::new(), changed: 0, test_changes: None, bodies: Vec::new(), first_code: Vec::new(), group: 0, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() };
+        return Outcome { failure: Some(makepad_remote::hot::Outcome::Panic), kept: 0, pending: false, rung: Rung::Restart, files, lines: vec![format!("not applied to a program an earlier edit left half-made ({why}): a process restart applies it")], names: Vec::new(), changed: 0, test_changes: None, beyond: Beyond::ALL, bodies: Vec::new(), first_code: Vec::new(), group: 0, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() };
     }
     // a lean code window (Unit::code_lean) takes code only for slots that have none: the edit
     // waits for a restart, which starts with a new window
     if (*up).code_lean() {
-        return Outcome { failure: None, kept: 0, pending: false, rung: Rung::Restart, files, lines: vec!["not applied: the JIT code window is lean, it takes code only for slots that have none (`inspect code` says what filled it): a process restart applies it".to_string()], names: Vec::new(), changed: 0, test_changes: None, bodies: Vec::new(), first_code: Vec::new(), group: 0, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() };
+        return Outcome { failure: None, kept: 0, pending: false, rung: Rung::Restart, files, lines: vec!["not applied: the JIT code window is lean, it takes code only for slots that have none (`inspect code` says what filled it): a process restart applies it".to_string()], names: Vec::new(), changed: 0, test_changes: None, beyond: Beyond::ALL, bodies: Vec::new(), first_code: Vec::new(), group: 0, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() };
     }
     // an internal compiler panic in the transaction refuses the edit with its message. Nothing
     // undoes what the transaction had changed of the program by then (its file versions, defs,
@@ -5845,7 +5873,7 @@ unsafe fn apply_mode(up: *mut Unit, edits: Vec<Edit>, sources: &[Edit], partial:
             // the message and where the compiler panicked: the report names the spot
             let msg = crate::lifeline::panic_line(&*p);
             mark_unit_suspect(&format!("internal compiler error applying an edit: {msg}"));
-            Outcome { failure: Some(makepad_remote::hot::Outcome::Panic), kept: 0, pending: false, rung: Rung::Restart, files, lines: vec![format!("internal compiler error applying the edit: {} -- Relax bug, report it; the app runs on with its code, and a restart applies the edit", msg)], names: Vec::new(), changed: 0, test_changes: None, bodies: Vec::new(), first_code: Vec::new(), group: 0, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() }
+            Outcome { failure: Some(makepad_remote::hot::Outcome::Panic), kept: 0, pending: false, rung: Rung::Restart, files, lines: vec![format!("internal compiler error applying the edit: {} -- Relax bug, report it; the app runs on with its code, and a restart applies the edit", msg)], names: Vec::new(), changed: 0, test_changes: None, beyond: Beyond::ALL, bodies: Vec::new(), first_code: Vec::new(), group: 0, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() }
         }
     };
     if r.rung != Rung::Patch { crate::sip::restore_late_files(&late); }
@@ -5954,7 +5982,7 @@ unsafe fn apply_locked(up: *mut Unit, edits: Vec<Edit>, mut pre: Vec<Option<Resu
     u.flush_cache_records();
     note_edited_crates(u, &olds);
     let cache_ahead0 = jit::CACHE_AHEAD.load(std::sync::atomic::Ordering::Relaxed);
-    let mut out = Outcome { failure: None, kept: 0, pending: false, rung: Rung::Refuse, files: olds.clone(), lines: Vec::new(), names: Vec::new(), changed: 0, test_changes: None, bodies: Vec::new(), first_code: Vec::new(), group: 0, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() };
+    let mut out = Outcome { failure: None, kept: 0, pending: false, rung: Rung::Refuse, files: olds.clone(), lines: Vec::new(), names: Vec::new(), changed: 0, test_changes: None, beyond: Beyond::ALL, bodies: Vec::new(), first_code: Vec::new(), group: 0, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() };
     // 1-2: parse and classify every file; nothing changes yet
     let mut versions = Vec::new();
     let mut changes = Vec::new();
@@ -6093,6 +6121,12 @@ unsafe fn apply_locked(up: *mut Unit, edits: Vec<Edit>, mut pre: Vec<Option<Resu
     }
     out.bodies = changes.iter().filter_map(|c| match c { Change::Body(d) => Some(*d), _ => None }).collect();
     out.first_code = first_code(u, &out.bodies);
+    out.beyond = Beyond {
+        values: changes.iter().any(|c| matches!(c, Change::Const(_) | Change::StaticInit(_))),
+        layouts: changes.iter().any(|c| matches!(c, Change::Layout(_))),
+        items: versions.iter().any(|(_, p)| !p.added.is_empty() || !p.removed.is_empty() || !p.removed_uses.is_empty()),
+        declarations: changes.iter().any(|c| matches!(c, Change::Macro(_) | Change::Vis(_))) || versions.iter().any(|(_, p)| p.attributes_changed),
+    };
     if changes.iter().all(|c| matches!(c, Change::Body(_))) && versions.iter().all(|(_, p)|
         p.added.is_empty() && p.removed.is_empty() && p.removed_uses.is_empty() && !p.attributes_changed) {
         out.test_changes = Some(out.bodies.clone());
@@ -6668,6 +6702,7 @@ unsafe fn apply_locked(up: *mut Unit, edits: Vec<Edit>, mut pre: Vec<Option<Resu
     }
     if !moving.is_empty() {
         out.test_changes = None;
+        out.beyond.layouts = true;
     }
     // (the code of the files given new versions is rebuilt against the edit: never from the disk cache)
     note_edited_crates(u, &versions.iter().map(|(v, _)| v.old).filter(|f| !olds.contains(f)).collect::<Vec<u32>>());
@@ -9310,9 +9345,9 @@ struct Patched {
     files: Vec<(u64, String)>,
     /// each item whose body a patch changed (its name), with the count when one last did
     items: Vec<(u64, String)>,
-    /// the count of the last patch that changed more than item bodies (an item added or removed,
-    /// a const, a layout): to a program that has not seen it every item changed
-    whole: u64,
+    /// per kind of change besides bodies ([`Beyond::kinds`]: values, layouts, items,
+    /// declarations), the count of the last patch that made one
+    beyond: [u64; 4],
     /// each file the program read that a save changed (a resource: no compiled input), with the
     /// count it was told at and the program's read tick then ([`ProgramReads`]): whether it read
     /// the file again since ([`told_resources`])
@@ -9326,12 +9361,12 @@ struct Patched {
 
 impl Patched {
     const fn new() -> Self {
-        Self { count: 0, files: Vec::new(), items: Vec::new(), whole: 0, resources: Vec::new(), waiting: Vec::new() }
+        Self { count: 0, files: Vec::new(), items: Vec::new(), beyond: [0; 4], resources: Vec::new(), waiting: Vec::new() }
     }
 
-    /// A patch of `paths` that changed the bodies of `items` (None: more than bodies), and the
-    /// resources waiting for it.
-    fn land(&mut self, paths: impl Iterator<Item = String>, items: Option<Vec<String>>) {
+    /// A patch of `paths` that changed the bodies of `items` and what `beyond` says besides, and
+    /// the resources waiting for it.
+    fn land(&mut self, paths: impl Iterator<Item = String>, items: Vec<String>, beyond: Beyond) {
         self.count += 1;
         let n = self.count;
         self.tell(n);
@@ -9339,12 +9374,12 @@ impl Patched {
             self.files.retain(|(_, q)| *q != path);
             self.files.push((n, path));
         }
-        match items {
-            Some(items) => for item in items {
-                self.items.retain(|(_, q)| *q != item);
-                self.items.push((n, item));
-            },
-            None => self.whole = n,
+        for item in items {
+            self.items.retain(|(_, q)| *q != item);
+            self.items.push((n, item));
+        }
+        for (at, changed) in self.beyond.iter_mut().zip(beyond.kinds()) {
+            if changed { *at = n; }
         }
     }
 
@@ -9372,11 +9407,12 @@ impl Patched {
         }
     }
 
-    /// What changed after count `since`: "<count> <1 when every item>\n", a path per line, then
-    /// a tab and an item name per line, then a record separator (0x1e) and a resource's path per
-    /// line. (A std from before resources takes a resource line for a file no design is of.)
+    /// What changed after count `since`: "<count> <kinds>\n" (`v` values, `l` layouts, `i`
+    /// items, `d` declarations changed besides bodies, `-` none), a path per line, then a tab and
+    /// an item name per line, then a record separator (0x1e) and a resource's path per line.
     fn since(&self, since: u64) -> String {
-        let mut s = format!("{} {}\n", self.count, u8::from(self.whole > since));
+        let kinds: String = self.beyond.iter().zip(['v', 'l', 'i', 'd']).filter(|(n, _)| **n > since).map(|(_, k)| k).collect();
+        let mut s = format!("{} {}\n", self.count, if kinds.is_empty() { "-" } else { &kinds });
         for (n, path) in &self.files {
             if *n > since { s.push_str(path); s.push('\n'); }
         }
@@ -9399,15 +9435,15 @@ unsafe fn unverified_patch(up: *mut Unit, group: u32) -> Vec<u32> {
     (0..u.fns.len() as u32).filter(|&id| u.fns[id as usize].patch_gen == group && u.fns[id as usize].unverified.load(Ordering::Relaxed)).collect()
 }
 
-/// The names of the items whose bodies an installed patch changed; None when it changed more (an
-/// item added or removed, a const, a layout).
-unsafe fn changed_items(up: *mut Unit, o: &Outcome) -> Option<Vec<String>> {
-    o.test_changes.as_ref().map(|defs| defs.iter().map(|&d| def_name(&(*up).prog, d)).collect())
+/// What an installed patch changed: the names of the items whose bodies it changed, and what it
+/// changed besides.
+unsafe fn changed_items(up: *mut Unit, o: &Outcome) -> (Vec<String>, Beyond) {
+    (o.bodies.iter().map(|&d| def_name(&(*up).prog, d)).collect(), o.beyond)
 }
 
 /// A patch of `paths` is installed: noted for the program, which is woken.
-fn patch_landed(paths: impl Iterator<Item = String>, items: Option<Vec<String>>) {
-    PATCHED.lock().unwrap_or_else(|e| e.into_inner()).land(paths, items);
+fn patch_landed(paths: impl Iterator<Item = String>, (bodies, beyond): (Vec<String>, Beyond)) {
+    PATCHED.lock().unwrap_or_else(|e| e.into_inner()).land(paths, bodies, beyond);
     wake_program();
 }
 
@@ -10812,7 +10848,7 @@ impl StreamFile {
 }
 
 fn idle_outcome(file: Option<u32>, line: &str) -> Outcome {
-    Outcome { failure: None, kept: 0, pending: false, rung: Rung::Patch, files: file.into_iter().collect(), lines: vec![line.to_string()], names: Vec::new(), changed: 0, test_changes: None, bodies: Vec::new(), first_code: Vec::new(), group: 0, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() }
+    Outcome { failure: None, kept: 0, pending: false, rung: Rung::Patch, files: file.into_iter().collect(), lines: vec![line.to_string()], names: Vec::new(), changed: 0, test_changes: None, beyond: Beyond::ALL, bodies: Vec::new(), first_code: Vec::new(), group: 0, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() }
 }
 
 unsafe fn stream_file(up: *mut Unit, path: &str) -> Option<u32> {
@@ -12174,7 +12210,7 @@ unsafe fn watch(up: *mut Unit, mut inputs: Inputs) {
                 }
                 if let Ok(Some(name)) = old.0 {
                     let lines = vec![format!("`{name}` still runs the code from before the edit: a call made before the patch has not returned (a loop) -- restart the app")];
-                    log_edit(up, &what, &paths, &Outcome { failure: None, kept: 0, pending: false, rung: Rung::Restart, files: Vec::new(), lines: lines.clone(), names: Vec::new(), changed: 0, test_changes: None, bodies: Vec::new(), first_code: Vec::new(), group: gen, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() }, None, Instant::now());
+                    log_edit(up, &what, &paths, &Outcome { failure: None, kept: 0, pending: false, rung: Rung::Restart, files: Vec::new(), lines: lines.clone(), names: Vec::new(), changed: 0, test_changes: None, beyond: Beyond::ALL, bodies: Vec::new(), first_code: Vec::new(), group: gen, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() }, None, Instant::now());
                     restart_for_edit(&what, &lines, &paths);
                     for l in &lines { eprintln!("relax live:   {}", l); }
                     patch_refused_event(&what, false, &lines);
@@ -12533,7 +12569,7 @@ unsafe fn watch(up: *mut Unit, mut inputs: Inputs) {
             let what: Vec<String> = removed.iter().chain(&which).map(|&k| files[k].0.rsplit('/').next().unwrap_or("").to_string()).collect();
             let paths: Vec<String> = removed.iter().chain(&which).map(|&k| files[k].0.clone()).collect();
             let what = what.join(", ");
-            let o = Outcome { failure: None, kept: 0, pending: false, rung: Rung::Refuse, files: Vec::new(), lines: undeclared.clone(), names: Vec::new(), changed: 0, test_changes: None, bodies: Vec::new(), first_code: Vec::new(), group: 0, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() };
+            let o = Outcome { failure: None, kept: 0, pending: false, rung: Rung::Refuse, files: Vec::new(), lines: undeclared.clone(), names: Vec::new(), changed: 0, test_changes: None, beyond: Beyond::ALL, bodies: Vec::new(), first_code: Vec::new(), group: 0, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() };
             log_edit(up, &what, &paths, &o, saved, seen);
             eprintln!("relax live: {}: NOT applied (errors below); the app runs the previous code", what);
             for l in &undeclared { eprintln!("relax live:   {}", l); }
@@ -12564,7 +12600,7 @@ unsafe fn watch(up: *mut Unit, mut inputs: Inputs) {
         if edits.is_empty() {
             // saved back to the running text (e.g. the fix after a refused edit): the program
             // already runs it -- an edit applied in place for the scoreboard
-            let mut o = Outcome { failure: None, kept: 0, pending: false, rung: Rung::Patch, files: Vec::new(), lines: Vec::new(), names: Vec::new(), changed: 0, test_changes: None, bodies: Vec::new(), first_code: Vec::new(), group: 0, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() };
+            let mut o = Outcome { failure: None, kept: 0, pending: false, rung: Rung::Patch, files: Vec::new(), lines: Vec::new(), names: Vec::new(), changed: 0, test_changes: None, beyond: Beyond::ALL, bodies: Vec::new(), first_code: Vec::new(), group: 0, ms: [0.0; 4], undo: None, work: [0; 5], deferred: Vec::new() };
             let what: Vec<String> = changed.iter().map(|&k| files[k].0.rsplit('/').next().unwrap_or("").to_string()).collect();
             let paths: Vec<String> = changed.iter().map(|&k| files[k].0.clone()).collect();
             log_edit(up, &what.join(", "), &paths, &o, saved, seen);
@@ -13939,32 +13975,40 @@ mod program_reads_tests {
 
 #[cfg(test)]
 mod patched_tests {
-    /// A program that keeps up hears each patch's files and the items whose bodies it changed;
-    /// one that fell behind hears everything since it last asked; a patch that changed more than
-    /// bodies changed every item for a program that has not seen it.
+    /// A program that keeps up hears each patch's files, the items whose bodies it changed and
+    /// what it changed besides; one that fell behind hears everything since it last asked. A
+    /// patch that changed a layout as well still names the bodies it changed: a Button layout
+    /// patch said "every item changed", and an app's designs ran again as edits of their text,
+    /// its title reset (11-28).
     #[test]
     fn a_program_hears_the_items_each_patch_changed() {
+        use super::Beyond;
         let v = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         let mut p = super::Patched::new();
-        p.land(v(&["a.rs"]).into_iter(), Some(v(&["handle_event"])));
-        assert_eq!(p.since(0), "1 0\na.rs\n\thandle_event\n");
-        p.land(v(&["a.rs", "b.rs"]).into_iter(), Some(v(&["script_mod"])));
-        assert_eq!(p.since(1), "2 0\na.rs\nb.rs\n\tscript_mod\n");
-        assert_eq!(p.since(0), "2 0\na.rs\nb.rs\n\thandle_event\n\tscript_mod\n");
-        p.land(v(&["b.rs"]).into_iter(), None);
-        assert_eq!(p.since(2), "3 1\nb.rs\n");
-        assert_eq!(p.since(3), "3 0\n");
+        p.land(v(&["a.rs"]).into_iter(), v(&["handle_event"]), Beyond::default());
+        assert_eq!(p.since(0), "1 -\na.rs\n\thandle_event\n");
+        p.land(v(&["a.rs", "b.rs"]).into_iter(), v(&["script_mod"]), Beyond::default());
+        assert_eq!(p.since(1), "2 -\na.rs\nb.rs\n\tscript_mod\n");
+        assert_eq!(p.since(0), "2 -\na.rs\nb.rs\n\thandle_event\n\tscript_mod\n");
+        p.land(v(&["b.rs"]).into_iter(), v(&["draw_walk"]), Beyond { layouts: true, ..Beyond::default() });
+        assert_eq!(p.since(2), "3 l\nb.rs\n\tdraw_walk\n", "a layout patch names its bodies");
+        assert_eq!(p.since(3), "3 -\n");
+        p.land(v(&["c.rs"]).into_iter(), Vec::new(), Beyond { values: true, items: true, ..Beyond::default() });
+        assert_eq!(p.since(3), "4 vi\nc.rs\n");
+        assert_eq!(p.since(2), "4 vli\nb.rs\nc.rs\n\tdraw_walk\n", "a program behind hears every kind since");
+        p.land(v(&["c.rs"]).into_iter(), Vec::new(), Beyond::ALL);
+        assert_eq!(p.since(4), "5 vlid\nc.rs\n");
         // A file the program read that the save changed (a kit) waits for the save's patch and is
         // told with it; one whose save changed no compiled input is told alone, at a count of its
         // own that installs no code (no file, no item, not every item); with none waiting, nothing.
         p.waiting.push("/m/kits/hud.splash".into());
-        p.land(v(&["a.rs"]).into_iter(), Some(v(&["handle_event"])));
-        assert_eq!(p.since(3), "4 0\na.rs\n\thandle_event\n\u{1e}/m/kits/hud.splash\n", "the resource rides with its save's patch");
+        p.land(v(&["a.rs"]).into_iter(), v(&["handle_event"]), Beyond::default());
+        assert_eq!(p.since(5), "6 -\na.rs\n\thandle_event\n\u{1e}/m/kits/hud.splash\n", "the resource rides with its save's patch");
         assert!(!p.land_resources(), "nothing waits: nothing is told");
-        assert_eq!(p.count, 4);
+        assert_eq!(p.count, 6);
         p.waiting.push("/m/kits/steel.splash".into());
         assert!(p.land_resources());
-        assert_eq!(p.since(4), "5 0\n\u{1e}/m/kits/steel.splash\n", "told alone: a count of its own, no code");
+        assert_eq!(p.since(6), "7 -\n\u{1e}/m/kits/steel.splash\n", "told alone: a count of its own, no code");
         assert!(p.waiting.is_empty());
     }
 }
