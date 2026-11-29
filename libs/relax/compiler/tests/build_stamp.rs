@@ -99,4 +99,14 @@ leaf = { path = "../leaf", features = ["extra"] }
     if cargo != relax { broken.push("Cargo and Relax must resolve the same graph"); }
     assert!(broken.is_empty(), "{}\nonly in Cargo: {:?}\nonly in Relax: {:?}",
         broken.join("\n"), cargo.difference(&relax).collect::<Vec<_>>(), relax.difference(&cargo).collect::<Vec<_>>());
+
+    let units = resolve::unit_graph(&session, root.to_str().unwrap(), "app", &["--lib".to_string()]).unwrap();
+    let lib_test_file = root.join("lib-test-units.json");
+    fs::write(&lib_test_file, units.to_json()).unwrap();
+    let lib_test = build_stamp::graph_with(&app, "cargo", "", None, &scratch, Some(&lib_test_file));
+    assert_eq!(lib_test.pkgs[lib_test.root].name, "app", "the lib-test stamp must be rooted at app");
+    for (ok, why) in properties(&lib_test) {
+        assert!(ok, "Relax --lib: {why}");
+    }
+    assert_eq!(packages(&lib_test), cargo, "the lib-test and Cargo package builds must resolve the same packages");
 }

@@ -80,8 +80,12 @@ fn build_units(bytes: &[u8]) -> Vec<Unit> {
     let graph = json::parse(bytes).expect("unit graph json");
     let raw = graph.get("units").expect("units").arr();
     let kinds = |i: usize| raw[i].get("target").expect("target").get("kind").expect("kind").arr();
+    let lib_like = |i: usize| kinds(i).iter().any(|k|
+        matches!(k.str(), "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"));
+    let pkg_id = |i: usize| raw[i].get("pkg_id").expect("pkg_id").str();
     let deps = |i: usize| raw[i].get("dependencies").expect("dependencies").arr().iter().map(|d| d.get("index").expect("dependency index").num() as usize);
-    let mut stack: Vec<usize> = graph.get("roots").expect("roots").arr().iter().map(|r| r.num() as usize).collect();
+    let roots = graph.get("roots").expect("roots").arr().iter().map(|r| r.num() as usize);
+    let mut stack: Vec<usize> = roots.clone().collect();
     let mut target_side = vec![false; raw.len()];
     while let Some(i) = stack.pop() {
         if std::mem::replace(&mut target_side[i], true) { continue; }
@@ -90,19 +94,22 @@ fn build_units(bytes: &[u8]) -> Vec<Unit> {
         }
     }
 
-    // Number the library units first so an edge may point forward or back.
-    let mut kept = Vec::new();
-    let mut index = vec![None; raw.len()];
-    for (i, u) in raw.iter().enumerate() {
-        if u.get("mode").expect("mode").str() == "build" && kinds(i).iter().any(|k|
-            matches!(k.str(), "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"))
-        {
-            index[i] = Some(kept.len());
+    let mut kept: Vec<_> = (0..raw.len()).filter(|&i|
+        raw[i].get("mode").expect("mode").str() == "build" && lib_like(i)).collect();
+    let mut represented: std::collections::HashSet<_> = kept.iter().map(|&i| pkg_id(i)).collect();
+    // A package without a build-mode library uses its first lib-like root, or its first root.
+    for i in roots.clone().filter(|&i| lib_like(i)).chain(roots) {
+        if represented.insert(pkg_id(i)) {
             kept.push(i);
         }
     }
+    // Number the selected units first so an edge may point forward or back.
+    let mut index = vec![None; raw.len()];
+    for (n, &i) in kept.iter().enumerate() {
+        index[i] = Some(n);
+    }
     kept.into_iter().map(|i| Unit {
-        pkg_id: raw[i].get("pkg_id").expect("pkg_id").str().to_owned(),
+        pkg_id: pkg_id(i).to_owned(),
         proc_macro: kinds(i).iter().any(|k| k.str() == "proc-macro"),
         features: raw[i].get("features").expect("features").arr().iter().map(|f| f.str().to_owned()).collect(),
         deps: deps(i).filter_map(|d| index[d]).collect(),
