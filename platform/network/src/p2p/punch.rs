@@ -150,6 +150,8 @@ pub struct Punch {
     held: Option<SocketAddr>,
     /// Arrival of the first tagged datagram in this round of path selection.
     first_heard: Option<u64>,
+    /// The latest tagged datagram that arrived while no path was open. Diagnostics only.
+    heard_unopened: Option<u64>,
     state: State,
     /// When the current burst began (punching, or going quiet).
     burst_from: u64,
@@ -186,6 +188,7 @@ impl Punch {
             preferred: None,
             held: None,
             first_heard: None,
+            heard_unopened: None,
             state: State::Punching { since: now },
             burst_from: now,
             next_probe_at: now,
@@ -196,6 +199,12 @@ impl Punch {
 
     pub fn state(&self) -> State {
         self.state
+    }
+
+    /// When a datagram under one of our tags last arrived while no path was open, from any
+    /// source. A counter for the caller's diagnostics; it selects nothing.
+    pub fn heard_unopened(&self) -> Option<u64> {
+        self.heard_unopened
     }
 
     /// The open path's peer address.
@@ -266,6 +275,7 @@ impl Punch {
         self.state = State::Open { peer: addr, since: now };
         self.last_heard = now;
         self.held = None;
+        self.heard_unopened = None;
         event
     }
 
@@ -354,6 +364,9 @@ impl Punch {
     pub fn handle(&mut self, from: SocketAddr, packet: &[u8], now: u64) -> (Vec<(SocketAddr, Vec<u8>)>, Option<Event>) {
         if !is_punch(packet) || !self.config.accepts(&packet[2..10]) || !matches!(packet[1], PROBE | ACK) {
             return (Vec::new(), None);
+        }
+        if !matches!(self.state, State::Open { .. }) {
+            self.heard_unopened = Some(now);
         }
         // A peer that returns after a long silence gets the fast pace back at once.
         if !matches!(self.state, State::Open { .. }) && now.saturating_sub(self.burst_from) >= self.config.idle_after_ms {
@@ -932,7 +945,9 @@ mod tests {
         let last = *times.last().unwrap();
         let (out, _) = punch.handle(peer, &datagram(PROBE, &[2; 8], &[7; 8]), last + 1_000);
         assert!(out.is_empty() && punch.next_wake() == last + 17_000, "an unknown tag changes nothing");
+        assert_eq!(punch.heard_unopened(), None, "nor counts as heard");
         punch.handle(peer, &datagram(PROBE, &[1; 8], &[7; 8]), last + 1_000);
+        assert_eq!(punch.heard_unopened(), Some(last + 1_000), "a tagged probe on no open path is heard");
         assert_eq!(punch.next_wake(), last + 1_000, "a sign of the peer brings the next probe at once");
         assert_eq!(punch.poll(last + 1_000).0.len(), 1, "that probe goes out");
         assert_eq!(punch.next_wake(), last + 1_100, "and the fast pace is back");
