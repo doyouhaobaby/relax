@@ -2491,6 +2491,7 @@ impl Program {
         // items added inside a body a paired item already has (`use` in a fn or closure body,
         // a nested fn or const): their blocks get anonymous modules as at load
         let body_added = self.body_added.len();
+        let first_body_def = self.defs.len();
         if let Err(error) = self.collect_new_body_blocks(new, pairs) {
             self.body_added.truncate(body_added);
             self.revert_version(old, new, pairs);
@@ -2506,6 +2507,11 @@ impl Program {
             self.body_added.truncate(body_added);
             self.revert_version(old, new, pairs);
             return Err(error);
+        }
+        // Link fresh body-block impl items to their trait items as at load, unless a scope change already linked them.
+        if same_scopes && self.body_added.len() > body_added {
+            let seeing = self.crates_seeing_files([new].into_iter());
+            crate::assoc::collect_loaded(self, first_body_def, &seeing);
         }
         Ok(new)
     }

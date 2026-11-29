@@ -500,14 +500,11 @@ fn removed_inner_items_are_not_checked_against_the_next_edit() {
                     ("fn base", "fn doubled(&self) -> u64 { self.base() * 2 }\n        fn base"),
                     ("Meter.base()", "Meter.doubled()"),
                 ]), 4);
-                // The classifier misses the fn-local trait parent, so it requests a restart before stale code can run.
-                let outcome = edit("traits.rs", &[
+                patched("trait_signature", edit("traits.rs", &[
                     ("fn f(&self)", "fn f(&self, n: u64)"),
                     ("{ 3 }", "{ 3 + n }"),
                     ("S.f()", "S.f(4)"),
-                ]);
-                assert_eq!(outcome.rung, Rung::Restart, "trait_signature: {:?}", outcome.lines);
-                assert!(outcome.lines.iter().any(|line| line.contains("fn `f`")), "trait_signature: {:?}", outcome.lines);
+                ]), 7);
                 patched("nested_signature", edit("nested.rs", &[
                     ("fn count() -> u64 { 4 }", "fn count(n: u64) -> u64 { 4 + n }"),
                     ("= count()", "= count(2)"),

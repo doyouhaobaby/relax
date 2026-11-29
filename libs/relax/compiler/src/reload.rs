@@ -2224,11 +2224,19 @@ fn classify_moving(prog: &crate::program::Program, old_file: u32, new: &crate::p
         let attr_toks = |pf: &crate::parser::ParsedFile, it: &crate::ast::Item| -> Vec<Vec<u8>> {
             pf.ast.list(it.attrs).iter().flat_map(|t| toks(pf, pf.toks.get(t.toks.lo as usize).map_or(0, |x| x.lo), pf.toks.get(t.toks.hi.saturating_sub(1) as usize).map_or(0, |x| x.hi), &[]).into_iter().map(|x| x.to_vec())).collect()
         };
-        // a trait's fn: its trait item (the vtable's entry, what impls implement) is replaced when
-        // its signature changes or it gains or loses its default body
-        let (old_parent, old_reached) = item_parents(old);
+        let old_reached = item_parents(old).1;
         let new_reached = item_parents(new).1;
-        let in_trait = |i: u32| old_parent[i as usize].is_some_and(|p| matches!(oa.items[p as usize].kind, ItemKind::Trait(..)));
+        // A trait's fn is replaced when its signature changes or it gains or loses its default
+        // body. Read each trait's members directly to include traits declared in fn bodies.
+        let mut trait_members = vec![false; oa.items.len()];
+        for item in &oa.items {
+            if let ItemKind::Trait(r) = &item.kind {
+                for member in oa.list(oa.row(*r).items) {
+                    trait_members[member.0 as usize] = true;
+                }
+            }
+        }
+        let in_trait = |i: u32| trait_members[i as usize];
         let mut k = 0;
         while k < pairs.len() {
             let (i, j) = pairs[k];
