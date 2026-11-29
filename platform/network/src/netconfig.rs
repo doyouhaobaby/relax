@@ -43,6 +43,10 @@ struct Cached {
 
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
 
+pub fn network_conf_path() -> PathBuf {
+    crate::fleet::makepad_home().join("network.conf")
+}
+
 /// Read the current setting. Missing, unreadable or invalid configuration means off.
 /// Unchanged files cost one stat; no file I/O is performed while holding the cache lock.
 ///
@@ -50,7 +54,7 @@ static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
 /// test that needs a LAN hub sets it, as `MAKEPAD_LAN` does).
 pub fn networked_ai_hub() -> bool {
     networked_from(std::env::var("MAKEPAD_NETWORKED_AI_HUB").ok().as_deref(), || {
-        read_at(&crate::fleet::makepad_home().join("network.conf")).on
+        read_at(&network_conf_path()).on
     })
 }
 
@@ -68,7 +72,7 @@ pub fn hub_role() -> HubRole {
     role_from(
         std::env::var("MAKEPAD_AI_HUB_ROLE").ok().as_deref(),
         std::env::var_os(NODE_CONF_ENV).as_deref(),
-        || read_at(&crate::fleet::makepad_home().join("network.conf")).server,
+        || read_at(&network_conf_path()).server,
         || {
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -138,7 +142,7 @@ fn read_at(path: &Path) -> Settings {
 
 /// Atomically replace just this setting, preserving other keys and comments.
 pub fn set_networked_ai_hub(on: bool) -> io::Result<()> {
-    set_at(&crate::fleet::makepad_home().join("network.conf"), on)
+    set_at(&network_conf_path(), on)
 }
 
 fn set_at(path: &Path, on: bool) -> io::Result<()> {

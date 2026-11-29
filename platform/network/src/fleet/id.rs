@@ -103,6 +103,10 @@ pub fn dir() -> PathBuf {
         .unwrap_or_else(|| super::makepad_home().join("fleet"))
 }
 
+pub fn root_pub_path(dir: &Path) -> PathBuf {
+    dir.join(ROOT_PUB)
+}
+
 /// A device that enrols by file drop (a phone, a headset): makes this machine's key in [`dir`] on
 /// first use and copies a pushed credential, root and revocation list in from `pushed` (an app's
 /// external files folder, `adb push`; none of them holds a secret). Returns the key's public point
@@ -369,7 +373,7 @@ impl Root {
 /// Writes `root.pub` into a machine's fleet dir.
 pub fn write_root_pub(dir: &Path, point: &[u8; 65]) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    fs::write(dir.join(ROOT_PUB), format!("{}\n", to_hex(point)))
+    fs::write(root_pub_path(dir), format!("{}\n", to_hex(point)))
 }
 
 // --- the fleet: what every machine checks against --------------------------------
@@ -465,7 +469,7 @@ impl Fleet {
 
     /// `root.pub` (required) and `revoked` (optional) from `dir`.
     pub fn load(dir: &Path) -> Result<Fleet, String> {
-        let path = dir.join(ROOT_PUB);
+        let path = root_pub_path(dir);
         let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e} (no fleet root installed)", path.display()))?;
         let root = from_hex::<65>(text.trim()).filter(|p| p[0] == 0x04).ok_or_else(|| format!("{}: not a P-256 point", path.display()))?;
         let revoked = fs::read_to_string(dir.join(REVOKED))
