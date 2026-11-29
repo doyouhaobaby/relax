@@ -452,3 +452,27 @@ fn a17_inherited_overflow_checks() {
         (it.next(), it.next(), it.next())
     });
 }
+
+#[test]
+fn a18_float_midpoint() {
+    // Compare both widths with rustc, including the overflow branch in core/src/num/f64.rs.
+    macro_rules! midpoints {
+        ($t:ident) => {
+            for (a, b) in [
+                ($t::MAX, $t::MAX),
+                (-$t::MAX, -$t::MAX),
+                ($t::MAX, -$t::MAX),
+                ($t::MAX, 1.0),
+                ($t::MAX * 0.5, $t::MAX * 0.5),
+                (1.0, 3.0),
+                (-2.5, 7.25),
+                (-0.0, -0.0),
+                ($t::MIN_POSITIVE, $t::from_bits(1)),
+            ] {
+                println!("| {} midpoint {:?}", stringify!($t), $t::midpoint(a, b));
+            }
+        };
+    }
+    midpoints!(f64);
+    midpoints!(f32);
+}

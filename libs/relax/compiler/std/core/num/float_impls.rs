@@ -101,7 +101,7 @@ impl f64 {
     pub const fn from_le_bytes(b: [u8; 8]) -> f64 { f64::from_bits(u64::from_le_bytes(b)) }
     pub const fn from_be_bytes(b: [u8; 8]) -> f64 { f64::from_bits(u64::from_be_bytes(b)) }
     pub const fn from_ne_bytes(b: [u8; 8]) -> f64 { f64::from_bits(u64::from_ne_bytes(b)) }
-    pub const fn midpoint(self, other: f64) -> f64 { ((self as f64 + other as f64) / 2.0) as f64 }
+    pub const fn midpoint(self, other: f64) -> f64 { const HI: f64 = f64::MAX * 0.5; let (a, b) = (self, other); let abs_a = a.abs(); let abs_b = b.abs(); if abs_a <= HI && abs_b <= HI { (a + b) * 0.5 } else { (a * 0.5) + (b * 0.5) } }
     pub unsafe fn to_int_unchecked<Int>(self) -> Int where Self: crate::convert::FloatToInt<Int> { unsafe { crate::convert::FloatToInt::<Int>::to_int_unchecked(self) } }
 }
 
