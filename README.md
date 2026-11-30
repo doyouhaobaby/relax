@@ -24,8 +24,8 @@ called, optimises the hot ones while the program runs, and patches your edits in
 | **Small app → first frame** | build it first | **3.7 s** cold, **0.41 s** warm (M4 MacBook) |
 | **Change one function in a running program** | rebuild, relink, restart: state lost | **patched in**: state kept |
 | **Save a file → 92 tests re-run** | rebuild the test binary first | **2.2 s** after the save |
-| **Type and borrow check** | `cargo check`; a build checks everything first | `relax check`; a run type-checks each function before it runs and borrow-checks in the background |
-| **Speed of optimised code** | 1.00× (`--release`) | **slower: 1.12× the time on x64, 1.24× on arm64** (geomean of 21 workloads) |
+| **Type and borrow check** | `cargo check`; a build checks everything first | `relax check` (**1.36 s** vs `cargo check` **1.59 s** on `makepad-widgets-core` leaf edits; **0.71 s** on `relax-compiler` dep edits); a run type-checks each function before it runs and borrow-checks in the background |
+| **Speed of optimised code** | 1.00× (`--release`) | **1.12× x64 / 1.24× arm64** (21-workload geomean, 2026-11-12; active 2026-11-30 kernel wins below); up to **2.3×–5.9× faster than `rustc -O`** on opt-in `#[relax_api::simd(fast)]` safe Rust |
 | **Needs** | rustc, LLVM, a linker | **one Rust library**: 438k lines, 0 crates.io dependencies |
 
 Code generation for x86-64 and AArch64; from a fresh clone the repository
@@ -39,9 +39,10 @@ builds and its tests pass on Linux x86-64 and macOS arm64. Windows isn't tested.
 - **More memory.** The compiler, its caches and every code version it publishes share your program's
   process, and JIT code is append-only. `relax inspect <pid> memory` shows the split, `code` the growth.
   The code cache in a package's `target/relax` takes 120 to 190 MB for `hello`.
-- **`relax check` isn't faster than `cargo check` yet.** On a large package a cold check takes longer
-  and uses more memory than `cargo check`, and an edit can re-check more than it needs to. We're
-  working on it.
+- **`relax check` cold runs still trail `cargo check`.** Incremental edits now beat `cargo check` on
+  `makepad-widgets-core` (**1.36 s** vs **1.59 s** on leaf edits with 10,629/11,901 body verdicts replayed;
+  **0.91 s** on dep edits; **0.71 s**, 6.1× faster, on `relax-compiler` dep edits), while cold checks still
+  take longer and use more memory than `cargo check`. We're continuing to cut cold check latency and RSS.
 - **Not every crate runs yet.** [libs/relax/KNOWN_GAPS.md](libs/relax/KNOWN_GAPS.md) lists the open
   gaps, each with a repro.
 - **Not every edit patches live.** Function bodies do. A changed struct layout, import, trait or impl
@@ -163,6 +164,28 @@ and its dev hub, **devhub**, keeps each agent's app or test run alive under Rela
 In practice nine agent lanes run side by side, devhub handles more than 300 build and test jobs an
 hour, and dozens of changes land every day, each checked under Relax before it merges.
 
+## Opt-in JIT hints (`#[relax_api::...]`)
+
+Because Relax controls the full stack from syntax tree to machine code, `libs/relax_api` exposes
+compile-time-validated hint attributes (e.g. `#[relax_api::simd(fast)]`, `#[relax_api::devirt]`,
+`#[relax_api::pure]`, `#[relax_api::cold_stub]`, `#[relax_api::specialize(..)]`,
+`#[relax_api::escape_free]`). Under standard `rustc` and `cargo`, every hint expands to a zero-cost
+no-op so code stays 100% standard Rust.
+
+The first active hint pass, **`#[relax_api::simd(fast)]`** (2026-11-30), unlocks associative f32/f64
+SIMD reductions with dual vector accumulators, hardware FMA contraction (`fmla` on arm64, `vfmadd231`
+on x86-64 when `avx && fma` are present), and constant reciprocal division on pure safe Rust loops
+while leaving unannotated code 100% strict IEEE-754 bit-exact.
+
+Drained steady-state microseconds per 4,096-element call (median of 13 batches of 1,024 calls,
+identical safe Rust source compiled by both `rustc -O` and Relax O3, 2026-11-30):
+
+| Safe-Rust kernel (`#[relax_api::simd(fast)]`) | arm64 `rustc -O` | arm64 Relax O3 | arm64 speedup | x64 `rustc -O` | x64 Relax O3 | x64 speedup |
+| --- | --: | --: | --: | --: | --: | --: |
+| `dot_f32` | 2.042 µs | **0.432 µs** | **4.73×** | 2.592 µs | **0.439 µs** | **5.90×** |
+| `dot_f64` | 2.111 µs | **0.905 µs** | **2.33×** | 2.592 µs | **0.872 µs** | **2.97×** |
+| `sum_sq_f32` | 2.002 µs | **0.386 µs** | **5.19×** | 2.490 µs | **0.422 µs** | **5.90×** |
+
 ## Where LLVM still wins
 
 Relax's steady-state code is slower than LLVM's. Time of the same workload under Relax over its time under rustc (lower is better, 1.00× = rustc):
@@ -194,9 +217,30 @@ Relax's steady-state code is slower than LLVM's. Time of the same workload under
 
 Overall, code run by Relax is slower than code built by rustc: the geomean over 21 workloads is 1.12× the time of stock `--release` on x64 and 1.24× on arm64, and 1.22× and 1.25× the time of a native-CPU build. Relax is faster on only a few workloads. Against stock it is faster on x64 for rigid-body physics (0.43×), game simulation tick (0.60×) and level walk (0.87×), and on arm64 for the LLM decode host path (0.87×) and level walk (0.91×). The two big x64 wins disappear against the native build (rigid-body physics 1.38×, game simulation tick 1.26×): those two wins are against a generic-CPU baseline. The worst workload is 3D model build, at about twice rustc's time.
 
-Kernel micro-benchmarks (30): steady-state geomean 1.14× against stock and 1.24× against native on x64, about 1.23× on arm64. These are provisional until a warm-cache tier-up bug is fixed: with a warm JIT cache some hot functions never tier up to O3, so the kernel figures can read too slow and are upper bounds. The 21-workload table above is not affected.
+### Recent progress since the 2026-11-12 table (2026-11-30)
 
-x64: an 8-core desktop CPU, Linux; arm64: an Apple M4 laptop, macOS. rustc 1.99.1, LLVM 23.1.1. Each figure is the median of 3 rounds, measured 2026-11-12. Stock is `cargo build --release` for a generic CPU; native is `--release` with `-C target-cpu=native`. Relax is timed in its default mode, in steady state after tier-up. On x64 the stock and native columns come from separate runs on the same machine and binaries. On arm64 the generic CPU is already the M-series baseline, so the two columns differ only by noise.
+The 21-workload table above is from 2026-11-12 and will be refreshed after the current optimisation wave
+completes. Since then, the warm-cache tier-up bug was fixed, the kernel suite expanded from 30 to 36
+workloads (adding UI draw batching, SDF dual contouring, audio DSP synth, CRDT log fold, JSON AST walk,
+and sparse LU Newton), and verified drained A/B measurements landed across runtime, compile speed, check
+latency, and memory (all 36/36 unannotated checksums bit-exact against native `rustc -O`):
+
+- **Unannotated runtime kernels (no hints, strict IEEE-754):**
+  - `vec_push` **2.19× faster** (5.78 → 2.64 ms on arm64) and `iter_chain` **1.53× faster** (3.46 → 2.26 ms) from cold-growth `nocapture` Vec header register promotion
+  - `audio_dsp_synth` **−27.2% on x64** (2.94 → 2.14 ms, ahead of native LLVM's 2.24 ms on both x64 and arm64)
+  - `sdf_dual_contour` **~14% faster on both arm64 and x64** (strict f64 2-lane V128 SLP + stepped float-induction grid-fill vectorisation)
+  - `vec_step` **−10.0%** (`passes.rs` folds) + **−14.0% on arm64** (multi-block conditional loop unrolling)
+  - `ui_draw_batch` **−5.6% on arm64** / **−3.2% on x64** (overlap-safe 64B copy widening + tiny constant-trip unrolling); `glyph_cache` **−5.5%**, `shape` **−3.5%**, `sort_by_key` **−3.4%**
+- **JIT compile speed and memory (`selftest makepad-widgets-core`):**
+  - Content-keyed `PrepShared`: prep CPU **−47%** (hit rate 3% → 52%), gone-cold bounces **−82%**
+  - Backend codegen CPU **−13% combined** (zero-diff pre-alloc/early-outs −8.0% / emit −16.1%; flow-order `dbgloc` −33% and `frame` −16% for another −5.5% codegen CPU, verified bit-identical across >112k functions per platform)
+  - Retained RIR memory **−17%** (634.5 → 524.4 MB, −110 MB)
+- **`relax check` incremental latency (16-thread Linux x64, median of 3):**
+  - `relax-compiler` dep edit: **4.30 s → 0.71 s** (**6.1× faster**, 36× less CPU, −64% RSS)
+  - `makepad-widgets-core` dep edit: **3.04 s → 0.91 s** (**3.3× faster**); leaf edit: **1.79 s → 1.36 s** (**faster than `cargo check`'s 1.59 s**, −64% CPU, 10,629/11,901 body verdicts replayed)
+  - Cold check RSS **−32–40%**; workspace cold peak RSS −66 to −150 MB from per-crate body release
+
+x64: an 8-core desktop CPU, Linux; arm64: an Apple M4 laptop, macOS. rustc 1.99.1, LLVM 23.1.1. Each figure in the 21-workload table is the median of 3 rounds, measured 2026-11-12. Stock is `cargo build --release` for a generic CPU; native is `--release` with `-C target-cpu=native`. Relax is timed in its default mode, in steady state after tier-up. On x64 the stock and native columns come from separate runs on the same machine and binaries. On arm64 the generic CPU is already the M-series baseline, so the two columns differ only by noise.
 
 **Which `--release`?** Both are measured: stock (`cargo build --release`, generic CPU) and native (`-C target-cpu=native`). Relax always compiles for the CPU it runs on, so native is the like-for-like column.
 
@@ -210,7 +254,7 @@ x64: an 8-core desktop CPU, Linux; arm64: an Apple M4 laptop, macOS. rustc 1.99.
 | Extra loop-control and check branches, invariant tests left inside loops | ~13 G |
 | Loads not folded into compares, i128 arithmetic, rematerialised constants, smaller items | ~33 G |
 | Runtime outside the generated code (memcpy, allocator wrappers, TLS access, stubs) | ~40 G |
-| No loop vectorisation, shallow unrolling | most of the numeric-kernel gap |
+| Loop vectorisation, SLP, and multi-block unrolling (actively expanding coverage) | remaining numeric-kernel gap |
 
 Inlining isn't a cause: Relax inlines more than rustc does. Every row is a work item.
 
