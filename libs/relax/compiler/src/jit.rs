@@ -297,6 +297,8 @@ pub struct RtSyms {
     pub land: relax_backend::rir::Sym,
     pub panicking: relax_backend::rir::Sym,
     pub rethrow: relax_backend::rir::Sym,
+    /// the counted build's record of an indirect call (relax_ic_record)
+    pub ic_record: relax_backend::rir::Sym,
 }
 
 
@@ -699,6 +701,9 @@ pub struct Unit {
     /// O3 rebuilds per slot for that reason (bounded)
     retiers: HashMap<u32, u8>,
     frequency_profiles: HashMap<u32, FrequencyProfile>,
+    /// what the indirect calls of a slot's O3 build of unverified code were seen to call
+    /// (devirt_record_unverified): for its verified rebuild
+    devirt_unverified: HashMap<u32, (Vec<IcKey>, &'static [IndirectSiteIc])>,
     pub(crate) hot_entry: u64,
     /// state the type checks ahead share with this unit (no owner thread call needed to reach it)
     pub front: std::sync::Arc<FrontShared>,
@@ -6520,7 +6525,7 @@ impl Unit {
             panic_hook: std::sync::atomic::AtomicUsize::new(0),
             payload_end: std::sync::atomic::AtomicUsize::new(0),
             std_default_hook: std::sync::atomic::AtomicUsize::new(0),
-            rs: RtSyms { tls_base: relax_backend::rir::Sym::new(0), coverage_disabled: relax_backend::rir::Sym::new(0), fmt_str: relax_backend::rir::Sym::new(0), fmt_int: relax_backend::rir::Sym::new(0), fmt_float: relax_backend::rir::Sym::new(0), fmt_print: relax_backend::rir::Sym::new(0), panic_site: relax_backend::rir::Sym::new(0), panic_bounds: relax_backend::rir::Sym::new(0), str_eq: relax_backend::rir::Sym::new(0), fmod: relax_backend::rir::Sym::new(0), fmodf: relax_backend::rir::Sym::new(0), panic_impl: relax_backend::rir::Sym::new(0), thread_run: relax_backend::rir::Sym::new(0), catch_panic: relax_backend::rir::Sym::new(0), args: relax_backend::rir::Sym::new(0), memcpy: relax_backend::rir::Sym::new(0), memmove: relax_backend::rir::Sym::new(0), memset: relax_backend::rir::Sym::new(0), fmt_push: relax_backend::rir::Sym::new(0), fmt_pop: relax_backend::rir::Sym::new(0), resume: relax_backend::rir::Sym::new(0), land: relax_backend::rir::Sym::new(0), panicking: relax_backend::rir::Sym::new(0), rethrow: relax_backend::rir::Sym::new(0) },
+            rs: RtSyms { tls_base: relax_backend::rir::Sym::new(0), coverage_disabled: relax_backend::rir::Sym::new(0), fmt_str: relax_backend::rir::Sym::new(0), fmt_int: relax_backend::rir::Sym::new(0), fmt_float: relax_backend::rir::Sym::new(0), fmt_print: relax_backend::rir::Sym::new(0), panic_site: relax_backend::rir::Sym::new(0), panic_bounds: relax_backend::rir::Sym::new(0), str_eq: relax_backend::rir::Sym::new(0), fmod: relax_backend::rir::Sym::new(0), fmodf: relax_backend::rir::Sym::new(0), panic_impl: relax_backend::rir::Sym::new(0), thread_run: relax_backend::rir::Sym::new(0), catch_panic: relax_backend::rir::Sym::new(0), args: relax_backend::rir::Sym::new(0), memcpy: relax_backend::rir::Sym::new(0), memmove: relax_backend::rir::Sym::new(0), memset: relax_backend::rir::Sym::new(0), fmt_push: relax_backend::rir::Sym::new(0), fmt_pop: relax_backend::rir::Sym::new(0), resume: relax_backend::rir::Sym::new(0), land: relax_backend::rir::Sym::new(0), panicking: relax_backend::rir::Sym::new(0), rethrow: relax_backend::rir::Sym::new(0), ic_record: relax_backend::rir::Sym::new(0) },
             // the made cells, which the program's code sets (lower.rs note_made): a wasm32 program
             // addresses them through 32-bit offsets, so they are in its window (as its domain static
             // blocks and block counters are); a host page above 4 GB read as its low 32 bits was
@@ -6610,6 +6615,7 @@ impl Unit {
             kept_users: HashMap::new(),
             retiers: HashMap::new(),
             frequency_profiles: HashMap::new(),
+            devirt_unverified: HashMap::new(),
             hot_entry: 0,
             front: std::sync::Arc::new(FrontShared::new(&sess)),
             wasm_export_id: crate::wasm_export::new_unit(),
@@ -6735,6 +6741,7 @@ impl Unit {
             land: u.syms.intern(crate::syms::SymKind::Rt("land"), u.rt.land),
             panicking: u.syms.intern(crate::syms::SymKind::Rt("panicking"), u.rt.panicking),
             rethrow: u.syms.intern(crate::syms::SymKind::Rt("rethrow"), u.rt.rethrow),
+            ic_record: u.syms.intern(crate::syms::SymKind::Rt("ic_record"), relax_ic_record as *const () as usize as u64),
         };
         relax_codegen::opt::set_mem_fns(u.rs.memcpy, u.rs.memmove);
         relax_codegen::loops::set_memset(u.rs.memset);
@@ -10834,6 +10841,7 @@ impl Unit {
                 self.follow_twin(id as u32);
             }
             self.frequency_profiles.remove(&(id as u32));
+            self.devirt_unverified.remove(&(id as u32));
             out.push(id as u32);
         }
         out
@@ -16599,6 +16607,324 @@ unsafe fn known_nocapture(up: *mut Unit, c: u32, k: usize, depth: u32, rir: &dyn
     v
 }
 
+// ---- Guarded devirtualisation of indirect calls
+//
+// A fn pointer or vtable entry holds a slot's permanent callable address (its thunk), which a
+// tier-up or a live patch never changes. So `call p` is `if p == thunk(k) { call k } else { call p }`
+// for any slot k at any time: no assumption to invalidate and nothing to deoptimise. The counted
+// build records which addresses each indirect call goes to; the O3 build puts the frequent ones
+// in front of the call as direct calls, which its inliner then takes in (inlined copies are
+// invalidated by a patch as any inlined callee is: note_inlined_copy).
+
+/// Targets one site remembers, and the calls one of its counts reaches before the site is full:
+/// its code then only reads `full` (a record per call made a hot unverified loop several times
+/// slower).
+const IC_WAYS: usize = 4;
+const IC_SAMPLES: u32 = 1024;
+
+/// What one indirect call of a counted build was seen to call.
+#[repr(C)]
+pub struct IndirectSiteIc {
+    /// observed callee addresses (0: free)
+    pub targets: [AtomicU64; IC_WAYS],
+    /// calls of each
+    pub counts: [AtomicU32; IC_WAYS],
+    /// calls of any further address
+    pub other: AtomicU32,
+    /// nonzero once enough calls are recorded
+    pub full: AtomicU32,
+}
+
+impl IndirectSiteIc {
+    fn new() -> Self {
+        IndirectSiteIc { targets: [const { AtomicU64::new(0) }; IC_WAYS], counts: [const { AtomicU32::new(0) }; IC_WAYS], other: AtomicU32::new(0), full: AtomicU32::new(0) }
+    }
+
+    /// A call to `target`: counted in its way, taking the first free one; in `other` once all
+    /// hold different addresses. Atomics only (any thread, a realtime one too).
+    fn record(&self, target: u64) {
+        for (t, n) in self.targets.iter().zip(&self.counts) {
+            let mut seen = t.load(Ordering::Relaxed);
+            if seen == 0 {
+                seen = match t.compare_exchange(0, target, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => target,
+                    Err(now) => now,
+                };
+            }
+            if seen == target {
+                self.count(n);
+                return;
+            }
+        }
+        self.count(&self.other);
+    }
+
+    fn count(&self, n: &AtomicU32) {
+        if n.fetch_add(1, Ordering::Relaxed) >= IC_SAMPLES - 1 {
+            self.full.store(1, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> ([(u64, u32); IC_WAYS], u32) {
+        (std::array::from_fn(|k| (self.targets[k].load(Ordering::Relaxed), self.counts[k].load(Ordering::Relaxed))), self.other.load(Ordering::Relaxed))
+    }
+}
+
+rt_fn! {
+/// The counted build's record of an indirect call (ic_instrument).
+pub(crate) leaf fn relax_ic_record(site: *const IndirectSiteIc, target: u64) {
+    unsafe { &*site }.record(target);
+}
+}
+
+/// A site's name in two builds of one body: its source position and which indirect call of that
+/// position it is, in block order.
+type IcKey = (u64, u32);
+
+/// The indirect calls (Relax ABI: not `extern "C"` pointers) of `f`: (block, instruction, key).
+fn indirect_sites(f: &relax_backend::rir::Func) -> Vec<(usize, usize, IcKey)> {
+    let mut out = Vec::new();
+    let mut nth: HashMap<u64, u32> = HashMap::new();
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            if matches!(inst, relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Indirect(_), _, _)) {
+                let pos = blk.pos.get(i).copied().unwrap_or(blk.term_pos);
+                let n = nth.entry(pos).or_insert(0);
+                out.push((b, i, (pos, *n)));
+                *n += 1;
+            }
+        }
+    }
+    out
+}
+
+/// A record before each indirect call of `f` that is one of `keys` (a copy of one the optimiser
+/// made too: by position): `if !site.full { helper(site, target) }` into that site's `sites`
+/// entry. The call moves to the block after, still its last instruction.
+fn ic_instrument(f: &mut relax_backend::rir::Func, keys: &[IcKey], sites: &'static [IndirectSiteIc], helper: relax_backend::rir::Sym) {
+    use relax_backend::rir::{Block, Callee, Cls, Inst, Mem, Term};
+    // (backwards: splitting a block leaves the earlier sites where they are)
+    for &(b, i, key) in indirect_sites(f).iter().rev() {
+        let Some(k) = keys.iter().position(|x| *x == key).or_else(|| keys.iter().position(|x| x.0 == key.0)) else { continue };
+        let Some(site) = sites.get(k) else { continue };
+        let Inst::Call(Callee::Indirect(target), _, _) = f.blocks[b].insts[i] else { continue };
+        let (at, full, a) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        let (pos, count, term_pos) = (key.0, f.blocks[b].count, f.blocks[b].term_pos);
+        let (call, record) = (f.blocks.len() as u32, f.blocks.len() as u32 + 1);
+        let blk = &mut f.blocks[b];
+        let insts = blk.insts.split_off(i);
+        let rest_pos = blk.pos.split_off(blk.pos.len().min(i));
+        let term = std::mem::replace(&mut blk.term, Term::Branch(full, call, record));
+        if blk.pos.len() == blk.insts.len() {
+            blk.pos.extend([pos; 2]);
+        }
+        blk.insts.extend([Inst::Iconst(at, &site.full as *const AtomicU32 as i64), Inst::Load(Mem::Int(4, false), full, at, 0)]);
+        f.blocks.push(Block { insts, pos: rest_pos, term, term_pos, count });
+        f.blocks.push(Block { insts: vec![Inst::Iconst(a, site as *const IndirectSiteIc as i64), Inst::Call(Callee::Host(helper), vec![a, target], vec![])], pos: vec![pos; 2], term: Term::Jump(call), term_pos, count: count.min(0.0) });
+    }
+}
+
+/// Calls a site must have made before its record is trusted (fewer under `#[relax_api::devirt]`),
+/// the share of them (percent) the guarded targets must cover, and the largest callee body put
+/// behind a guard (larger under the hint).
+const DEVIRT_MIN_CALLS: u64 = 32;
+const DEVIRT_HINT_MIN_CALLS: u64 = 8;
+const DEVIRT_SHARE: u64 = 85;
+const DEVIRT_MAX_INSTS: usize = 200;
+const DEVIRT_HINT_MAX_INSTS: usize = 600;
+
+/// Over the O3 builds: sites with a record, sites rewritten, guarded arms, targets dropped (no
+/// thunk, or no inlinable body of the call's signature), sites too spread over targets to guard.
+static DEVIRT_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// DEVIRT_STATS, for tests.
+#[cfg(test)]
+pub(crate) fn devirt_stats() -> [u64; 5] {
+    std::array::from_fn(|k| DEVIRT_STATS[k].load(Ordering::Relaxed))
+}
+
+/// The fewest targets, most frequent first, that cover DEVIRT_SHARE of a site's calls, and the
+/// site's calls. None: too few calls, or all it remembers cover less (a megamorphic site).
+fn devirt_choose((ways, other): ([(u64, u32); IC_WAYS], u32), min_calls: u64) -> Option<(Vec<(u64, u32)>, u64)> {
+    let total = ways.iter().map(|w| w.1 as u64).sum::<u64>() + other as u64;
+    if total < min_calls {
+        return None;
+    }
+    let mut seen: Vec<(u64, u32)> = ways.iter().copied().filter(|w| w.0 != 0 && w.1 != 0).collect();
+    seen.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut covered = 0u64;
+    for k in 0..seen.len() {
+        covered += seen[k].1 as u64;
+        if covered * 100 >= total * DEVIRT_SHARE {
+            seen.truncate(k + 1);
+            return Some((seen, total));
+        }
+    }
+    None
+}
+
+/// An indirect call a counted build recorded: (slot, calls) of its frequent targets, of `total`
+/// calls; no arm when its calls are too few (or `spread` over too many targets). `unnamed`: frequent
+/// addresses that are no slot's thunk.
+#[derive(Debug)]
+struct DevirtSite {
+    key: IcKey,
+    arms: Vec<(u32, u32)>,
+    total: u64,
+    spread: bool,
+    unnamed: u32,
+}
+
+impl Unit {
+    /// A slot that turns hot before its verdict gets O3 code of its unverified lowering and no
+    /// counted build; that build is made again once verified, so it records its calls' targets
+    /// for the rebuild. The sites of `rir`, their records and the helper, when `id` is such a
+    /// slot (not a SPEC-V twin, whose code stays: nothing would read them).
+    fn devirt_record_unverified(&mut self, id: u32, rir: &relax_backend::rir::Func) -> Option<(Vec<IcKey>, &'static [IndirectSiteIc], relax_backend::rir::Sym)> {
+        let f = &self.fns[id as usize];
+        if relax_backend::stats::opt_off(&self.prog.session.options, "-o3devirt") || !f.unverified.load(Ordering::Relaxed)
+            || matches!(f.key, FnKey::Plain(_) | FnKey::Sandbox(_) | FnKey::Ctfe(_)) || rir.naked || relax_codegen::web32::cfg().is_some() || export_o3_mode() {
+            return None;
+        }
+        let keys: Vec<IcKey> = indirect_sites(rir).into_iter().map(|x| x.2).collect();
+        if keys.is_empty() {
+            return None;
+        }
+        let ics: &'static [IndirectSiteIc] = crate::zone_alloc::kept_with(|| Box::leak((0..keys.len()).map(|_| IndirectSiteIc::new()).collect::<Vec<_>>().into_boxed_slice()));
+        crate::zone_alloc::kept_with(|| self.devirt_unverified.insert(id, (keys.clone(), ics)));
+        Some((keys, ics, self.rs.ic_record))
+    }
+
+    /// The sites of `rir` (slot `id`'s O3 input) its counted build's records give targets for,
+    /// else its unverified O3 build's (a publish: addresses are named by the slot table).
+    fn devirt_plan(&self, id: u32, rir: &relax_backend::rir::Func) -> Vec<DevirtSite> {
+        let counted = self.profile_of(id).filter(|p| !p.ics.is_empty()).map(|p| (p.ic_keys.as_slice(), p.ics));
+        let Some((keys, ics)) = counted.or_else(|| self.devirt_unverified.get(&id).map(|r| (r.0.as_slice(), r.1))) else { return Vec::new() };
+        // (unverified code calls through relax_alias_entry: left as it is)
+        if rir.plain_calls || rir.naked {
+            return Vec::new();
+        }
+        let min = if rir.hints.contains(relax_base::hints::RelaxHints::DEVIRT) { DEVIRT_HINT_MIN_CALLS } else { DEVIRT_MIN_CALLS };
+        let mut plan = Vec::new();
+        for (_, _, key) in indirect_sites(rir) {
+            let Some(k) = keys.iter().position(|x| *x == key) else { continue };
+            let seen = ics[k].snapshot();
+            let total = seen.0.iter().map(|w| w.1 as u64).sum::<u64>() + seen.1 as u64;
+            if total == 0 {
+                continue;
+            }
+            let mut site = DevirtSite { key, arms: Vec::new(), total, spread: false, unnamed: 0 };
+            match devirt_choose(seen, min) {
+                Some((targets, _)) => {
+                    for (addr, n) in targets {
+                        // (unverified code calls a target's twin, relax_alias_entry; verified
+                        // code holds the target itself)
+                        let slot = self.thunk_slot(addr).map(|c| match self.fns[c as usize].key { FnKey::Plain(base) => base, _ => c });
+                        match slot.filter(|&c| c != id) {
+                            Some(c) => site.arms.push((c, n)),
+                            None => site.unnamed += 1,
+                        }
+                    }
+                }
+                None => site.spread = total >= min,
+            }
+            plan.push(site);
+        }
+        plan
+    }
+}
+
+/// Whether `callee` takes and returns what the call `args` -> `rets` of `f` passes (Relax ABI).
+fn devirt_signature(f: &relax_backend::rir::Func, args: &[relax_backend::rir::VReg], rets: &[relax_backend::rir::VReg], callee: &relax_backend::rir::Func) -> bool {
+    let class = |g: &relax_backend::rir::Func, v: relax_backend::rir::VReg| g.vregs.get(v.0 as usize).copied();
+    callee.cabi.is_none() && !callee.naked
+        && callee.params.len() == args.len() && callee.rets.len() == rets.len()
+        && callee.params.iter().zip(args).all(|(&p, &a)| class(callee, p) == class(f, a))
+        && callee.rets.iter().zip(rets).all(|(&c, &r)| Some(c) == class(f, r))
+}
+
+/// Puts `plan`'s guards into `f` (slot `id`'s O3 input, before inlining): each planned call becomes
+/// `if p == thunk(k0) { call k0 } else if p == thunk(k1) { .. } else { call p }`, every call with
+/// the original's results and unwind edge. `body` gives the snapshot's inline candidate of a slot;
+/// a target without one, too large, or of another signature gets no arm. Returns the targets guarded.
+fn devirt_rewrite<'a>(f: &mut relax_backend::rir::Func, plan: &[DevirtSite], body: &dyn Fn(u32) -> Option<&'a relax_backend::rir::Func>) -> Vec<u32> {
+    use relax_backend::rir::{Block, Callee, Cls, Cond, Inst, Term};
+    let cap = if f.hints.contains(relax_base::hints::RelaxHints::DEVIRT) { DEVIRT_HINT_MAX_INSTS } else { DEVIRT_MAX_INSTS };
+    let mut guarded = Vec::new();
+    let stat = |k: usize, n: u64| {
+        DEVIRT_STATS[k].fetch_add(n, Ordering::Relaxed);
+    };
+    // (backwards: splitting a block leaves the earlier sites where they are)
+    for &(b, i, key) in indirect_sites(f).iter().rev() {
+        let Some(site) = plan.iter().find(|s| s.key == key) else { continue };
+        stat(0, 1);
+        stat(3, site.unnamed as u64);
+        stat(4, site.spread as u64);
+        let Inst::Call(Callee::Indirect(target), args, rets) = f.blocks[b].insts[i].clone() else { continue };
+        let arms: Vec<(u32, u32)> = site.arms.iter().copied().filter(|&(c, _)| {
+            let ok = body(c).is_some_and(|g| relax_codegen::opt::inst_count(g) <= cap && devirt_signature(f, &args, &rets, g));
+            if !ok {
+                stat(3, 1);
+            }
+            ok
+        }).collect();
+        if arms.is_empty() {
+            continue;
+        }
+        let count = f.blocks[b].count;
+        // the block's count split as the site's calls were
+        let share = |n: u64| if count < 0.0 { -1.0 } else { count * (n as f32 / site.total.max(1) as f32) };
+        let pos = f.blocks[b].pos.get(i).copied().unwrap_or(f.blocks[b].term_pos);
+        let term_pos = f.blocks[b].term_pos;
+        let invokes = matches!(f.blocks[b].term, Term::Invoke(..)) && i + 1 == f.blocks[b].insts.len();
+        // where each call goes on: the invoke's own edges, else the rest of the block
+        let next = if invokes {
+            f.blocks[b].term.clone()
+        } else {
+            let blk = &mut f.blocks[b];
+            let insts = blk.insts.split_off(i + 1);
+            let at = blk.pos.len().min(i + 1);
+            let rest_pos = blk.pos.split_off(at);
+            let term = blk.term.clone();
+            let join = f.blocks.len() as u32;
+            f.blocks.push(Block { insts, pos: rest_pos, term, term_pos, count });
+            Term::Jump(join)
+        };
+        let blk = &mut f.blocks[b];
+        blk.insts.truncate(i);
+        blk.pos.truncate(i);
+        let push = |f: &mut relax_backend::rir::Func, insts: Vec<Inst>, term: Term, count: f32| {
+            let n = f.blocks.len() as u32;
+            f.blocks.push(Block { pos: vec![pos; insts.len()], insts, term, term_pos, count });
+            n
+        };
+        let mut left = site.total;
+        let mut check = b;
+        for (k, &(slot, n)) in arms.iter().enumerate() {
+            let (thunk, same) = (f.vreg(Cls::I), f.vreg(Cls::I));
+            let hit = push(f, vec![Inst::Call(Callee::Fn(slot), args.clone(), rets.clone())], next.clone(), share(n as u64));
+            left = left.saturating_sub(n as u64);
+            let miss = if k + 1 < arms.len() {
+                push(f, Vec::new(), Term::Unreachable, share(left))
+            } else {
+                // every other address, as before
+                push(f, vec![Inst::Call(Callee::Indirect(target), args.clone(), rets.clone())], next.clone(), share(left))
+            };
+            let blk = &mut f.blocks[check];
+            if blk.pos.len() == blk.insts.len() {
+                blk.pos.extend([pos; 2]);
+            }
+            blk.insts.extend([Inst::FnAddr(thunk, slot), Inst::ICmp(Cond::Eq, false, same, target, thunk)]);
+            blk.term = Term::Branch(same, hit, miss);
+            check = miss as usize;
+            guarded.push(slot);
+        }
+        stat(1, 1);
+        stat(2, arms.len() as u64);
+    }
+    guarded
+}
+
 // ---- O3 nocapture answers from flattened bodies
 //
 // `known_nocapture` reads a callee's body as lowered. A collection's cold growth path hands its
@@ -19820,6 +20146,109 @@ impl<'a> InlineBodies<'a> {
 }
 
 #[cfg(test)]
+mod devirt_tests {
+    use super::*;
+    use relax_backend::rir::{Block, Callee, Cls, Func, Inst, Term};
+
+    #[test]
+    fn a_site_keeps_four_targets_and_the_frequent_ones_are_chosen() {
+        let ic = IndirectSiteIc::new();
+        for (target, n) in [(0x10u64, 3), (0x20, 60), (0x30, 30), (0x40, 4), (0x50, 2), (0x60, 1)] {
+            for _ in 0..n {
+                relax_ic_record(&ic, target);
+            }
+        }
+        let seen = ic.snapshot();
+        assert_eq!(seen, ([(0x10, 3), (0x20, 60), (0x30, 30), (0x40, 4)], 3), "the first four addresses, the rest together");
+        assert_eq!(devirt_choose(seen, 32), Some((vec![(0x20, 60), (0x30, 30)], 100)), "most frequent first, as few as cover 85%");
+        assert_eq!(devirt_choose(seen, 101), None, "too few calls");
+        let spread = ([(1, 10), (2, 10), (3, 10), (4, 10)], 80);
+        assert_eq!(devirt_choose(spread, 32), None, "twelve even targets: the four remembered cover a third");
+        assert_eq!(devirt_choose(([(1, 40), (0, 0), (0, 0), (0, 0)], 0), 32), Some((vec![(1, 40)], 40)), "one target");
+        assert_eq!(devirt_choose(([(1, 9), (2, 8), (3, 8), (4, 8)], 0), 32).map(|x| x.0.len()), Some(4), "four even targets");
+    }
+
+    #[test]
+    fn a_full_site_is_no_longer_recorded_into() {
+        let sites: &'static [IndirectSiteIc] = Box::leak(vec![IndirectSiteIc::new(), IndirectSiteIc::new()].into_boxed_slice());
+        for k in 0..IC_SAMPLES {
+            assert_eq!(sites[0].full.load(Ordering::Relaxed), 0, "after {k} calls");
+            sites[0].record(0x10);
+        }
+        assert_eq!(sites[0].full.load(Ordering::Relaxed), 1, "full at IC_SAMPLES");
+        let mut f = caller();
+        let keys: Vec<IcKey> = indirect_sites(&f).iter().map(|x| x.2).collect();
+        ic_instrument(&mut f, &keys, sites, relax_backend::rir::Sym::new(1));
+        f.verify().unwrap();
+        let calls = f.blocks.iter().filter(|b| matches!(b.insts.last(), Some(Inst::Call(Callee::Indirect(_), ..)))).count();
+        assert_eq!((calls, indirect_sites(&f).len()), (1, 2), "the invoked call still ends its block: {}", f.dump());
+        assert!(f.blocks.iter().any(|b| matches!(b.insts.last(), Some(Inst::Call(Callee::Indirect(_), ..))) && matches!(b.term, Term::Invoke(1, 2))), "with its edges: {}", f.dump());
+        assert_eq!(f.blocks.iter().filter(|b| matches!(b.insts.last(), Some(Inst::Call(Callee::Host(_), ..)))).map(|b| b.count).collect::<Vec<_>>(), vec![0.0, 0.0], "the record blocks are cold");
+    }
+
+    /// `f(p, x)`: block 0 calls `p(x)` twice (the second as an invoke), block 1 returns the second
+    /// result, block 2 resumes.
+    fn caller() -> Func {
+        let mut f = Func::new("caller".into(), 0);
+        let (p, x, a, b) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        f.params = vec![p, x];
+        f.rets = vec![Cls::I];
+        let insts = vec![Inst::Call(Callee::Indirect(p), vec![x], vec![a]), Inst::Mov(x, a), Inst::Call(Callee::Indirect(p), vec![x], vec![b])];
+        f.blocks.push(Block { pos: vec![7; 3], insts, term: Term::Invoke(1, 2), term_pos: 7, count: 100.0 });
+        f.blocks.push(Block { pos: vec![], insts: vec![], term: Term::Ret(vec![b]), term_pos: 8, count: 100.0 });
+        f.blocks.push(Block { pos: vec![], insts: vec![], term: Term::Resume, term_pos: 9, count: 0.0 });
+        f
+    }
+
+    fn callee(params: &[Cls], ret: Cls) -> Func {
+        let mut f = Func::new("callee".into(), 0);
+        f.params = params.iter().map(|&c| f.vreg(c)).collect();
+        f.rets = vec![ret];
+        let r = f.vreg(ret);
+        f.blocks.push(Block { pos: vec![], insts: vec![], term: Term::Ret(vec![r]), term_pos: 0, count: -1.0 });
+        f
+    }
+
+    #[test]
+    fn a_guarded_site_keeps_the_original_call_and_its_edges() {
+        let mut f = caller();
+        let keys: Vec<IcKey> = indirect_sites(&f).iter().map(|x| x.2).collect();
+        assert_eq!(keys, vec![(7, 0), (7, 1)], "two calls at one position");
+        let (good, other_class, large) = (callee(&[Cls::I], Cls::I), callee(&[Cls::F64], Cls::I), {
+            let mut g = callee(&[Cls::I], Cls::I);
+            let v = g.vreg(Cls::I);
+            g.blocks[0].insts = vec![Inst::Iconst(v, 0); DEVIRT_MAX_INSTS];
+            g
+        });
+        let body = |c: u32| match c { 1 | 2 => Some(&good), 3 => Some(&other_class), 4 => Some(&large), _ => None };
+        let plan: Vec<DevirtSite> = keys.iter().map(|&key| DevirtSite { key, arms: vec![(1, 60), (3, 10), (4, 10), (5, 10), (2, 5)], total: 100, spread: false, unnamed: 0 }).collect();
+        let guarded = devirt_rewrite(&mut f, &plan, &body);
+        f.verify().unwrap();
+        assert_eq!(guarded, vec![1, 2, 1, 2], "another class, too large, and no body: no arm");
+        let calls: Vec<(Option<u32>, bool, f32)> = f.blocks.iter().filter_map(|b| match b.insts.last() {
+            Some(Inst::Call(c, args, _)) => {
+                assert_eq!(args.len(), 1);
+                Some((match c { Callee::Fn(s) => Some(*s), _ => None }, matches!(b.term, Term::Invoke(1, 2)), b.count))
+            }
+            _ => None,
+        }).collect();
+        assert_eq!(calls.len(), 6, "per site two direct calls and the original: {}", f.dump());
+        assert_eq!(calls.iter().filter(|c| c.1).count(), 3, "the invoke's three calls keep its edges: {}", f.dump());
+        let counts = |slot: Option<u32>| calls.iter().filter(|c| c.0 == slot).map(|c| c.2.round()).collect::<Vec<_>>();
+        assert_eq!(counts(None), vec![35.0, 35.0], "the original gets what the guarded targets did not");
+        assert_eq!(counts(Some(1)), vec![60.0, 60.0], "{calls:?}");
+        // the same under the hint: the large body is admitted
+        let mut f = caller();
+        f.hints = relax_base::hints::RelaxHints::DEVIRT;
+        assert_eq!(devirt_rewrite(&mut f, &plan[..1], &body), vec![1, 4, 2]);
+        f.verify().unwrap();
+        let mut untouched = caller();
+        assert!(devirt_rewrite(&mut untouched, &plan, &|_| None).is_empty());
+        assert_eq!(untouched.blocks.len(), 3, "no target with a body: no change");
+    }
+}
+
+#[cfg(test)]
 mod flat_nocapture_tests {
     use super::*;
     use relax_backend::rir::{Callee, Cls, Func, Inst, Mem, Sym, Term};
@@ -20416,6 +20845,9 @@ struct FrequencyProfile {
     /// kept-heap words the counted code increments (never freed: retired counted code may still
     /// run on another thread)
     counters: &'static [AtomicU64],
+    /// the counted RIR's indirect calls and what each was seen to call (kept as the counters are)
+    ic_keys: Vec<IcKey>,
+    ics: &'static [IndirectSiteIc],
 }
 
 /// RELAX_OPT=-twinpgo: SPEC-V twins get no counted build, and their bases neither their
@@ -24565,6 +24997,8 @@ pub(crate) fn tier1_stats_report() {
     eprintln!("relax o3-stats: left at pick recount={} loop_cold={} profiled_cold={} retiers_merged={} o2_superseded={}", by(0), by(1), by(2), RETIERS_MERGED.load(Ordering::Relaxed), O2_SUPERSEDED.load(Ordering::Relaxed));
     let p = |k: usize| TIER1_PREP[k].load(Ordering::Relaxed);
     eprintln!("relax o3-stats: preparations simplified={} reused={} missed={} first_difference body={} attrs={} presence={} preparation={} single={}", p(1), p(3), p(4), p(5), p(6), p(7), p(8), p(9));
+    let d = |k: usize| DEVIRT_STATS[k].load(Ordering::Relaxed);
+    eprintln!("relax o3-stats: devirt sites_recorded={} rewritten={} arms={} targets_dropped={} megamorphic={}", d(0), d(1), d(2), d(3), d(4));
     let f = |k: usize| FLAT_STATS[k].load(Ordering::Relaxed);
     eprintln!("relax o3-stats: flat nocapture asked={} answered={} reused={} cpu_ms={:.3}", f(0), f(1), f(2), f(3) as f64 / 1e6);
     let (left, once, more) = profiled_left_counts();
@@ -25580,11 +26014,29 @@ pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bo
     } else {
         crate::zone_alloc::kept_with(|| Box::leak((0..n).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice()))
     };
+    // a record per indirect call (not in unverified code, whose calls go through relax_alias_entry;
+    // not where code reaches only a window of memory)
+    let ic_keys: Vec<IcKey> = if relax_backend::stats::opt_off(options, "-o3devirt") || twin || rir.plain_calls || relax_codegen::web32::cfg().is_some()
+        || owner::publish(|| matches!((&*up).fns[id as usize].key, FnKey::Sandbox(_))) {
+        Vec::new()
+    } else {
+        indirect_sites(&rir).into_iter().map(|x| x.2).collect()
+    };
+    let ics: &'static [IndirectSiteIc] = if ic_keys.is_empty() {
+        &[]
+    } else {
+        crate::zone_alloc::kept_with(|| Box::leak((0..ic_keys.len()).map(|_| IndirectSiteIc::new()).collect::<Vec<_>>().into_boxed_slice()))
+    };
+    let ic_helper = (!ics.is_empty()).then(|| owner::publish(|| (&*up).rs.ic_record));
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _arena = crate::zone_alloc::job("counted codegen", session.runtime.burst_arena);
         let mut func = (*rir).clone();
         let counted = relax_backend::profile::instrument(&mut func, counters.as_ptr() as u64);
         func.verify_after("profile::instrument")?;
+        if let Some(helper) = ic_helper {
+            ic_instrument(&mut func, &ic_keys, ics, helper);
+            func.verify_after("ic_instrument")?;
+        }
         let cg = tier0_codegen_rir(options, &func, fold, layout);
         relax_codegen::native::compile(options, &cg, &env).map(|c| {
             dump_o1(&cg, &c);
@@ -25629,7 +26081,7 @@ pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bo
                     }
                     pos_blocks.sort_unstable();
                     pos_blocks.dedup();
-                    FrequencyProfile { rir: std::sync::Arc::as_ptr(&rir) as usize, blocks: n, pos_blocks, counted: counted.clone(), counters }
+                    FrequencyProfile { rir: std::sync::Arc::as_ptr(&rir) as usize, blocks: n, pos_blocks, counted: counted.clone(), counters, ic_keys: ic_keys.clone(), ics }
                 });
                 crate::zone_alloc::kept_with(|| {
                     u.frequency_profiles.insert(id, profile);
@@ -26170,6 +26622,8 @@ pub unsafe fn compile_tier1(up: *mut Unit, id: u32) -> bool {
     // the candidates' takes are a build tree's: a candidate's own inline candidates are built first,
     // each in its own takes (build_children), and the candidate goes again
     let mut tree = Tree::default();
+    // the root's indirect calls this build may guard, as the walk's first take read their records
+    let devirt: std::cell::RefCell<Vec<DevirtSite>> = Default::default();
     let snapped = loop {
     if !resume.replace(false) {
     fronts.borrow_mut().clear();
@@ -26323,6 +26777,17 @@ pub unsafe fn compile_tier1(up: *mut Unit, id: u32) -> bool {
                         callees.push(*c);
                     }
                 }
+            }
+        }
+        // the frequent targets of the root's indirect calls are candidates too (devirt_rewrite)
+        *devirt.borrow_mut() = if sandboxed || noinl_all || relax_backend::stats::opt_off(options, "-o3devirt") || export_o3_mode() {
+            Vec::new()
+        } else {
+            (&*up).devirt_plan(id, &rir)
+        };
+        for &(c, _) in devirt.borrow().iter().flat_map(|s| &s.arms) {
+            if c != id && seen.insert(c) && !o3_noinl_callee(up, id, c) {
+                callees.push(c);
             }
         }
         // callees the O3 policy wants inlinable get their RIR built, one per lock hold;
@@ -26709,6 +27174,13 @@ pub unsafe fn compile_tier1(up: *mut Unit, id: u32) -> bool {
     };
     if let Some(m) = measure.as_mut() { m.phase(1, t1); }
     trace_tier1_phase(id, "backend");
+    let devirt = devirt.into_inner();
+    // under `#[relax_api::devirt]` the guarded targets are inlined as `#[inline]` fns are
+    if rir.hints.contains(relax_base::hints::RelaxHints::DEVIRT) {
+        for x in snap.iter_mut().filter(|x| devirt.iter().any(|s| s.arms.iter().any(|a| a.0 == x.0))) {
+            x.2 |= relax_codegen::opt::ATTR_HINT;
+        }
+    }
     // PGO: counted inline candidates carry their counts into the inliner (it scales them to the
     // call site's count)
     for (c, cc) in &snap_counts {
@@ -26716,6 +27188,8 @@ pub unsafe fn compile_tier1(up: *mut Unit, id: u32) -> bool {
             x.1 = counted_body(*c, &x.1, cc);
         }
     }
+    // an unverified build records what its indirect calls reach, for its verified rebuild
+    let record = (root_unverified && devirt.is_empty()).then(|| owner::publish(|| unsafe { (*up).devirt_record_unverified(id, &rir) })).flatten();
     // optimise and generate code without the lock
     let mut try_outline = outline_requested(options);
     // The snapshot stays owned by this job. Only a failed outlined attempt rebuilds it.
@@ -26742,6 +27216,13 @@ pub unsafe fn compile_tier1(up: *mut Unit, id: u32) -> bool {
         }
         // makepad inspect's O3 build of an instrumented slot: its probes go in before the pipeline
         inspect_o3_edit(&mut func, &*up);
+        if !devirt.is_empty() {
+            let guarded = devirt_rewrite(&mut func, &devirt, &|c| snap.iter().find(|x| x.0 == c).map(|x| &*x.1));
+            if tier1_trace() {
+                eprintln!("O3 devirt #{} {}: {} sites recorded, guarded targets {:?}", id, name, devirt.len(), guarded);
+            }
+            func.verify_after("devirt_rewrite")?;
+        }
         let get = |c: u32| snap.iter().find(|x| x.0 == c).map(|x| (&*x.1 as *const relax_backend::rir::Func, x.2));
         let single = |owner: u32, c: u32| singles.get(&c) == Some(&owner);
         let trace = tier1_trace();
@@ -26779,6 +27260,11 @@ pub unsafe fn compile_tier1(up: *mut Unit, id: u32) -> bool {
             if dump_rir_match(&name, w) {
                 eprintln!("O3 RIR:\n{}", func.dump());
             }
+        }
+        // (after the optimiser: a record changes none of its decisions)
+        // (a build split into parts records nothing: the split was made from the body as it is)
+        if let Some((keys, ics, helper)) = record.as_ref().filter(|_| part.is_none()) {
+            ic_instrument(&mut func, keys, ics, *helper);
         }
         let tv = relax_backend::stats::pass_clock();
         let verified = if let Some(p) = &part {
@@ -38678,6 +39164,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&BODY_STAMPS, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
     reset(&FLAT_NOCAP, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
     reset(&FLAT_STATS, [const { AtomicU64::new(0) }; 4]);
+    reset(&DEVIRT_STATS, [const { AtomicU64::new(0) }; 5]);
     reset(&COUNTED_COPIES, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
     reset(&SETTLED_COUNTS, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
     reset(&EXEC_LO, AtomicU64::new(0));

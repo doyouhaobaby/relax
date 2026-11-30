@@ -626,4 +626,390 @@ pub fn work_into(out: *mut u64) { unsafe { *out = work(5000) }; }
         Box::leak(u);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ---- guarded devirtualisation (jit.rs devirt_rewrite)
+
+    const SHAPES: &str = r#"
+pub trait Shape { fn area(&self) -> u64; fn grow(&mut self, k: u64); }
+pub struct Sq(pub u64); pub struct Rect(pub u64, pub u64); pub struct Tri(pub u64); pub struct Late(pub u64);
+impl Shape for Sq { fn area(&self) -> u64 { self.0 * self.0 } fn grow(&mut self, k: u64) { self.0 += k; } }
+impl Shape for Rect { fn area(&self) -> u64 { self.0 * self.1 } fn grow(&mut self, k: u64) { self.1 += k; } }
+impl Shape for Tri { fn area(&self) -> u64 { self.0 * 3 / 2 } fn grow(&mut self, k: u64) { self.0 += 2 * k; } }
+impl Shape for Late { fn area(&self) -> u64 { if self.0 == 13 { panic!("late 13"); } self.0 + 1000 } fn grow(&mut self, k: u64) { self.0 += 3 * k; } }
+#[inline(never)] pub fn total(v: &mut [Box<dyn Shape>]) -> u64 {
+    let mut t = 0u64;
+    for s in v.iter_mut() { t = t.wrapping_mul(31).wrapping_add(s.area()); s.grow(1); }
+    t
+}
+// mode: how many of the types the 90 shapes cycle through
+pub fn total_into(io: *mut [u64; 3]) {
+    let io = unsafe { &mut *io };
+    let mut v: Vec<Box<dyn Shape>> = Vec::new();
+    for i in 0..90u64 {
+        v.push(match i % io[0] { 0 => Box::new(Sq(i)), 1 => Box::new(Rect(i, 2)), 2 => Box::new(Tri(i)), _ => Box::new(Late(i)) });
+    }
+    io[1] = total(&mut v);
+}
+"#;
+
+    /// `total_into` of SHAPES in rustc.
+    fn shapes_total(types: u64) -> u64 {
+        let mut t = 0u64;
+        for i in 0..90u64 {
+            let area = match i % types { 0 => i * i, 1 => i * 2, 2 => i * 3 / 2, _ => i + 1000 };
+            t = t.wrapping_mul(31).wrapping_add(area);
+        }
+        t
+    }
+
+    /// A fixture program in this process: its unit, a file of it that a test may edit, and the
+    /// slots of `roots`, each `<name>_into(io)` precompiled.
+    struct Fixture {
+        u: Box<Unit>,
+        file: u32,
+        dir: std::path::PathBuf,
+    }
+
+    impl Fixture {
+        fn new(test: &str, source: &str, entries: &[&str]) -> Fixture {
+            crate::borrowck::lazy::disable_gandalf();
+            if std::env::var_os("RELAX_STD").is_none() {
+                std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+            }
+            let dir = std::env::temp_dir().join(format!("relax-harness-{test}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("lib.rs");
+            std::fs::write(&path, source).unwrap();
+            let mut session = crate::Session::default();
+            session.options.tyck_ahead = false;
+            let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "devirt_fixture", false).unwrap();
+            crate::layout::set_root_crate(krate);
+            let mut tcx = crate::tcx::Tcx::new();
+            tcx.collect(&prog);
+            assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+            let mut u = Unit::new(prog, tcx, core);
+            let up = &mut *u as *mut Unit;
+            unsafe { jit::UNIT = up };
+            let file = crate::owner::call(crate::owner::Class::Program, || {
+                let ids: Vec<u32> = entries.iter().map(|e| {
+                    let d = find_fn(&u, &format!("devirt_fixture::{e}")).unwrap_or_else(|| panic!("no {e}"));
+                    u.fn_id(FnKey::Inst(d, Vec::new()))
+                }).collect();
+                jit::precompile_from(&ids, true);
+                u.prog.def(find_fn(&u, &format!("devirt_fixture::{}", entries[0])).unwrap()).file
+            });
+            Fixture { u, file, dir }
+        }
+
+        fn up(&self) -> *mut Unit {
+            &*self.u as *const Unit as *mut Unit
+        }
+
+        fn slot(&mut self, name: &str) -> u32 {
+            let up = self.up();
+            crate::owner::call(crate::owner::Class::Program, || unsafe {
+                let u = &mut *up;
+                let d = find_fn(u, &format!("devirt_fixture::{name}")).unwrap_or_else(|| panic!("no {name}"));
+                u.fn_id(FnKey::Inst(d, Vec::new()))
+            })
+        }
+
+        /// `<entry>(io)`.
+        fn call(&mut self, entry: &str, mut io: [u64; 3]) -> [u64; 3] {
+            let id = self.slot(entry);
+            let up = self.up();
+            let entry = crate::owner::call(crate::owner::Class::Program, || unsafe { (*up).entry(id) });
+            unsafe { jit::call_jit(up, entry, &mut io as *mut [u64; 3] as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
+            io
+        }
+
+        /// `root`'s counted build, the calls it records, its O3 build.
+        fn tier(&mut self, root: &str, entry: &str, io: [u64; 3], calls: usize) -> u32 {
+            let id = self.slot(root);
+            let up = self.up();
+            assert!(unsafe { jit::counted_build(up, id, false) }, "{root} gets its counted build");
+            for _ in 0..calls {
+                self.call(entry, io);
+            }
+            assert!(unsafe { jit::compile_tier1(up, id) }, "{root} gets O3 code");
+            assert!(self.u.fns[id as usize].o3.load(std::sync::atomic::Ordering::Relaxed), "{root} runs O3 code");
+            id
+        }
+
+        /// The names of the slots whose bodies the code of `root` took in.
+        fn inlined_into(&self, root: u32) -> Vec<String> {
+            (0..self.u.fns.len()).filter(|&c| self.u.fns[c].history().inlined_into.contains(&root)).map(|c| self.u.fns[c].name.to_string()).collect()
+        }
+
+        /// How many of `root`'s inlined bodies are impls of `method`.
+        fn took(&self, root: u32, types: &[&str], method: &str) -> usize {
+            let names = self.inlined_into(root);
+            types.iter().filter(|t| names.iter().any(|n| n.contains(*t) && n.ends_with(method))).count()
+        }
+
+        fn end(self) {
+            // (process exit owns the runtime's teardown)
+            let _ = std::fs::remove_dir_all(&self.dir);
+            Box::leak(self.u);
+        }
+    }
+
+    const TYPES: [&str; 4] = ["Sq", "Rect", "Tri", "Late"];
+
+    #[test]
+    fn monomorphic_dyn_trait_devirtualizes_and_inlines() {
+        isolated_test!(monomorphic_dyn_trait_devirtualizes_and_inlines);
+        let mut x = Fixture::new("mono", SHAPES, &["total_into"]);
+        assert_eq!(x.call("total_into", [1, 0, 0])[1], shapes_total(1));
+        let root = x.tier("total", "total_into", [1, 0, 0], 2);
+        // two calls, `area` and `grow`, one target each
+        assert_eq!(jit::devirt_stats(), [2, 2, 2, 0, 0], "inlined: {:?}", x.inlined_into(root));
+        assert_eq!((x.took(root, &["Sq"], "area"), x.took(root, &["Sq"], "grow")), (1, 1), "{:?}", x.inlined_into(root));
+        assert_eq!(x.call("total_into", [1, 0, 0])[1], shapes_total(1), "as rustc");
+        assert_eq!(x.call("total_into", [4, 0, 0])[1], shapes_total(4), "types it never saw take the call as before");
+        x.end();
+    }
+
+    #[test]
+    fn trimorphic_dyn_trait_cascade_and_4th_type_fallback() {
+        isolated_test!(trimorphic_dyn_trait_cascade_and_4th_type_fallback);
+        let mut x = Fixture::new("tri", SHAPES, &["total_into"]);
+        assert_eq!(x.call("total_into", [3, 0, 0])[1], shapes_total(3));
+        let root = x.tier("total", "total_into", [3, 0, 0], 2);
+        assert_eq!(jit::devirt_stats(), [2, 2, 6, 0, 0], "three arms a call: {:?}", x.inlined_into(root));
+        assert_eq!((x.took(root, &TYPES, "area"), x.took(root, &TYPES, "grow")), (3, 3), "{:?}", x.inlined_into(root));
+        assert_eq!(x.call("total_into", [3, 0, 0])[1], shapes_total(3));
+        assert_eq!(x.call("total_into", [4, 0, 0])[1], shapes_total(4), "the fourth type goes through the call");
+        x.end();
+    }
+
+    #[test]
+    fn fn_pointer_table_devirtualization() {
+        isolated_test!(fn_pointer_table_devirtualization);
+        let mut x = Fixture::new("fnptr", r#"
+fn half(x: f64) -> f64 { x * 0.5 + 1.0 }
+fn square(x: f64) -> f64 { (x * x) % 97.0 }
+fn minus(x: f64) -> f64 { x - 0.25 }
+#[inline(never)] pub fn apply(t: &[fn(f64) -> f64], n: u64) -> f64 {
+    let mut x = 3.0;
+    for i in 0..n { x = t[(i % t.len() as u64) as usize](x); }
+    x
+}
+pub fn apply_into(io: *mut [u64; 3]) {
+    let io = unsafe { &mut *io };
+    let t: Vec<fn(f64) -> f64> = if io[0] == 0 { vec![half, square] } else { vec![minus, square, half] };
+    io[1] = apply(&t, 301).to_bits();
+}
+"#, &["apply_into"]);
+        let want = |t: &[fn(f64) -> f64]| (0..301).fold(3.0, |x, i| t[i % t.len()](x)).to_bits();
+        fn half(x: f64) -> f64 { x * 0.5 + 1.0 }
+        fn square(x: f64) -> f64 { (x * x) % 97.0 }
+        fn minus(x: f64) -> f64 { x - 0.25 }
+        assert_eq!(x.call("apply_into", [0, 0, 0])[1], want(&[half, square]));
+        let root = x.tier("apply", "apply_into", [0, 0, 0], 2);
+        assert_eq!(jit::devirt_stats(), [1, 1, 2, 0, 0], "{:?}", x.inlined_into(root));
+        assert_eq!(x.took(root, &["half", "square"], ""), 2, "{:?}", x.inlined_into(root));
+        assert_eq!(x.call("apply_into", [0, 0, 0])[1], want(&[half, square]));
+        assert_eq!(x.call("apply_into", [1, 0, 0])[1], want(&[minus, square, half]), "a pointer it never saw");
+        x.end();
+    }
+
+    #[test]
+    fn unwind_through_devirtualized_and_fallback_arms() {
+        isolated_test!(unwind_through_devirtualized_and_fallback_arms);
+        let source = format!("{SHAPES}{}", r#"
+pub struct Boom(pub u64);
+impl Shape for Boom { fn area(&self) -> u64 { if self.0 == 13 { panic!("boom 13"); } self.0 } fn grow(&mut self, _: u64) {} }
+struct Count<'a>(&'a mut u64);
+impl Drop for Count<'_> { fn drop(&mut self) { *self.0 += 1; } }
+#[inline(never)] pub fn guarded(v: &[Box<dyn Shape>], drops: &mut u64) -> u64 {
+    let mut t = 0u64;
+    for s in v.iter() { let _each = Count(drops); t = t.wrapping_add(s.area()); }
+    t
+}
+// io[0]: 0 no panic, 1 the trained type panics, 2 an untrained one does
+pub fn guarded_into(io: *mut [u64; 3]) {
+    std::panic::set_hook(Box::new(|_| {}));
+    let io = unsafe { &mut *io };
+    let mut v: Vec<Box<dyn Shape>> = (0..40u64).map(|i| Box::new(Boom(if i == 13 { 0 } else { i })) as Box<dyn Shape>).collect();
+    if io[0] == 1 { v[20] = Box::new(Boom(13)); }
+    if io[0] == 2 { v[20] = Box::new(Late(13)); }
+    let mut drops = 0;
+    io[1] = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| guarded(&v, &mut drops))).unwrap_or(u64::MAX);
+    io[2] = drops;
+}
+"#);
+        let mut x = Fixture::new("unwind", &source, &["guarded_into"]);
+        let sum: u64 = (0..40).sum::<u64>() - 13;
+        assert_eq!(x.call("guarded_into", [0, 0, 0]), [0, sum, 40]);
+        let root = x.tier("guarded", "guarded_into", [0, 0, 0], 2);
+        let stats = jit::devirt_stats();
+        assert_eq!((stats[1], stats[2]), (1, 1), "{stats:?} {:?}", x.inlined_into(root));
+        assert_eq!(x.took(root, &["Boom"], "area"), 1, "{:?}", x.inlined_into(root));
+        assert_eq!(x.call("guarded_into", [0, 0, 0]), [0, sum, 40]);
+        assert_eq!(x.call("guarded_into", [1, 0, 0]), [1, u64::MAX, 21], "a panic in the inlined arm unwinds through the loop's value");
+        assert_eq!(x.call("guarded_into", [2, 0, 0]), [2, u64::MAX, 21], "and one behind the call");
+        x.end();
+    }
+
+    #[test]
+    fn hot_reload_invalidates_devirtualized_caller() {
+        isolated_test!(hot_reload_invalidates_devirtualized_caller);
+        let mut x = Fixture::new("reload", SHAPES, &["total_into"]);
+        assert_eq!(x.call("total_into", [1, 0, 0])[1], shapes_total(1));
+        let root = x.tier("total", "total_into", [1, 0, 0], 2);
+        let path = x.dir.join("lib.rs");
+        let mut src = SHAPES.to_string();
+        // twice: what the first edit left behind the guard (the new body inlined, or a call) runs the
+        // second edit too
+        for extra in [7u64, 11] {
+            let from = if extra == 7 { "self.0 * self.0 }" } else { "self.0 * self.0 + 7 }" };
+            assert!(src.contains(from));
+            src = src.replace(from, &format!("self.0 * self.0 + {extra} }}"));
+            std::fs::write(&path, &src).unwrap();
+            let before = x.u.fns[root as usize].code;
+            if extra == 7 {
+                let held = x.took(root, &["Sq"], "area") == 1;
+                assert!(held, "the caller took the body in: {:?}", x.inlined_into(root));
+            }
+            let outcome = unsafe { crate::reload::apply(x.up(), vec![crate::reload::Edit { file: x.file, path: path.to_string_lossy().into_owned(), src: src.clone().into_bytes() }]) };
+            assert_eq!(outcome.rung, crate::reload::Rung::Patch, "{:?}", outcome.lines);
+            let want = (0..90u64).fold(0u64, |t, i| t.wrapping_mul(31).wrapping_add(i * i + extra));
+            assert_eq!(x.call("total_into", [1, 0, 0])[1], want, "edit +{extra} runs through the caller that had inlined the old body");
+            // (a caller that only calls it keeps its code: the call goes through the slot)
+            if extra == 7 {
+                assert!(x.u.fns[root as usize].code != before, "the caller that had inlined the old body has new code");
+            }
+            // (the patch may build the caller at O3 itself, or leave that to its tier-up)
+            let up = x.up();
+            if !x.u.fns[root as usize].o3.load(std::sync::atomic::Ordering::Relaxed) {
+                assert!(unsafe { jit::compile_tier1(up, root) }, "edit +{extra}: the caller tiers up again");
+            }
+            assert_eq!(x.call("total_into", [1, 0, 0])[1], want, "edit +{extra}: the O3 code computes the new body");
+            assert_eq!(x.call("total_into", [3, 0, 0])[1], (0..90u64).fold(0u64, |t, i| t.wrapping_mul(31).wrapping_add(match i % 3 { 0 => i * i + extra, 1 => i * 2, _ => i * 3 / 2 })), "edit +{extra}: other types through the call");
+        }
+        x.end();
+    }
+
+    #[test]
+    fn a_fn_hot_before_its_verdict_records_in_its_o3_build_for_the_verified_one() {
+        isolated_test!(a_fn_hot_before_its_verdict_records_in_its_o3_build_for_the_verified_one);
+        use std::sync::atomic::Ordering;
+        crate::jit::CHECK_FIRST.store(false, Ordering::Relaxed);
+        crate::jit::set_ahead_level(crate::options::AheadLevel::AotMax);
+        crate::jit::SPECV_HOLD.store(1, Ordering::Relaxed);
+        std::env::set_var("RELAX_GANDALF_ALL", "0");
+        std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+        let dir = std::env::temp_dir().join(format!("relax-harness-devirt-specv-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("app/src")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
+        std::fs::write(dir.join("app/Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        let src = "fn one(x: u32) -> u32 { x + 1 }\n\
+            pub fn through(out: &mut u32) { let f: fn(u32) -> u32 = std::hint::black_box(one); let mut x = 0; let mut i = 0; while i < 100 { x = f(x); i += 1; } *out = x; }\n";
+        std::fs::write(dir.join("app/src/lib.rs"), src).unwrap();
+        let app = dir.join("app/src/lib.rs").to_string_lossy().into_owned();
+        let session = std::sync::Arc::new(crate::Session::default());
+        let (prog, core, app_crate) = crate::load_with_std(&session, &app, "devirt_specv", false).unwrap();
+        let graph = format!(r#"{{"units":[{{"pkg_id":"path+file://{}/app#app@0.1.0","target":{{"name":"app","src_path":{}}}}}]}}"#, dir.display().to_string().replace('\\', "\\\\"), crate::diag::quote(&app));
+        let roots = crate::reload::gandalf_app_roots(&crate::unitgraph::Units::from_json(graph.as_bytes()).unwrap(), dir.join("app").to_str().unwrap());
+        let find = |name: &str| prog.defs.iter().enumerate().find_map(|(i, d)| {
+            let id = DefId(i as u32);
+            (d.krate == app_crate && prog.name(id) == name).then_some(id)
+        }).unwrap();
+        let (through_def, one_def) = (find("through"), find("one"));
+        let mut tcx = crate::tcx::Tcx::new();
+        tcx.collect(&prog);
+        crate::borrowck::event::set_app_scope(roots);
+        let mut u = Unit::new(prog, tcx, core);
+        let up = &mut *u as *mut Unit;
+        crate::syms::set_unit(up);
+        let (through, one, entry) = crate::owner::call(crate::owner::Class::Program, || {
+            let (t, one) = (u.fn_id(FnKey::Inst(through_def, Vec::new())), u.fn_id(FnKey::Inst(one_def, Vec::new())));
+            (t, one, u.entry(t))
+        });
+        let run = || {
+            let mut out = 0u32;
+            unsafe { jit::call_jit(up, entry, &mut out as *mut u32 as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
+            assert_eq!(out, 100);
+        };
+        run();
+        assert!(u.fns[through as usize].unverified.load(Ordering::Relaxed), "held verdicts: `through` runs unverified");
+        assert!(unsafe { jit::compile_tier1(up, through) }, "its unverified O3 build");
+        assert_eq!(jit::devirt_stats(), [0; 5], "which has no record to guard by");
+        run();
+        jit::specv_release();
+        let t0 = std::time::Instant::now();
+        while !u.verdict_clean(through) {
+            crate::borrowck::settle().recv().unwrap();
+            assert!(t0.elapsed().as_secs() < 20, "no clean verdict");
+        }
+        assert!(u.refresh_verified(through));
+        // (the target is verified too, so the verified build may take it in)
+        while !u.verdict_clean(one) {
+            crate::borrowck::settle().recv().unwrap();
+            assert!(t0.elapsed().as_secs() < 20, "no clean verdict for the target");
+        }
+        u.refresh_verified(one);
+        assert!(unsafe { jit::compile_tier1(up, through) }, "the verified rebuild");
+        assert_eq!(jit::devirt_stats(), [1, 1, 1, 0, 0], "guards the target the unverified build recorded (its twin's: the verified slot)");
+        assert!((0..u.fns.len()).any(|c| u.fns[c].history().inlined_into.contains(&through) && u.fns[c].name.ends_with("::one")), "and inlines it");
+        run();
+        std::mem::forget(u);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn megamorphic_site_stays_indirect() {
+        isolated_test!(megamorphic_site_stays_indirect);
+        let mut x = Fixture::new("mega", r#"
+pub trait Op { fn run(&self, x: u64) -> u64; }
+macro_rules! ops { ($($name:ident $k:literal),*) => {
+    $(pub struct $name; impl Op for $name { fn run(&self, x: u64) -> u64 { x.wrapping_mul($k) ^ $k } })*
+    fn all() -> Vec<Box<dyn Op>> { vec![$(Box::new($name)),*] }
+} }
+ops!(A 3, B 5, C 7, D 11, E 13, F 17, G 19, H 23, I 29, J 31, K 37, L 41);
+#[inline(never)] pub fn run(v: &[Box<dyn Op>]) -> u64 {
+    let mut x = 1u64;
+    for i in 0..240 { x = v[i % v.len()].run(x); }
+    x
+}
+pub fn run_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = run(&all()) } }
+"#, &["run_into"]);
+        let first = x.call("run_into", [0, 0, 0])[1];
+        let want = (0..240).fold(1u64, |x, i| { let k = [3u64, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41][i % 12]; x.wrapping_mul(k) ^ k });
+        assert_eq!(first, want);
+        let root = x.tier("run", "run_into", [0, 0, 0], 2);
+        assert_eq!(jit::devirt_stats(), [1, 0, 0, 0, 1], "no guard: {:?}", x.inlined_into(root));
+        assert!(!x.inlined_into(root).iter().any(|n| n.ends_with("::run") && n.contains(" as ")), "{:?}", x.inlined_into(root));
+        assert_eq!(x.call("run_into", [0, 0, 0])[1], want);
+        x.end();
+    }
+
+    #[test]
+    fn the_devirt_hint_lowers_the_calls_a_site_must_show() {
+        isolated_test!(the_devirt_hint_lowers_the_calls_a_site_must_show);
+        let mut x = Fixture::new("hint", r#"
+fn one(x: u64) -> u64 { x + 1 }
+#[inline(never)] pub fn plain(f: fn(u64) -> u64) -> u64 { let mut x = 0; for _ in 0..10 { x = f(x); } x }
+#[inline(never)] pub fn hinted(f: fn(u64) -> u64) -> u64 { let mut x = 100; for _ in 0..10 { x = f(x); } x }
+pub fn plain_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = plain(one) } }
+pub fn hinted_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = hinted(one) } }
+"#, &["plain_into", "hinted_into"]);
+        assert_eq!((x.call("plain_into", [0, 0, 0])[1], x.call("hinted_into", [0, 0, 0])[1]), (10, 110));
+        // one counted run: ten calls a site, under the 32 an unmarked fn needs, over the hint's 8
+        x.tier("plain", "plain_into", [0, 0, 0], 1);
+        assert_eq!(jit::devirt_stats(), [1, 0, 0, 0, 0], "ten calls say nothing about an unmarked fn");
+        // (the attribute reaches Func::hints with relax-api as a dependency: lower.rs item_hint_tests;
+        // this program has no packages, so its body gets the hint here)
+        let hinted = x.slot("hinted");
+        let up = x.up();
+        unsafe { jit::build_normal(up, hinted) }.unwrap();
+        crate::owner::call(crate::owner::Class::Program, || unsafe {
+            std::sync::Arc::make_mut((&mut *up).fns[hinted as usize].rir.as_mut().expect("hinted's RIR")).hints = crate::hints::RelaxHints::DEVIRT;
+        });
+        x.tier("hinted", "hinted_into", [0, 0, 0], 1);
+        assert_eq!(jit::devirt_stats(), [2, 1, 1, 0, 0], "the hint takes them");
+        assert_eq!((x.call("plain_into", [0, 0, 0])[1], x.call("hinted_into", [0, 0, 0])[1]), (10, 110));
+        x.end();
+    }
 }
