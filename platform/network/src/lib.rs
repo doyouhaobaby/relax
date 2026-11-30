@@ -75,8 +75,8 @@ pub const HTTP_BODY_LIMIT_ERROR: &str = "response body exceeds configured limit"
 pub use crate::at_rest::{at_rest_protection, exclude_from_backups, protect_at_rest, unprotect_at_rest, Protection};
 pub use crate::backend::{EventSink, NetworkBackend, UnsupportedBackend};
 pub use crate::http_server::{
-    start_http_server, HttpServer, HttpServerRequest, HttpServerResponse, HttpServerThread,
-    HttpServerResponseSender,
+    start_http_server, start_http_server_with, HttpListenerOptions, HttpServer, HttpServerRequest,
+    HttpServerResponse, HttpServerResponseSender, HttpServerThread, HttpStream,
 };
 pub use crate::runtime::{NetworkConfig, NetworkRuntime};
 pub use crate::runtime_handle::NetworkRuntimeHandle;

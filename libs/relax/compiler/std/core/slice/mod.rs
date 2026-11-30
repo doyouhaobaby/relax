@@ -504,6 +504,7 @@ pub fn trim_ascii(s: &[u8]) -> &[u8] {
 }
 
 #[derive(Clone)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct EscapeAscii<'a> {
     inner: Iter<'a, u8>,
     cur: Option<crate::ascii::EscapeDefault>,

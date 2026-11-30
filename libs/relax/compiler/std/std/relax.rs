@@ -318,16 +318,30 @@ pub fn restart_reason() -> String {
 pub struct Patched {
     /// The source files they changed. The patched fns run the new code at their next call.
     pub files: crate::vec::Vec<String>,
-    /// The items whose bodies they changed, by name (`script_mod`, `handle_event`); None when a
-    /// patch changed more than bodies (an item added or removed, a const, a layout): take every
-    /// item as changed. What the program built from code at run time (makepad's `script_mod!`
+    /// The items whose bodies they changed, by name (`script_mod`, `handle_event`), whatever else
+    /// they changed. What the program built from code at run time (makepad's `script_mod!`
     /// designs, evaluated once) it builds again when that code is among them.
-    pub items: Option<crate::vec::Vec<String>>,
+    pub bodies: crate::vec::Vec<String>,
+    /// What they changed besides bodies: all false when bodies alone.
+    pub changed: Changed,
     /// The files the program read that a save changed and that are no compiled input (a level, a
     /// kit, a shader file it loads at run time), absolute and normalized as the program's file
     /// calls reach Relax: told with the save's patch, or alone when it changed no code. A hint:
     /// the program compares what it holds and takes in what differs.
     pub resources: crate::vec::Vec<String>,
+}
+
+/// What live patches changed besides fn bodies ([`Patched::changed`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Changed {
+    /// A const's or a static's value: what code evaluated from it holds the old one.
+    pub values: bool,
+    /// A type's layout: a field added, removed or retyped.
+    pub layouts: bool,
+    /// An item added or removed.
+    pub items: bool,
+    /// How items are declared: an attribute, a `macro_rules!`, a visibility.
+    pub declarations: bool,
 }
 
 /// What live patches changed since `*seen` (start it at 0; the call advances it).
@@ -344,13 +358,14 @@ pub fn patched(seen: &mut u64) -> Patched {
         }
         String::from_utf8_lossy(&v).into_owned()
     };
-    // "<count> <1 when every item>", a path per line, a tab and an item name per line, a record
-    // separator (0x1e) and a resource's path per line (none from a Relax before resources)
+    // "<count> <kinds>" (`v` values, `l` layouts, `i` items, `d` declarations, `-` none), a path
+    // per line, a tab and an item name per line, a record separator (0x1e) and a resource's path
+    // per line
     let mut lines = text.lines();
-    let mut every = false;
-    if let Some((n, all)) = lines.next().and_then(|l| l.split_once(' ')) {
+    let mut changed = Changed::default();
+    if let Some((n, kinds)) = lines.next().and_then(|l| l.split_once(' ')) {
         if let Ok(n) = n.parse() { *seen = n; }
-        every = all == "1";
+        changed = Changed { values: kinds.contains('v'), layouts: kinds.contains('l'), items: kinds.contains('i'), declarations: kinds.contains('d') };
     }
     let mut files = crate::vec::Vec::new();
     let mut items = crate::vec::Vec::new();
@@ -364,7 +379,7 @@ pub fn patched(seen: &mut u64) -> Patched {
             files.push(String::from(line));
         }
     }
-    Patched { files, items: (!every).then_some(items), resources }
+    Patched { files, bodies: items, changed, resources }
 }
 
 /// Restarts the program with `state`, which its fresh run reads with `restored_state`: the

@@ -112,10 +112,12 @@ impl fmt::Debug for Vars {
 
 // ---- args: none
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ArgsOs {
     inner: SysArgs,
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Args {
     inner: ArgsOs,
 }
@@ -217,6 +219,7 @@ pub fn home_dir() -> Option<PathBuf> {
 
 // ---- PATH-style lists: unsupported
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct SplitPaths<'a>(!, PhantomData<&'a ()>);
 
 pub fn split_paths<T: AsRef<OsStr> + ?Sized>(_unparsed: &T) -> SplitPaths<'_> {

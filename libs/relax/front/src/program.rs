@@ -1432,12 +1432,12 @@ impl Program {
                 &ahead.defs, &ahead.aliases, &ahead.mods, &ahead.macro_use, &externs);
         }
         if let Some(pool) = &self.pool { pool.start_parsing(ci, self.macros.clone()); }
-        if !ahead.prelexed.is_empty() {
+        let pre_derives = if !ahead.prelexed.is_empty() {
             // This raw-source optimization has no token-origin context. Lowered files
             // expand derives inside their normal token-input parse instead.
             let files: Vec<(&str, &[u8], &[crate::lexer::Tok])> = ahead.prelexed.iter().map(|(p, s, t)| (p.as_str(), &s[..], &t[..])).collect();
-            crate::builtins::pre_expand_derives(&kname, &files, &self.crates[krate as usize].cfg, edition);
-        }
+            Some(crate::builtins::pre_expand_derives(&kname, &files, &self.crates[krate as usize].cfg, edition))
+        } else { None };
         for (p, s, t) in ahead.prelexed {
             self.prelexed.insert(p, (s, t));
         }
@@ -1468,6 +1468,7 @@ impl Program {
             pool.cancel(ahead.idx, &unused);
         }
         self.prelexed.clear();
+        drop(pre_derives);
         if self.ahead.is_empty() {
             // every preloaded crate is in: no worker thread outlives the load (a later fork)
             self.pool = None;
@@ -1838,7 +1839,7 @@ impl Program {
                 Some((pf, used)) if x.mod_path == self.cur_mod_path && used.replays(&self.macros, &kname, path) => {
                     why = "preloaded";
                     ahead_image = x.image_bytes;
-                    ahead = Some((pf, used, x.prep));
+                    ahead = Some((pf, used, x.prep, x.derive_failures));
                 }
                 Some((mut pf, _)) => {
                     PARSE_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1858,7 +1859,7 @@ impl Program {
                 eprintln!("boot-trace-reparse: {path} ({why}) speculative_module={:?} published_module={:?}", x.mod_path, self.cur_mod_path);
             }
         }
-        let (mut pf, mut used, mut prep) = match ahead {
+        let (mut pf, mut used, mut prep, mut derive_failures) = match ahead {
             Some(x) => x,
             None => {
                 // the macro prescan read and lexed most files already
@@ -1875,9 +1876,12 @@ impl Program {
                     }
                 }
                 let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&kname, path, &self.cur_mod_path, &self.crates[krate as usize].cfg));
-                let (pf, used) = self.crates[krate as usize].context.parse_input(src, pre, edition,
-                    Some(crate::macros::MacroScope::new(self.macros.clone())), bctx, crate::parser::lazy_auto())?;
-                (pf, used.unwrap(), None)
+                let (parsed, failures) = crate::macro_reg::capture_derive_failures(|| {
+                    self.crates[krate as usize].context.parse_input(src, pre, edition,
+                        Some(crate::macros::MacroScope::new(self.macros.clone())), bctx, crate::parser::lazy_auto())
+                });
+                let (pf, used) = parsed?;
+                (pf, used.unwrap(), None, failures)
             }
         };
         // A lookup that found no definition of the table may name one an expansion writes in a
@@ -1924,14 +1928,16 @@ impl Program {
             // definitions they name.
             if let Some(uses) = self.pool.as_ref().and_then(|p| p.outline_expansions(self.cur_ahead)) {
                 let known = next.exp_uses.get(&kname).cloned().unwrap_or_default();
-                let renames: Vec<((String, String), Vec<String>)> = uses.iter()
-                    .filter(|(key, to)| missing.contains(&key.1) && known.get(*key) != Some(*to))
+                let renames: Vec<_> = uses.iter()
+                    .filter(|(key, to)| missing.contains(&key.1) && known.get(*key).is_none_or(|have| to.iter().any(|u| !have.contains(u))))
                     .map(|(key, to)| (key.clone(), to.clone())).collect();
                 for (_, to) in &renames {
-                    let Some(target) = to.last() else { continue };
-                    for d in defs.iter().filter(|d| &d.name == target && d.def_file != path) {
-                        if !next.defs.get(&d.name).is_some_and(|known| known.iter().any(|k| k.krate == d.krate && k.def_file == d.def_file && k.def_pos == d.def_pos)) {
-                            next.push(d.clone());
+                    for u in to {
+                        let Some(target) = u.path.last() else { continue };
+                        for d in defs.iter().filter(|d| &d.name == target && d.def_file != path) {
+                            if !next.defs.get(&d.name).is_some_and(|known| known.iter().any(|k| k.krate == d.krate && k.def_file == d.def_file && k.def_pos == d.def_pos)) {
+                                next.push(d.clone());
+                            }
                         }
                     }
                 }
@@ -1942,10 +1948,12 @@ impl Program {
             }
             if !added || used.replays(&table, &kname, path) { break; }
             let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&kname, path, &self.cur_mod_path, &self.crates[krate as usize].cfg));
-            let (fresh, uses) = self.crates[krate as usize].context.parse_input(
-                pf.src[..pf.src_len as usize].to_vec(), None, edition,
-                Some(crate::macros::MacroScope::new(table.clone())), bctx, crate::parser::lazy_auto(),
-            )?;
+            let (parsed, failures) = crate::macro_reg::capture_derive_failures(|| {
+                self.crates[krate as usize].context.parse_input(pf.src[..pf.src_len as usize].to_vec(), None, edition,
+                    Some(crate::macros::MacroScope::new(table.clone())), bctx, crate::parser::lazy_auto())
+            });
+            let (fresh, uses) = parsed?;
+            derive_failures = failures;
             parse_table = table;
             pf = fresh;
             used = uses.unwrap();
@@ -1969,10 +1977,12 @@ impl Program {
             if !used.uses.is_empty() { next.add_exp_uses(&kname, used.uses.clone()); }
             if used.replays(&table, &kname, path) { break; }
             let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&kname, path, &self.cur_mod_path, &self.crates[krate as usize].cfg));
-            let (fresh, uses) = self.crates[krate as usize].context.parse_input(
-                pf.src[..pf.src_len as usize].to_vec(), None, edition,
-                Some(crate::macros::MacroScope::new(table.clone())), bctx, crate::parser::lazy_auto(),
-            )?;
+            let (parsed, failures) = crate::macro_reg::capture_derive_failures(|| {
+                self.crates[krate as usize].context.parse_input(pf.src[..pf.src_len as usize].to_vec(), None, edition,
+                    Some(crate::macros::MacroScope::new(table.clone())), bctx, crate::parser::lazy_auto())
+            });
+            let (fresh, uses) = parsed?;
+            derive_failures = failures;
             parse_table = table;
             pf = fresh;
             used = uses.unwrap();
@@ -1992,10 +2002,11 @@ impl Program {
         };
         if let Some(verify) = verify_image {
             let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&kname, path, &self.cur_mod_path, &self.crates[krate as usize].cfg));
-            let (mut fresh, fused) = self.crates[krate as usize].context.parse_input(
-                pf.src[..pf.src_len as usize].to_vec(), None, edition,
-                Some(crate::macros::MacroScope::new(parse_table.clone())), bctx, crate::parser::lazy_auto(),
-            ).unwrap_or_else(|e| panic!("front verify parse {}: {:?}", path, e));
+            let (parsed, _) = crate::macro_reg::capture_derive_failures(|| {
+                self.crates[krate as usize].context.parse_input(pf.src[..pf.src_len as usize].to_vec(), None, edition,
+                    Some(crate::macros::MacroScope::new(parse_table.clone())), bctx, crate::parser::lazy_auto())
+            });
+            let (mut fresh, fused) = parsed.unwrap_or_else(|e| panic!("front verify parse {}: {:?}", path, e));
             fresh.bind_sources(path, &self.sources).expect("front verify sources");
             let fprep = prepare_file(&mut fresh, &self.crates[krate as usize].cfg);
             if pf.part.get().is_some() { let _ = fresh.part(&self.crates[krate as usize].cfg); }
@@ -2031,6 +2042,7 @@ impl Program {
         if !used.uses.is_empty() {
             table.add_exp_uses(&kname, used.uses);
         }
+        crate::macro_reg::commit_derive_failures(derive_failures);
         self.files.push(pf);
         self.file_paths.push(path.to_string());
         self.exec_profile_file(self.file_paths.len() as u32 - 1);
@@ -2438,21 +2450,24 @@ impl Program {
             self.import_versions.insert(new, vec![e]);
         }
         let fwd: HashMap<u32, u32> = pairs.iter().copied().collect();
-        // block modules: the same (paired) items under a block (block ids shift with the edit)
+        // Block ids shift with an edit. Carry the module only when its items and their members pair.
         let mut by_items: HashMap<Vec<u32>, u32> = HashMap::default();
-        for (b, (items, _)) in self.file_blocks[old as usize].iter() {
-            if !items.is_empty() {
-                if let Some(&m) = self.block_mods.get(&(old, *b)) {
-                    if let Some(k) = items.iter().map(|i| fwd.get(&i.0).copied()).collect::<Option<Vec<u32>>>() {
-                        by_items.insert(k, m);
-                    }
-                }
+        'blocks: for (b, (items, _)) in self.file_blocks[old as usize].iter() {
+            if items.is_empty() { continue; }
+            let Some(&m) = self.block_mods.get(&(old, *b)) else { continue };
+            let mut key = Vec::with_capacity(items.len());
+            block_item_ids(&self.files[old as usize].ast, items, &mut key);
+            for id in &mut key {
+                let Some(&new_id) = fwd.get(id) else { continue 'blocks };
+                *id = new_id;
             }
+            by_items.insert(key, m);
         }
         for (b, (items, _)) in v.blocks.iter() {
             if !items.is_empty() {
-                let k: Vec<u32> = items.iter().map(|i| i.0).collect();
-                if let Some(&m) = by_items.get(&k) {
+                let mut key = Vec::with_capacity(items.len());
+                block_item_ids(&v.pf.ast, items, &mut key);
+                if let Some(&m) = by_items.get(&key) {
                     self.block_mods.insert((new, *b), m);
                 }
             }
@@ -2476,6 +2491,7 @@ impl Program {
         // items added inside a body a paired item already has (`use` in a fn or closure body,
         // a nested fn or const): their blocks get anonymous modules as at load
         let body_added = self.body_added.len();
+        let first_body_def = self.defs.len();
         if let Err(error) = self.collect_new_body_blocks(new, pairs) {
             self.body_added.truncate(body_added);
             self.revert_version(old, new, pairs);
@@ -2491,6 +2507,11 @@ impl Program {
             self.body_added.truncate(body_added);
             self.revert_version(old, new, pairs);
             return Err(error);
+        }
+        // Link fresh body-block impl items to their trait items as at load, unless a scope change already linked them.
+        if same_scopes && self.body_added.len() > body_added {
+            let seeing = self.crates_seeing_files([new].into_iter());
+            crate::assoc::collect_loaded(self, first_body_def, &seeing);
         }
         Ok(new)
     }
@@ -4671,10 +4692,13 @@ impl Program {
         let mut vdef = None;
         let mut src_mod: Option<u32> = None;
         if segs.len() == 1 && ((global && (edition >= 2018 || self.imports[i].ext)) || (edition >= 2018 && last_kind == SegKind::Ident)) {
-            // `use foo;` / `extern crate foo` / `use ::foo` -> extern crate, else item in scope
-            if let Some(c) = self.extern_crate(module, last) {
-                tdef = Some(self.mods[self.crates[c as usize].root_mod as usize].def);
-            } else if !global {
+            // `use ::foo` / `extern crate foo` -> extern prelude only;
+            // bare `use foo` (2018+) -> lexical scope first (respecting `import_waits`), then extern prelude.
+            if global {
+                if let Some(c) = self.extern_crate(module, last) {
+                    tdef = Some(self.mods[self.crates[c as usize].root_mod as usize].def);
+                }
+            } else {
                 tdef = self.lookup_in_scope(module, last, true);
                 vdef = if self.imports[i].bound & BOUND_SELF_ONLY != 0 { None } else { self.lookup_in_scope(module, last, false) };
             }
@@ -5333,6 +5357,18 @@ impl Program {
         cur
     }
 
+    /// A braced enum variant has no value constructor and lives only in the type namespace.
+    pub fn variant_is_struct(&self, d: DefId) -> bool {
+        let def = self.def(d);
+        if def.kind != DefKind::Variant || def.item.0 == u32::MAX {
+            return false;
+        }
+        let Some(f) = self.files.get(def.file as usize) else { return false };
+        let Some(it) = f.ast.items.get(def.item.0 as usize) else { return false };
+        let Some(en) = f.ast.as_enum(&it.kind) else { return false };
+        f.ast.list(en.variants).get(def.sub as usize).is_some_and(|v| matches!(v.data, VariantData::Struct(_)))
+    }
+
     /// Name in a container: module (items, imports, globs), enum (variants), trait (items).
     pub fn lookup_in_container(&self, c: DefId, name: Sym, ns_type: bool) -> Option<DefId> {
         let d = self.def(c);
@@ -5344,7 +5380,7 @@ impl Program {
             }
             DefKind::Enum => {
                 for &v in &self.variants[d.sub as usize] {
-                    if self.def(v).name == name {
+                    if self.def(v).name == name && (ns_type || !self.variant_is_struct(v)) {
                         return Some(v);
                     }
                 }
@@ -5488,10 +5524,7 @@ impl Program {
             let gd = self.def(g);
             let r = match gd.kind {
                 DefKind::Mod => self.lookup_in_module_vis(gd.sub, name, ns_type, q),
-                // a variant is in both namespaces (rustc define(.., TypeNS / ValueNS) in
-                // build_reduced_graph_for_variant): `use Op::*` in a block shadows an outer
-                // struct of the same name for struct literals and patterns too
-                DefKind::Enum => self.lookup_in_container(g, name, false).map(|d| (d, None)),
+                DefKind::Enum => self.lookup_in_container(g, name, ns_type).map(|d| (d, None)),
                 _ => None,
             };
             if collecting { q.collected.push((g, r)); }
@@ -6846,6 +6879,21 @@ fn ident_ranges(pf: &ParsedFile) -> Vec<(u32, u32)> {
     out
 }
 
+/// Append items in pre-order for a block's carry key. Nested body blocks have their own keys.
+fn block_item_ids(ast: &Ast, items: &[ItemId], key: &mut Vec<u32>) {
+    for &item in items {
+        key.push(item.0);
+        let children = match &ast.item(item).kind {
+            ItemKind::Trait(r) => ast.row(*r).items,
+            ItemKind::Impl(r) => ast.row(*r).items,
+            ItemKind::Mod(Opt::Some(items)) => *items,
+            ItemKind::ForeignMod(r) => ast.row(*r).items,
+            _ => continue,
+        };
+        block_item_ids(ast, ast.list(children), key);
+    }
+}
+
 /// cfg-strips every body block (like rustc before type checking: inactive `let` / expression
 /// statements are removed, active ones lose the wrapper) and indexes the blocks that hold items.
 fn body_blocks(pf: &mut ParsedFile, cfg: &CfgSet) -> BodyBlocks {
@@ -7309,6 +7357,47 @@ mod missing_tests {
 mod deferred_load_tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn load_file_drops_retried_derive_failures_and_commits_accepted_ones() {
+        let retry = crate::macro_reg::FailurePath("derive_load_retry.rs");
+        let accepted = crate::macro_reg::FailurePath("derive_load_accepted.rs");
+        let retry_src = "pub fn f() -> crate::late_ty!() { 0 }\n#[derive(__Slice2RetryDerive)] pub struct S { x: u32 }\n#[macro_export] macro_rules! late_ty { () => { u32 }; }\n";
+        let accepted_src = "#[derive(__Slice2AcceptedDerive)] pub struct Accepted { x: u32 }\n";
+        let sess = Arc::new(crate::Session::default());
+        let cfg = CfgSet::host(&sess, &[]);
+        let test_cfg = cfg.holds("test");
+        let mut prog = Program::new(&sess);
+        prog.sources = Arc::new(prog.sources.overlay(retry.0, Arc::from(retry_src.as_bytes()))
+            .overlay(accepted.0, Arc::from(accepted_src.as_bytes())));
+        prog.cur_mod_path = "test".into();
+        prog.crates.push(CrateInfo {
+            name: prog.syms.intern("test"), root_mod: 0, edition: 2021, recursion_limit: 128,
+            deps: Vec::new(), cfg, proc_macro: false, is_bin: false, harness: false, validate: false,
+            rustc_laid: false, relaxed: Default::default(), export_opt_level: Default::default(),
+            features: Default::default(), impl_view: Default::default(), root_path: retry.0.into(),
+            context: crate::source_context::Context::new(retry.0, prog.sources.clone(), &sess),
+        });
+        Arc::make_mut(&mut prog.macros).add_crate("test".into(), Arc::new(crate::macros::CrateMods {
+            root: "test".into(), src: retry.0.into(), ..Default::default()
+        }));
+
+        let lo = retry_src.find("#[derive").unwrap();
+        let hi = lo + retry_src[lo..].find('\n').unwrap();
+        let _retry_guard = crate::builtins::seed_pre_derive_failure(retry.0, test_cfg, lo as u32, hi as u32,
+            "__Slice2RetryDerive", "stale_first_pass");
+        let id = prog.load_file(retry.0, 2021, 0).unwrap();
+        assert!(!crate::builtins::has_pre_derive_entries(retry.0), "first parse missed its seeded entry");
+        assert!(!prog.files[id as usize].ast.tys.iter().any(|ty| matches!(ty, Ty::Mac(_))),
+            "the retry must resolve the type macro exported later in the file");
+        assert!(retry.messages().is_empty(), "the loader published the discarded parse's failure");
+
+        let name = "__Slice2AcceptedDerive";
+        let _accepted_guard = crate::builtins::seed_pre_derive_failure(accepted.0, test_cfg, 0,
+            accepted_src.trim_end().len() as u32, name, "accepted_err");
+        prog.load_file(accepted.0, 2021, 0).unwrap();
+        assert_eq!(accepted.messages(), [format!("{}: derive({name}) failed: accepted_err", accepted.0)]);
+    }
 
     // Run the original full import/defer fixpoint on the same publication order.
     // This also compares intermediate waits, before all skipped files are loaded.

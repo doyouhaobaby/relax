@@ -31,6 +31,9 @@ libs/base64
 libs/core_util
 libs/cpu_budget
 libs/error_log
+libs/filesystem_watcher
+libs/fuzz
+libs/git_oid
 libs/gpu_trace
 libs/live_id
 libs/micro_proc_macro

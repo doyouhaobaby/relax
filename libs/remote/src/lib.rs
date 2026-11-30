@@ -40,6 +40,7 @@ macro_rules! print {
 
 pub mod app;
 pub mod ask;
+pub mod audio;
 pub mod carrier;
 pub mod cmd;
 pub mod params;
@@ -63,6 +64,7 @@ pub mod link;
 pub mod mcp;
 pub mod relay;
 pub mod ring;
+pub mod snapshot;
 pub mod stream;
 pub mod watch;
 mod served;

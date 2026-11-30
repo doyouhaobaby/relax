@@ -14,7 +14,7 @@ use std::{
     net::{Shutdown, TcpStream},
     ptr,
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SSL_OK: OSStatus = 0;
@@ -181,7 +181,7 @@ impl NativeEngine {
     }
 
     pub(crate) fn strict_server(identity: &TlsIdentity) -> io::Result<Self> {
-        crate::tls::platform::ServerConfig::new(&identity.cert_der, &identity.key)?.engine(true)
+        crate::tls::platform::ServerConfig::new(&identity.cert_der, &crate::tls::ServerKey::P256(identity.key))?.engine(true)
     }
 
     pub(crate) fn server(identity: SecIdentityRef, strict: bool) -> io::Result<Self> {
@@ -279,9 +279,14 @@ impl NativeEngine {
 type SecureTransportStream = SocketPump;
 
 impl SocketPump {
-    fn connect(tcp: TcpStream, host: &str, verify: bool) -> io::Result<Self> {
+    fn connect(
+        tcp: TcpStream,
+        host: &str,
+        verify: bool,
+        deadline: Option<Instant>,
+    ) -> io::Result<Self> {
         let native = NativeEngine::client(Some(host), verify, None, false)?;
-        Self::handshake(tcp, TlsEngine::start(native, None, false, None)?, None)
+        Self::handshake(tcp, TlsEngine::start(native, None, false, None)?, deadline)
     }
 
     fn connect_capture(tcp: TcpStream, peer_id: [u8; 16]) -> io::Result<(Self, Vec<u8>)> {
@@ -305,9 +310,11 @@ impl SocketStream {
         port: &str,
         use_tls: bool,
         ignore_ssl_cert: bool,
+        timeout: Option<Duration>,
     ) -> io::Result<Self> {
         let port_number: u16 = port.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?;
-        let tcp_stream = crate::lan::connect_host("socket stream", host, port_number, None)?;
+        let deadline = SocketPump::handshake_deadline(timeout.filter(|_| use_tls))?;
+        let tcp_stream = crate::lan::connect_host("socket stream", host, port_number, timeout)?;
         let _ = tcp_stream.set_nodelay(true);
 
         if use_tls {
@@ -315,6 +322,7 @@ impl SocketStream {
                 tcp_stream,
                 host,
                 !ignore_ssl_cert,
+                deadline,
             )?))
         } else {
             Ok(SocketStream::Plain(tcp_stream))
@@ -353,12 +361,20 @@ impl SocketStream {
         }
     }
 
-    pub fn into_tls(self, host: &str, ignore_ssl_cert: bool) -> io::Result<Self> {
+    pub fn into_tls(
+        self,
+        host: &str,
+        ignore_ssl_cert: bool,
+        timeout: Option<Duration>,
+    ) -> io::Result<Self> {
         match self {
             SocketStream::Tls(stream) => Ok(SocketStream::Tls(stream)),
-            SocketStream::Plain(tcp_stream) => Ok(SocketStream::Tls(
-                SecureTransportStream::connect(tcp_stream, host, !ignore_ssl_cert)?,
-            )),
+            SocketStream::Plain(tcp_stream) => Ok(SocketStream::Tls(SecureTransportStream::connect(
+                tcp_stream,
+                host,
+                !ignore_ssl_cert,
+                SocketPump::handshake_deadline(timeout)?,
+            )?)),
         }
     }
 
@@ -459,7 +475,7 @@ mod tests {
     #[test]
     fn tls_strict_client_refuses_a_renegotiation_request() {
         let id = identity();
-        let config = crate::tls::platform::ServerConfig::new(&id.cert_der, &id.key).unwrap();
+        let config = crate::tls::platform::ServerConfig::new(&id.cert_der, &crate::tls::ServerKey::P256(id.key)).unwrap();
         let native = config.engine(false).unwrap();
         assert_eq!(unsafe { SSLSetSessionOption(native.ssl_context, ALLOW_RENEGOTIATION, true) }, SSL_OK);
         let mut server = TlsEngine::start(native, None, false, None).unwrap();
@@ -481,7 +497,7 @@ mod tests {
     #[test]
     fn tls_strict_server_requires_a_full_certificate_handshake() {
         let id = identity();
-        let config = crate::tls::platform::ServerConfig::new(&id.cert_der, &id.key).unwrap();
+        let config = crate::tls::platform::ServerConfig::new(&id.cert_der, &crate::tls::ServerKey::P256(id.key)).unwrap();
         let cache_key = next_peer_id();
         // Request resumption from the second connection, with the same key
         // and server certificate. A server-auth break proves a full handshake.

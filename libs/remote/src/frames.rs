@@ -5,8 +5,10 @@
 //! side. The app registers the service (`Endpoint::register("frames", 1, ..)`); this module is the
 //! record format and the client side of it. A capture subscription (`cap=1`) also takes `rle`,
 //! `h264` or `hevc`. Video DATA carries an encoded access unit, its `key` flag and its `pts` in
-//! 100 ns units. Its first header adds `codecs` (strings) and `full_chroma` (an encoder capability).
+//! 100 ns units. Its `chroma` is the opened format (`420` or `444`). Its first header adds `codecs` (strings) and `full_chroma` (an encoder capability).
 //! Send `key`, `kbps=N` or `fps=N` as UTF-8 DATA on that channel to steer the subscription.
+//! Open a video subscription with `credits=N` (N ≥ 0) to pace pictures with credits.
+//! Send `credit=N` (N ≥ 1) to add credits and release the newest waiting picture.
 
 use crate::conn::{Event, CLOSE_NORMAL};
 use crate::link::{Client, Error};
@@ -29,7 +31,7 @@ pub fn encode_record(json: &str, bytes: &[u8]) -> Vec<u8> {
 pub fn decode_record(msg: &[u8]) -> Result<Record, String> {
     let head: [u8; 4] = msg.get(..4).and_then(|h| h.try_into().ok()).ok_or("frames record shorter than its length field")?;
     let n = u32::from_le_bytes(head) as usize;
-    let json = msg.get(4..4 + n).ok_or_else(|| format!("frames record announces {n} header bytes, has {}", msg.len() - 4))?;
+    let json = msg[4..].get(..n).ok_or_else(|| format!("frames record announces {n} header bytes, has {}", msg.len() - 4))?;
     let json = std::str::from_utf8(json).map_err(|_| "frames record header is not utf8")?;
     Ok(Record { json: json.to_string(), bytes: msg[4 + n..].to_vec() })
 }
@@ -60,6 +62,10 @@ pub struct Request {
     pub raw: bool,
     /// Explicit codec (`png`, `raw`, `rle`, `h264` or `hevc`). Video codecs require `cap`.
     pub codec: Option<&'static str>,
+    /// Request 4:4:4 chroma from a video encoder. The default is 4:2:0.
+    pub full_chroma: bool,
+    /// Initial video picture credits. `None` leaves capture unpaced by credits.
+    pub credits: Option<u32>,
     /// a fixed number of frames; none = until the channel is closed
     pub n: Option<usize>,
     pub fps: Option<f64>,
@@ -73,6 +79,9 @@ impl Request {
         let mut args = format!("{} kbps={kbps}", self.args());
         if let Some(qp) = max_qp {
             args.push_str(&format!(" maxqp={qp}"));
+        }
+        if let Some(credits) = self.credits {
+            args.push_str(&format!(" credits={credits}"));
         }
         args
     }
@@ -97,6 +106,9 @@ impl Request {
         }
         if self.cap {
             a.push("cap=1".into());
+        }
+        if self.full_chroma {
+            a.push("chroma=444".into());
         }
         a.join(" ")
     }

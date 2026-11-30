@@ -1685,10 +1685,15 @@ impl Tcx {
             diagnostics.set(Some(cx.errors().take_since(checkpoint)));
             Box::new(parts)
         }), |parts| {
-            let (errors, warnings) = diagnostics.take().unwrap_or_default();
+            let crate::infer::diagnostics::Taken { errors, warnings, drained } = diagnostics.take().unwrap_or_default();
             for error in errors {
                 let owner = if error.cause.body_id == NO_DEF { d } else { error.cause.body_id };
                 parts.errors.push(prog.record_error(prog.def(owner).file, error.cause.span, "signature", error.message));
+            }
+            if let (true, Some(e)) = (parts.errors.is_empty(), drained) {
+                let owner = if e.cause.body_id == NO_DEF { d } else { e.cause.body_id };
+                let file = prog.def(owner).file;
+                parts.errors.push(prog.record_error(file, e.cause.span, "signature", crate::typeck::previous_errors_summary(prog, file, &e, crate::infer::diagnostics::Untaken::Delivered)));
             }
             for warning in warnings { eprintln!("warning: {}", warning.message); }
         });
@@ -2411,10 +2416,15 @@ impl Tcx {
             diagnostics.set(Some(cx.errors().take_since(checkpoint)));
             Box::new(decl)
         }), |decl| {
-            let (errors, warnings) = diagnostics.take().unwrap_or_default();
+            let crate::infer::diagnostics::Taken { errors, warnings, drained } = diagnostics.take().unwrap_or_default();
             for error in errors {
                 let owner = if error.cause.body_id == NO_DEF { d } else { error.cause.body_id };
                 decl.errors.push(prog.record_error(prog.def(owner).file, error.cause.span, "signature", error.message));
+            }
+            if let (true, Some(e)) = (decl.errors.is_empty(), drained) {
+                let owner = if e.cause.body_id == NO_DEF { d } else { e.cause.body_id };
+                let file = prog.def(owner).file;
+                decl.errors.push(prog.record_error(file, e.cause.span, "signature", crate::typeck::previous_errors_summary(prog, file, &e, crate::infer::diagnostics::Untaken::Delivered)));
             }
             for warning in warnings { eprintln!("warning: {}", warning.message); }
         });
@@ -3095,7 +3105,7 @@ impl Tcx {
             if let Some(s) = prog.syms.get(name) {
                 // an item of the owner's body blocks shadows its type parameters (late.rs ribs)
                 let shadowed = env.owner.is_some_and(|o| prog.lookup_in_body_blocks(module, o, s, true).is_some());
-                for (i, n) in env.names.iter().enumerate().filter(|_| !shadowed) {
+                for (i, n) in env.names.iter().enumerate().filter(|_| !shadowed && !p.global()) {
                     // a const parameter lives in the value namespace: a type path never names it
                     if *n == s && !env.consts.iter().any(|c| c.0 as usize == i) {
                         // a type parameter takes no generic arguments (E0109), no constraints (E0229)

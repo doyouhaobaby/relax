@@ -452,3 +452,59 @@ fn a17_inherited_overflow_checks() {
         (it.next(), it.next(), it.next())
     });
 }
+
+#[test]
+fn a18_float_midpoint() {
+    // Compare both widths with rustc, including the overflow branch in core/src/num/f64.rs.
+    macro_rules! midpoints {
+        ($t:ident) => {
+            for (a, b) in [
+                ($t::MAX, $t::MAX),
+                (-$t::MAX, -$t::MAX),
+                ($t::MAX, -$t::MAX),
+                ($t::MAX, 1.0),
+                ($t::MAX * 0.5, $t::MAX * 0.5),
+                (1.0, 3.0),
+                (-2.5, 7.25),
+                (-0.0, -0.0),
+                ($t::MIN_POSITIVE, $t::from_bits(1)),
+            ] {
+                println!("| {} midpoint {:?}", stringify!($t), $t::midpoint(a, b));
+            }
+        };
+    }
+    midpoints!(f64);
+    midpoints!(f32);
+}
+
+#[test]
+#[allow(deprecated)]
+fn a19_float_powi_abs_sub() {
+    use std::hint::black_box;
+
+    // Compare rustc's platform-specific powi lowering and std's abs_sub. Constant exponents fold differently, so use runtime values.
+    macro_rules! cases {
+        ($t:ident) => {{
+            for (base, exp) in [
+                (-1.0 as $t, 16_777_217), (2.0, -1024),
+                (1.5, 2), (1.5, 3), (1.5, 4), (1.5, -1), (1.5, -2),
+                (-2.0, 5), (10.0, 0), (0.5, 31), (3.0, -7),
+            ] {
+                let base = black_box(base);
+                let exp = black_box(exp);
+                println!("| {} powi {:?} {:?} {:?}", stringify!($t), base, exp, base.powi(exp));
+            }
+            for (x, y) in [
+                (3.0, 1.0), (1.0, 3.0), ($t::NAN, 1.0), (1.0, $t::NAN),
+                (-0.0, 0.0), ($t::INFINITY, $t::INFINITY),
+                ($t::INFINITY, 1.0), ($t::NEG_INFINITY, 1.0),
+            ] {
+                let x = black_box(x);
+                let y = black_box(y);
+                println!("| {} abs_sub {:?} {:?} {:?}", stringify!($t), x, y, x.abs_sub(y));
+            }
+        }};
+    }
+    cases!(f32);
+    cases!(f64);
+}

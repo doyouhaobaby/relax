@@ -1546,6 +1546,7 @@ impl ::core::ops::BitXor for D3D11_CREATE_DEVICE_FLAG { type Output = Self; fn b
 impl ::core::ops::Not for D3D11_CREATE_DEVICE_FLAG { type Output = Self; fn not(self) -> Self { Self(!self.0) } }
 pub const D3D11_CREATE_DEVICE_VIDEO_SUPPORT: crate::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG = crate::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG(2048u64 as _);
 pub const D3D11_CULL_BACK: crate::Win32::Graphics::Direct3D11::D3D11_CULL_MODE = crate::Win32::Graphics::Direct3D11::D3D11_CULL_MODE(3i64 as _);
+pub const D3D11_CULL_FRONT: crate::Win32::Graphics::Direct3D11::D3D11_CULL_MODE = crate::Win32::Graphics::Direct3D11::D3D11_CULL_MODE(2i64 as _);
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct D3D11_CULL_MODE(pub i32);
@@ -15228,6 +15229,7 @@ impl MFT_INPUT_STREAM_INFO { pub fn default() -> Self { unsafe { ::core::mem::ze
 impl ::core::default::Default for MFT_INPUT_STREAM_INFO { fn default() -> Self {Self::default()} }
 pub const MFT_MESSAGE_COMMAND_DRAIN: crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE = crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE(1i64 as _);
 pub const MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE = crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE(268435456i64 as _);
+pub const MFT_MESSAGE_NOTIFY_END_OF_STREAM: crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE = crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE(268435458i64 as _);
 pub const MFT_MESSAGE_NOTIFY_START_OF_STREAM: crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE = crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE(268435459i64 as _);
 pub const MFT_MESSAGE_SET_D3D_MANAGER: crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE = crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE(2i64 as _);
 #[repr(transparent)]

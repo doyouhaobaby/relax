@@ -214,10 +214,12 @@ fn c_bytes(p: *const c_char) -> Vec<u8> {
     }
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ArgsOs {
     inner: alloc::vec::IntoIter<OsString>,
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Args {
     inner: ArgsOs,
 }
@@ -394,6 +396,7 @@ pub fn home_dir() -> Option<PathBuf> {
 
 // ---- PATH-style lists: `;`-separated, a `"..."` region may hold `;` (the quotes are dropped)
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct SplitPaths<'a> {
     rest: &'a [u8],
     must_yield: bool,

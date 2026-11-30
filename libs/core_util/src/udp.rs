@@ -1,5 +1,5 @@
-//! UDP sockets: one several processes on one machine can bind at once, and one tied to a
-//! network interface.
+//! UDP sockets: one several processes on one machine can bind at once, one tied to a
+//! network interface, and waits until one has a datagram to read.
 
 use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
@@ -210,11 +210,64 @@ fn no_interface(name: &str) -> io::Error {
 #[cfg(unix)]
 pub fn wait_readable(a: &UdpSocket, b: &UdpSocket) -> std::io::Result<(bool, bool)> {
     use std::os::unix::io::AsRawFd;
+    let mut fds = [poll::readable(a.as_raw_fd()), poll::readable(b.as_raw_fd())];
+    loop {
+        match poll::ready(&mut fds, -1) {
+            Ok(_) => return Ok((fds[0].revents != 0, fds[1].revents != 0)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Waits at most `wait` until `socket` has a datagram (or an error) to read; false when the wait
+/// ran out. A reader that waits here and then reads without blocking never loses a datagram to a
+/// timed receive: on Windows a receive cancelled at its `SO_RCVTIMEO` can take the datagram that
+/// was completing it, so a timed blocking `recv_from` is no substitute for this wait.
+/// A signal that interrupts the wait ends it early, as a wait that ran out.
+#[cfg(any(unix, windows))]
+pub fn wait_readable_within(socket: &UdpSocket, wait: std::time::Duration) -> io::Result<bool> {
+    let ms = wait.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut fds = [poll::readable(socket.as_raw_fd())];
+        match poll::ready(&mut fds, ms) {
+            Ok(n) => Ok(n > 0),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        #[repr(C)]
+        struct WsaPollFd {
+            fd: usize,
+            events: i16,
+            revents: i16,
+        }
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn WSAPoll(fds: *mut WsaPollFd, count: u32, timeout_ms: i32) -> i32;
+            fn WSAGetLastError() -> i32;
+        }
+        const POLLRDNORM: i16 = 0x0100;
+        let mut fd = WsaPollFd { fd: socket.as_raw_socket() as usize, events: POLLRDNORM, revents: 0 };
+        match unsafe { WSAPoll(&mut fd, 1, ms) } {
+            n if n >= 0 => Ok(n > 0),
+            _ => Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() })),
+        }
+    }
+}
+
+#[cfg(unix)]
+mod poll {
     #[repr(C)]
-    struct PollFd {
+    pub(super) struct PollFd {
         fd: i32,
         events: i16,
-        revents: i16,
+        pub(super) revents: i16,
     }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     type NFds = std::ffi::c_uint;
@@ -224,19 +277,15 @@ pub fn wait_readable(a: &UdpSocket, b: &UdpSocket) -> std::io::Result<(bool, boo
         fn poll(fds: *mut PollFd, n: NFds, timeout: i32) -> i32;
     }
     const POLLIN: i16 = 1;
-    let mut fds = [
-        PollFd { fd: a.as_raw_fd(), events: POLLIN, revents: 0 },
-        PollFd { fd: b.as_raw_fd(), events: POLLIN, revents: 0 },
-    ];
-    loop {
-        let r = unsafe { poll(fds.as_mut_ptr(), 2, -1) };
-        if r >= 0 {
-            return Ok((fds[0].revents != 0, fds[1].revents != 0));
-        }
-        let e = std::io::Error::last_os_error();
-        if e.kind() != std::io::ErrorKind::Interrupted {
-            return Err(e);
-        }
+
+    pub(super) fn readable(fd: i32) -> PollFd {
+        PollFd { fd, events: POLLIN, revents: 0 }
+    }
+
+    /// One poll(2) over `fds` (-1: no timeout): how many are ready.
+    pub(super) fn ready(fds: &mut [PollFd], timeout_ms: i32) -> std::io::Result<usize> {
+        let r = unsafe { poll(fds.as_mut_ptr(), fds.len() as NFds, timeout_ms) };
+        if r < 0 { Err(std::io::Error::last_os_error()) } else { Ok(r as usize) }
     }
 }
 
@@ -270,5 +319,26 @@ mod tests {
         const F_GETFD: i32 = 1;
         let flags = unsafe { fcntl(s.as_raw_fd(), F_GETFD) };
         assert!(flags >= 0 && flags & 1 == 1, "FD_CLOEXEC not set (flags {flags})");
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod wait_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_timed_wait_runs_out_when_quiet_ends_on_a_datagram_and_leaves_it_to_the_read() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        assert!(!wait_readable_within(&socket, Duration::from_millis(5)).unwrap(), "a quiet socket's wait runs out");
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sender.send_to(b"one", socket.local_addr().unwrap()).unwrap();
+        assert!(wait_readable_within(&socket, Duration::from_secs(5)).unwrap(), "a datagram ends the wait");
+        assert!(wait_readable_within(&socket, Duration::ZERO).unwrap(), "the wait took nothing: the datagram is still there");
+        socket.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 8];
+        let (n, from) = socket.recv_from(&mut buf).unwrap();
+        assert_eq!((&buf[..n], from), (&b"one"[..], sender.local_addr().unwrap()), "the read gets it whole");
+        assert!(!wait_readable_within(&socket, Duration::ZERO).unwrap(), "once read, nothing is left to wait for");
     }
 }

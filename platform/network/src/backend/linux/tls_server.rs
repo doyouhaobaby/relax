@@ -5,6 +5,8 @@
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
 use std::io;
 use std::net::TcpStream;
+use std::time::Instant;
+use crate::tls::ServerKey;
 use std::ptr;
 
 use crate::backend::linux::socket_stream::{
@@ -70,6 +72,7 @@ extern "C" {
 }
 
 const NID_X9_62_PRIME256V1: c_int = 415;
+const EVP_PKEY_RSA: c_int = 6;
 const EVP_PKEY_EC: c_int = 408;
 const POINT_CONVERSION_UNCOMPRESSED: c_int = 4;
 const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
@@ -250,7 +253,7 @@ unsafe impl Send for ServerConfig {}
 unsafe impl Sync for ServerConfig {}
 
 impl ServerConfig {
-    pub fn new(cert_der: &[u8], key: &[u8; 97]) -> io::Result<Self> {
+    pub fn new(cert_der: &[u8], key: &ServerKey) -> io::Result<Self> {
         init_openssl()?;
         unsafe {
             let ctx = SSL_CTX_new(TLS_server_method());
@@ -261,15 +264,25 @@ impl ServerConfig {
             if SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, ptr::null_mut()) != 1 {
                 return Err(ssl_error("set TLS 1.2 minimum"));
             }
-            let suites = c"ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305";
+            let suites = match key {
+                ServerKey::P256(_) => c"ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305",
+                ServerKey::Rsa(_) => c"ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305",
+            };
             if SSL_CTX_set_cipher_list(ctx, suites.as_ptr()) != 1 {
                 return Err(ssl_error("SSL_CTX_set_cipher_list"));
             }
             if SSL_CTX_use_certificate_ASN1(ctx, cert_der.len() as c_int, cert_der.as_ptr()) != 1 {
                 return Err(ssl_error("SSL_CTX_use_certificate_ASN1"));
             }
-            let der = sec1(key);
-            if SSL_CTX_use_PrivateKey_ASN1(EVP_PKEY_EC, ctx, der.as_ptr(), der.len() as c_long) != 1 {
+            let sec1_der;
+            let (kind, der) = match key {
+                ServerKey::P256(bytes) => {
+                    sec1_der = crate::tls::SecretBytes(sec1(bytes));
+                    (EVP_PKEY_EC, sec1_der.0.as_slice())
+                }
+                ServerKey::Rsa(pkcs1) => (EVP_PKEY_RSA, pkcs1.as_slice()),
+            };
+            if SSL_CTX_use_PrivateKey_ASN1(kind, ctx, der.as_ptr(), der.len() as c_long) != 1 {
                 return Err(ssl_error("SSL_CTX_use_PrivateKey_ASN1"));
             }
             if SSL_CTX_check_private_key(ctx) != 1 {
@@ -283,9 +296,9 @@ impl ServerConfig {
         NativeEngine::from_context(self.ctx, true, strict)
     }
 
-    pub fn accept(&self, tcp: TcpStream) -> io::Result<ServerStream> {
+    pub fn accept(&self, tcp: TcpStream, deadline: Option<Instant>) -> io::Result<ServerStream> {
         let engine = crate::tls::TlsEngine::start(self.engine(false)?, None, false, None)?;
-        ServerStream::handshake(tcp, engine, None)
+        ServerStream::handshake(tcp, engine, deadline)
     }
 }
 
@@ -302,6 +315,112 @@ mod tests {
     use std::ffi::c_int;
     use std::path::PathBuf;
     use std::sync::OnceLock;
+
+    fn rsa2048() -> crate::tls::SecretBytes {
+        use super::{c_void, ptr, ssl_error};
+        use crate::tls::SecretBytes;
+        use std::ffi::c_ulong;
+        extern "C" {
+            fn RSA_new() -> *mut c_void;
+            fn RSA_free(key: *mut c_void);
+            fn BN_new() -> *mut c_void;
+            fn BN_free(bn: *mut c_void);
+            fn BN_set_word(bn: *mut c_void, word: c_ulong) -> c_int;
+            fn RSA_generate_key_ex(rsa: *mut c_void, bits: c_int, e: *mut c_void, cb: *mut c_void) -> c_int;
+            fn i2d_RSAPrivateKey(rsa: *const c_void, out: *mut *mut u8) -> c_int;
+        }
+        super::init_openssl().unwrap();
+        unsafe {
+            let rsa = RSA_new();
+            let e = BN_new();
+            let result = (|| {
+                if rsa.is_null() || e.is_null() || BN_set_word(e, 65537) != 1 ||
+                    RSA_generate_key_ex(rsa, 2048, e, ptr::null_mut()) != 1 {
+                    return Err(ssl_error("generate RSA test key"));
+                }
+                let len = i2d_RSAPrivateKey(rsa, ptr::null_mut());
+                if len <= 0 { return Err(ssl_error("measure RSA test key")); }
+                let mut der = SecretBytes(vec![0; len as usize]);
+                let mut out = der.0.as_mut_ptr();
+                if i2d_RSAPrivateKey(rsa, &mut out) != len { return Err(ssl_error("export RSA test key")); }
+                Ok(der)
+            })();
+            BN_free(e);
+            RSA_free(rsa);
+            result.unwrap()
+        }
+    }
+
+    #[test]
+    fn rsa_leaf_from_a_ca_serves_tls13_and_tls12() {
+        use crate::tls::{self, engine::SocketPump, pem, x509, CertifiedKey, TlsServer};
+        use crate::backend::linux::socket_stream::tls12_client;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        let pkcs1 = rsa2048();
+        let mut fields = tls::der_only(&pkcs1.0, 0x30).unwrap();
+        tls::der_field(&mut fields, 2).unwrap();
+        let n = tls::rsa_integer(&mut fields).unwrap();
+        let e = tls::rsa_integer(&mut fields).unwrap();
+        let ca = super::generate_p256().unwrap();
+        let root_tbs = x509::ca_tbs("test issuer", &ca[..65]);
+        let root = x509::certificate(&root_tbs, &tls::sign_p256_sha256(&ca, &root_tbs).unwrap());
+        let tbs = x509::issued_tbs("test issuer", "makepad.example", &x509::rsa_spki(n, e));
+        let signature = tls::sign_p256_sha256(&ca, &tbs).unwrap();
+        assert!(tls::verify_p256_sha256(&ca[..65], &tbs, &signature), "issuer signed the RSA leaf");
+        let leaf = x509::certificate(&tbs, &signature);
+        let cert = pem::encode("CERTIFICATE", &leaf);
+        let rsa = pem::encode("RSA PRIVATE KEY", &pkcs1.0);
+        let ca_cert = pem::encode("CERTIFICATE", &root);
+        let wrong_type = CertifiedKey::from_pem(ca_cert.as_bytes(), rsa.as_bytes()).err().expect("refuse type mismatch");
+        assert_eq!(wrong_type.to_string(), "the key is RSA, the certificate names P-256", "name both key types");
+        let mut other_n = n.to_vec();
+        *other_n.last_mut().unwrap() ^= 2;
+        let other = pem::encode("RSA PRIVATE KEY", &x509::placeholder_pkcs1(&other_n, e));
+        let mismatch = CertifiedKey::from_pem(cert.as_bytes(), other.as_bytes()).err().expect("refuse different modulus");
+        assert_eq!(mismatch.to_string(), "the key does not belong to this certificate", "pair check precedes OS import");
+
+        let pkcs8 = pem::encode("PRIVATE KEY", &x509::pkcs8(true, &pkcs1.0));
+        let first = CertifiedKey::from_pem(cert.as_bytes(), pkcs8.as_bytes()).unwrap();
+        let pin = first.fingerprint();
+        let second = CertifiedKey::from_pem(cert.as_bytes(), rsa.as_bytes()).unwrap();
+        assert_eq!(second.fingerprint(), pin, "both key wrappers load the same leaf");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let timeout = Duration::from_secs(10);
+        let server = std::thread::spawn(move || {
+            for (key, expect_tls12) in [(first, false), (second, true)] {
+                let server = TlsServer::from_certified_key(key).unwrap();
+                let (tcp, _) = listener.accept().unwrap();
+                let mut stream = server.accept_until(tcp, Instant::now() + timeout).unwrap();
+                assert_eq!(stream.inner.engine.native.is_tls12().unwrap(), expect_tls12, "negotiated TLS 1.3 by default and 1.2 when held");
+                stream.set_read_timeout(Some(timeout)).unwrap();
+                let mut buf = [0; 5];
+                stream.read_exact(&mut buf).unwrap();
+                stream.write_all(&buf).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        fn echo(mut stream: impl Read + Write) {
+            stream.write_all(b"hello").unwrap();
+            stream.flush().unwrap();
+            let mut buf = [0; 5];
+            stream.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"hello", "five bytes echoed over TLS");
+        }
+        let (client, captured) = crate::SocketStream::connect_capture("127.0.0.1", &address.port().to_string()).unwrap();
+        assert_eq!(tls::fingerprint(&captured), pin, "default client saw the issued leaf");
+        client.set_read_timeout(Some(timeout)).unwrap();
+        echo(client);
+        let tcp = TcpStream::connect_timeout(&address, timeout).unwrap();
+        tcp.set_read_timeout(Some(timeout)).unwrap();
+        let held = SocketPump::handshake(tcp, tls12_client(None), Some(Instant::now() + timeout)).unwrap();
+        assert_eq!(tls::fingerprint(held.engine.server_certificate_der().unwrap()), pin, "TLS 1.2 client saw the issued leaf");
+        echo(held);
+        server.join().unwrap();
+    }
 
     const ROLE: &str = "MAKEPAD_NETWORK_EXIT_CHECK";
     static AT_EXIT: OnceLock<(PathBuf, [u8; 65], Vec<u8>)> = OnceLock::new();

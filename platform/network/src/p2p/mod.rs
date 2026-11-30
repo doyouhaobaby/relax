@@ -9,6 +9,7 @@
 //!   is reachable, else of public STUN servers; from two destinations it also tells how the NAT
 //!   maps the socket. The answering side, for a peer that reflects.
 //! - [`discover`] selects the invite address from router and reflector findings and assesses the direct path.
+//! - [`gcm`] authenticates and encrypts messages with AES-128-GCM and caller-supplied nonces.
 //! - [`words`]: an address and a key commitment as plain English words people read to each other.
 //! - [`punch`]: the simultaneous open (hole punching), sans-IO: probes, retries, keepalives, and a
 //!   plain answer when no direct path can exist.
@@ -19,6 +20,7 @@
 //! code runs on a socket thread and in the simulator.
 
 pub mod discover;
+pub mod gcm;
 pub mod natsim;
 pub mod portmap;
 pub mod punch;

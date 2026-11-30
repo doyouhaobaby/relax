@@ -384,10 +384,54 @@ pub(crate) mod bmemo;
 #[path = "settle_rebuild.rs"]
 pub(crate) mod settle_rebuild;
 
+pub(crate) const OFF_OWNER_STATICS_MSG: &str =
+    "relax: off-owner reader accessed Unit::statics (owner-only map)";
+
+pub(crate) fn is_off_owner_statics_panic(p: &(dyn std::any::Any + Send)) -> bool {
+    p.downcast_ref::<&str>().is_some_and(|s| *s == OFF_OWNER_STATICS_MSG)
+        || p.downcast_ref::<String>().is_some_and(|s| s == OFF_OWNER_STATICS_MSG)
+}
+
+/// Owner-only storage for `Unit::statics`. Enforces under `debug_assertions` that no off-owner
+/// front reader or lowering-ahead worker touches `Unit::statics` concurrently with owner
+/// mutation (single-threaded tests, `makepad check`, and `makepad serve` hold no front read).
+#[derive(Default)]
+pub struct OwnerStatics(crate::fxhash::HashMap<DefId, u64>);
+
+impl OwnerStatics {
+    #[inline]
+    fn check_access() {
+        if cfg!(debug_assertions)
+            && !owner::is_owner()
+            && (front_reads_held() > 0 || LOWERING_AHEAD.try_with(|a| a.get()).unwrap_or(false))
+        {
+            eprintln!("{OFF_OWNER_STATICS_MSG}\n{}", std::backtrace::Backtrace::force_capture());
+            panic!("{OFF_OWNER_STATICS_MSG}");
+        }
+    }
+}
+
+impl std::ops::Deref for OwnerStatics {
+    type Target = crate::fxhash::HashMap<DefId, u64>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        Self::check_access();
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for OwnerStatics {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Self::check_access();
+        &mut self.0
+    }
+}
 
 /// Heaps (MEMSAFE.DESIGN.md: placement only, never lifetime -- every block is freed by its owner's
 /// Drop). KEPT (system heap, built and grown under `zone_alloc::kept`): the Unit box, code tables,
-/// fns/fn_map, consts, const_readers, body_deps, statics/static_spans, sites/site_ix, rt/rs,
+/// fns/fn_map, consts, const_readers, body_deps, statics, sites/site_ix, rt/rs,
 /// syms, start_order, vtables, locations, lit_data, provided*, slots, missing_stubs, patch_log,
 /// forwards, kept_old/kept_at, tier-1 state, stats, errors and the scalars/addresses. COMPILER arena: prog, tcx, lay, bodies,
 /// old_bodies, coro_*, spec_cached, the unwind/unpin/cycle/core-path memos, const_failed, cache,
@@ -469,7 +513,7 @@ pub struct Unit {
     /// o3_nocapture_facts; also in `body_deps`): a live edit of one builds the reader again
     /// (reload::hosts_of), whose sibling call stood on the answer. Grows as `body_deps` does.
     pub fact_deps: crate::fxhash::HashMap<u32, Vec<u32>>,
-    pub statics: crate::fxhash::HashMap<DefId, u64>,
+    pub statics: OwnerStatics,
     /// Immutable data objects of static initializers that have a cache snapshot.
     rt_static_initials: crate::fxhash::HashMap<DefId, u64>,
     /// the certificates of the constants' and statics' values of this run (ConstCert; by
@@ -478,9 +522,6 @@ pub struct Unit {
     pub const_certs: crate::fxhash::HashMap<(DefId, Vec<TyId>), ConstCert>,
     /// `#[thread_local]` statics: where each thread's copy lives (thread_local_place)
     pub tls_places: crate::fxhash::HashMap<DefId, TlsPlace>,
-    /// the statics' storage by address: start -> (static, size), so a pointer into a static
-    /// (`&S.field`, `&S[3]`) in constant data is that static's symbol plus an offset
-    pub static_spans: std::collections::BTreeMap<u64, (DefId, u64)>,
     /// the link sections laid out so far, by output section (sections.rs)
     pub(crate) sections: crate::fxhash::HashMap<String, crate::sections::Section>,
     pub sites: std::sync::Arc<relax_session::sync::Mutex<Vec<Site>>>,
@@ -2629,47 +2670,58 @@ unsafe fn install_prelinked_slot(up: *mut Unit, s: crate::cache::PrelinkedSlot, 
 /// call. Slots whose crates changed, whose identities do not resolve or that have code already
 /// stay lazy. RELAX_PRELINK=0 turns it off. Returns the slots installed.
 pub unsafe fn prelink_startup(up: *mut Unit) -> usize {
+    prelink_startup_report(up).prelinked
+}
+
+/// Startup cache statistics captured by the owner before it posts borrow-check notes.
+#[derive(Default, Clone, Debug)]
+pub struct PrelinkReport {
+    pub prelinked: usize,
+    pub has_startup_image: bool,
+    pub stats: Option<crate::cache::CacheStats>,
+}
+
+pub unsafe fn prelink_startup_report(up: *mut Unit) -> PrelinkReport {
     // (--check-first: every slot passes the borrow checker before its first code, cached or not)
-    if CHECK_FIRST.load(Ordering::Relaxed) || std::env::var_os("RELAX_PRELINK").map_or(false, |v| v == "0") {
-        return 0;
-    }
-    let prelinked = owner::call(owner::Class::Program, || {
-        let usable = (&*up).cache.as_ref().map_or(false, |c| c.mode != crate::cache::Mode::Verify && c.startup_manifest_valid());
-        if !usable {
-            return None;
-        }
-        let options = (&*up).prog.session.clone().options.clone();
-        let gandalf = crate::borrowck::lazy::gandalf_enabled(&options);
+    let enabled = !CHECK_FIRST.load(Ordering::Relaxed)
+        && !std::env::var_os("RELAX_PRELINK").is_some_and(|v| v == "0");
+    let (report, notes) = owner::call(owner::Class::Program, || {
+        let mut n = 0;
         let mut notes = Vec::new();
-        PRELINKED_ORDER[0].store((&*up).start_order.len(), Ordering::Relaxed);
-        let n = crate::cache::prelink_unit(up, &mut |u: &mut Unit, slots: Vec<crate::cache::PrelinkedSlot>| {
-            u.code.write().unwrap_or_else(|e| e.into_inner()).reserve(slots.len());
-            crate::zone_alloc::kept_with(|| u.start_order.reserve(slots.len()));
-            let mut arm = Vec::with_capacity(slots.len());
-            let up: *mut Unit = u;
-            let mut verdicts = Vec::new();
-            let mut twins = Vec::new();
-            for s in slots {
-                if matches!((&*up).fns[s.id as usize].key, FnKey::Plain(_)) {
-                    twins.push((s.id, s.o3));
+        if enabled && (&*up).cache.as_ref().is_some_and(|c| c.mode != crate::cache::Mode::Verify && c.startup_manifest_valid()) {
+            let options = (&*up).prog.session.clone().options.clone();
+            let gandalf = crate::borrowck::lazy::gandalf_enabled(&options);
+            PRELINKED_ORDER[0].store((&*up).start_order.len(), Ordering::Relaxed);
+            n = crate::cache::prelink_unit(up, &mut |u: &mut Unit, slots: Vec<crate::cache::PrelinkedSlot>| {
+                u.code.write().unwrap_or_else(|e| e.into_inner()).reserve(slots.len());
+                crate::zone_alloc::kept_with(|| u.start_order.reserve(slots.len()));
+                let mut arm = Vec::with_capacity(slots.len());
+                let up: *mut Unit = u;
+                let mut verdicts = Vec::new();
+                let mut twins = Vec::new();
+                for s in slots {
+                    if matches!((&*up).fns[s.id as usize].key, FnKey::Plain(_)) {
+                        twins.push((s.id, s.o3));
+                    }
+                    install_prelinked_slot(up, s, gandalf, &mut notes, &mut arm, &mut verdicts);
                 }
-                install_prelinked_slot(up, s, gandalf, &mut notes, &mut arm, &mut verdicts);
-            }
-            // (after the whole image: a twin's base may be in it, later than the twin)
-            for (t, o3) in twins {
-                twin_stored(up, t, o3);
-            }
-            (&mut *up).arm_counters(&arm);
-            // (a call reaches each through its count stub: startup_set_called reads which were called)
-            crate::zone_alloc::kept_with(|| PRELINKED_AHEAD.lock().unwrap_or_else(|e| e.into_inner()).extend(arm.iter().map(|a| a.0)));
-            for (id, v, base) in verdicts {
-                stored_tier_verdict(&*up, id, v, base);
-            }
-        });
-        PRELINKED_ORDER[1].store((&*up).start_order.len(), Ordering::Relaxed);
-        Some((n, notes))
+                // (after the whole image: a twin's base may be in it, later than the twin)
+                for (t, o3) in twins {
+                    twin_stored(up, t, o3);
+                }
+                (&mut *up).arm_counters(&arm);
+                // (a call reaches each through its count stub: startup_set_called reads which were called)
+                crate::zone_alloc::kept_with(|| PRELINKED_AHEAD.lock().unwrap_or_else(|e| e.into_inner()).extend(arm.iter().map(|a| a.0)));
+                for (id, v, base) in verdicts {
+                    stored_tier_verdict(&*up, id, v, base);
+                }
+            });
+            PRELINKED_ORDER[1].store((&*up).start_order.len(), Ordering::Relaxed);
+        }
+        let (has_startup_image, stats) = (&*up).cache.as_ref()
+            .map_or((false, None), |c| (c.has_startup_image(), Some(c.stats.clone())));
+        (PrelinkReport { prelinked: n, has_startup_image, stats }, notes)
     });
-    let Some((n, notes)) = prelinked else { return 0 };
     // the background borrow checker learns of them after the start (each note computes a
     // verdict key: per slot work the start does not wait for)
     if !notes.is_empty() {
@@ -2700,7 +2752,7 @@ pub unsafe fn prelink_startup(up: *mut Unit) -> usize {
         });
         }
     }
-    n
+    report
 }
 
 /// O3 jobs that panicked outside their build's recovery (slot left at O1)
@@ -2746,6 +2798,9 @@ pub(crate) fn panic_payload(p: &(dyn std::any::Any + Send)) -> (String, bool) {
 /// An O3 candidate's optimize_tree panicked (off the owner): counted, printed once per slot
 /// (bails only counted), and handed on as a failed build.
 fn optimize_tree_panicked(up: *mut Unit, id: u32, p: Box<dyn std::any::Any + Send>) -> Deferred {
+    if is_off_owner_statics_panic(&*p) {
+        std::panic::resume_unwind(p);
+    }
     let (msg, bail) = panic_payload(&*p);
     O3_OPT_PANICS[bail as usize].fetch_add(1, Ordering::Relaxed);
     if !bail && O3_OPT_PANICKED.lock().unwrap().insert(id) {
@@ -6247,6 +6302,12 @@ fn const_eval_to_valtree(context: usize, _env: crate::tcx::TypingEnv, def: DefId
     }
     let ty = u.tcx.type_of(&u.prog, def).map_err(|_| evaluation_error())?;
     let ty = u.tcx.instantiate_ty(&u.prog, def, args, ty);
+    let ty = if u.tcx.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_ALIAS) {
+        u.tcx.try_normalize_erasing_regions(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), ty)
+            .map_err(|_| ErrorHandled::Reported(relax_types::const_eval::ValTreeCreationError::NonSupportedType(ty)))?
+    } else {
+        ty
+    };
     // lowering ahead (off the owner): a constant the owner evaluated, from the shared table (the
     // take checks it as const_addr_shared's); one nobody evaluated is noted for the owner's
     // const_drain, and the request below ends the lowering (NeedsUnit) until the next round. A
@@ -6452,7 +6513,6 @@ impl Unit {
             rt_static_initials: Default::default(),
             const_certs: Default::default(),
             tls_places: Default::default(),
-            static_spans: Default::default(),
             sections: Default::default(),
             sites: crate::zone_alloc::kept_with(Default::default),
             site_ix: Default::default(),
@@ -7050,6 +7110,54 @@ impl Unit {
         }
     }
 
+    /// A fixture changed allocator routing. Re-lower the heap entries and any callers
+    /// that inlined their old bodies before running the fixture again.
+    #[cfg(test)]
+    pub(crate) fn reset_allocator_shims(&mut self) {
+        let mut work = std::collections::VecDeque::new();
+        let mut seed = |name, args| {
+            if let Some(def) = self.core_path(&["heap", name]) {
+                if let Some(id) = self.fn_map.get(&FnKey::Inst(def, args)) {
+                    work.push_back(id);
+                }
+            }
+        };
+        for name in ["alloc", "alloc_zeroed", "dealloc", "realloc"] {
+            seed(name, Vec::new());
+        }
+        if let Some((_, alloc_ty)) = self.global_allocator() {
+            for name in ["__rg_checked_alloc", "__rg_checked_alloc_zeroed", "__rg_checked_dealloc", "__rg_checked_realloc",
+                         "__rg_alloc", "__rg_alloc_zeroed", "__rg_dealloc", "__rg_realloc"] {
+                seed(name, vec![alloc_ty]);
+            }
+        }
+
+        let mut seen = crate::fxhash::HashSet::default();
+        while let Some(id) = work.pop_front() {
+            if !seen.insert(id) { continue; }
+            let f = &mut self.fns[id as usize];
+            work.extend(f.history().inlined_into.iter().copied());
+            if !f.compiled && f.rir.is_none() { continue; }
+            if f.compiled && f.code_len != 0 {
+                let old_map = std::mem::take(&mut f.pc_map);
+                crate::zone_alloc::slots_with(|| f.history.get_or_insert_with(Default::default).retired.push((f.code, f.code_len, old_map, f.patch_gen)));
+            }
+            let stub = self.slots.stub(id);
+            f.code = stub;
+            f.code_len = 0;
+            f.compiled = false;
+            f.rir = None;
+            f.normal_rir = None;
+            f.lowering = None;
+            f.o3.store(false, Ordering::Relaxed);
+            f.version += 1;
+            SlotWord::of(&self.slots, id).store(stub, Ordering::SeqCst);
+            if matches!(f.key, FnKey::Plain(_)) {
+                self.follow_twin(id);
+            }
+        }
+    }
+
     /// `size` bytes of the code window at `align`, counted as what they are for (`kind`, WIN_NAMES).
     fn code_bump(&self, kind: usize, size: u64, align: u64) -> u64 {
         let at = bump(&self.code_next, size, align, self.code_end, "out of code memory");
@@ -7183,10 +7291,12 @@ impl Unit {
     /// past a static's end may be the next block's start (another static, a writable block a
     /// fn's code owns): such a pointer is not attributed.
     pub fn static_sym_at(&self, addr: u64) -> Option<relax_backend::rir::Sym> {
-        let (&start, &(d, size)) = self.static_spans.range(..=addr).next_back()?;
-        if (addr != start && addr >= start + size) || self.statics.get(&d) != Some(&start) {
+        // Even a zero-sized static reserves a byte in the writable region. Addresses outside
+        // the allocated range skip the span lock.
+        if !self.in_rw(addr, 1) {
             return None;
         }
+        let (start, d, _) = self.syms.static_span_containing(addr)?;
         let mut s = self.syms.intern(crate::syms::SymKind::Static(d), start);
         s.off = (addr - start) as i64;
         Some(s)
@@ -9470,10 +9580,8 @@ impl Unit {
         }
         let l = self.layout_of(t);
         let buf = self.rw_data(l.size.max(1) as u64, l.align.max(8) as u64);
-        crate::zone_alloc::kept_with(|| {
-            self.statics.insert(d, buf);
-            self.static_spans.insert(buf, (d, l.size as u64));
-        });
+        crate::zone_alloc::kept_with(|| self.statics.insert(d, buf));
+        self.syms.insert_static_span(buf, d, l.size as u64);
         self.init_static(d, t, buf, l.size as u64)
     }
 
@@ -9508,6 +9616,7 @@ impl Unit {
                 return buf;
             }
             crate::zone_alloc::kept_with(|| self.statics.insert(d, 0));
+            self.syms.remove_static_span(buf, d);
             return 0;
         } else {
             let cert = ran.map(|r| r.1).expect("ran");
@@ -10073,12 +10182,8 @@ impl Unit {
             _ => None,
         };
         self.cache = c;
+        self.publish_owner_verdicts();
         let epoch = self.tcx.collect_epoch.load(Ordering::SeqCst);
-        if let Some(c) = &self.cache {
-            if !self.front.owner_verdicts.contains_key(&epoch) {
-                self.front.owner_verdicts.insert(epoch, std::sync::Arc::new(c.owner_verdicts(epoch)));
-            }
-        }
         let src: std::sync::Arc<dyn crate::borrowck::lazy::FrontSource> = std::sync::Arc::new(BorrowckFront(self.front.clone()));
         crate::borrowck::lazy::check_before_run(&self.prog, &self.tcx, &src, d, epoch, key, cached)
     }
@@ -10291,12 +10396,7 @@ impl Unit {
             let edited = c.as_mut().is_some_and(|c| c.edited_body(self, d, key, cached.as_ref()));
             let rank = if edited { Some(rank.map_or(crate::borrowck::lazy::RANK_EDITED, |r| r.min(crate::borrowck::lazy::RANK_EDITED))) } else { rank };
             self.cache = c;
-            if let Some(c) = &self.cache {
-                let epoch = self.tcx.collect_epoch.load(Ordering::SeqCst);
-                if !self.front.owner_verdicts.contains_key(&epoch) {
-                    self.front.owner_verdicts.insert(epoch, std::sync::Arc::new(c.owner_verdicts(epoch)));
-                }
-            }
+            self.publish_owner_verdicts();
             trace_stored_verdict(&self.prog, d, "instance", cached.as_ref());
             let src: std::sync::Arc<dyn crate::borrowck::lazy::FrontSource> = std::sync::Arc::new(BorrowckFront(self.front.clone()));
             let epoch = self.tcx.collect_epoch.load(Ordering::SeqCst);
@@ -10416,6 +10516,23 @@ impl Unit {
         }
     }
 
+    /// Publishes the current collection's verdict source at cache install and before the
+    /// front write that advances the epoch releases its readers.
+    pub(crate) fn publish_owner_verdicts(&mut self) {
+        let Some(c) = self.cache.as_ref() else { return };
+        let epoch = self.tcx.collect_epoch.load(Ordering::SeqCst);
+        if !self.front.owner_verdicts.contains_key(&epoch) {
+            crate::zone_alloc::kept_with(|| {
+                self.front.owner_verdicts.insert_first(epoch, std::sync::Arc::new(c.owner_verdicts(epoch)));
+            });
+        }
+    }
+
+    pub(crate) fn set_cache(&mut self, cache: crate::cache::Cache) {
+        self.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
+        self.publish_owner_verdicts();
+    }
+
     /// SPEC-V: the verdict an earlier run stored for owner `d` under the current sources (cache.rs
     /// OwnerVerdicts: the crate fingerprints and the definition), if any.
     /// Looked up once per owner and epoch (sweep_verdicts asks again for every waiting slot).
@@ -10423,11 +10540,10 @@ impl Unit {
         if let Some(v) = self.front.stored_owner.get(&(epoch, d)) {
             return v;
         }
-        let c = self.cache.as_ref()?;
-        let v = match self.front.owner_verdicts.get(&epoch) {
-            Some(v) => v,
-            None => crate::zone_alloc::kept_with(|| self.front.owner_verdicts.insert_first(epoch, std::sync::Arc::new(c.owner_verdicts(epoch)))),
-        };
+        #[cfg(test)]
+        stored_owner_verdict_hook();
+        // Leave the per-owner memo empty until the epoch has a published verdict source.
+        let v = self.front.owner_verdicts.get(&epoch)?;
         let found = v.lookup(&self.prog, d, epoch).1;
         crate::zone_alloc::kept_with(|| self.front.stored_owner.insert_first((epoch, d), found))
     }
@@ -17683,6 +17799,7 @@ unsafe fn load_modules(up: *mut Unit, mods: &[u32], why: &str) {
         }
         break defs;
     };
+    u.publish_owner_verdicts();
     let resigned = u.tcx.forget_error_signatures();
     // builds that failed for want of these names (here or on a speculative worker) run again
     for f in u.fns.iter_mut() {
@@ -17984,7 +18101,11 @@ fn provided_bridge(u: &Unit, d: DefId) -> Result<Option<relax_backend::rir::Func
     let Some((_, pc)) = u.provided.iter().find(|(k, _)| *k == krate) else {
         return Ok(None);
     };
-    if crate::provided::unbound_reason(&u.prog, &u.tcx, krate, d, &|a| u.provided_types.contains_key(&a)).is_some() {
+    if let Some(why) = crate::provided::unbound_reason(&u.prog, &u.tcx, krate, d, &|a| u.provided_types.contains_key(&a)) {
+        let key = crate::provided::key(&u.prog, &u.tcx, d);
+        if pc.shims.contains_key(key.as_str()) {
+            warn_unbound_op(u, d, &key, &pc.name, &format!("this side reads it as unbound ({why})"));
+        }
         return Ok(None);
     }
     let key = crate::provided::key(&u.prog, &u.tcx, d);
@@ -18028,8 +18149,38 @@ fn provided_bridge(u: &Unit, d: DefId) -> Result<Option<relax_backend::rir::Func
             Ok(crate::lower::bridge_func(u, d, name, shim, last))
         }
         // not marked #[relax_api]: compiled from source
-        None => Ok(None),
+        None => {
+            // (a handle's listed Clone/PartialEq/Hash/Debug is rustc's through its own path,
+            // provided_fmt_hash: no op of this one)
+            if let Some(op) = pc.op_tails.get(&crate::provided::key_tail(&key)).filter(|_| opaque_impl_op(u, d).is_none()) {
+                warn_unbound_op(u, d, &key, &pc.name, &format!("no shim under its key `{key}`; the loader's op of that name is `{op}`"));
+            }
+            Ok(None)
+        }
     }
+}
+
+/// The ops whose source body a build lowered instead of their shim (warn_unbound_op), by key:
+/// each said once.
+static UNBOUND_OPS: relax_session::sync::Mutex<Vec<Box<str>>> = relax_session::sync::Mutex::new(Vec::new());
+
+/// An op of a provided crate (the loader has a shim for it) whose build lowers its source body:
+/// what that body reaches of the loader's side (a loader-only fn, a static rustc's std runs) is
+/// then a compile error in JIT code, far from the op. 3% of a Town's cold starts had such errors
+/// in the HAL (`<Hal>::new`, World::new's closure, `a11y::consumer_bits`, all in the body of
+/// `dispatch_ui`), none in some 190 starts of a rig (11-25..28): always on, one warning line per
+/// op, in the form a live session's round shows, so the next one names the op and the reason.
+fn warn_unbound_op(u: &Unit, d: DefId, key: &str, krate: &str, why: &str) {
+    {
+        let mut said = UNBOUND_OPS.lock().unwrap_or_else(|e| e.into_inner());
+        if said.iter().any(|k| **k == *key) {
+            return;
+        }
+        crate::zone_alloc::kept_with(|| said.push(Box::from(key)));
+    }
+    let def = u.prog.def(d);
+    let at = u.pos_str(def.file, u.prog.files[def.file as usize].ast.item(def.item).lo);
+    eprintln!("{at}: warning: op `{key}` of provided crate `{krate}` is compiled from source, not bound to the loader's shim: {why}");
 }
 
 thread_local! {
@@ -28868,6 +29019,7 @@ pub extern "C" fn __relax_exit(code: i32) {
     crate::domain::exit_current(code);
     let code = crate::check::finish_test_deps(code);
     let code = crate::check::finish_app_check(code);
+    crate::harness::live::plain_ended(code);
     // a run past a JIT error ends with the JIT error's verdict, not the program's code
     let code = crate::hot_failure::verdict(code).code();
     crate::tui::exit_code(code);
@@ -28916,6 +29068,7 @@ extern "C" fn recorded_exit(code: i32) -> ! {
     crate::domain::exit_current(code);
     let code = crate::check::finish_test_deps(code);
     let code = crate::check::finish_app_check(code);
+    crate::harness::live::plain_ended(code);
     // a run past a JIT error ends with the JIT error's verdict, not the program's code
     let code = crate::hot_failure::verdict(code).code();
     crate::tui::exit_code(code);
@@ -28963,6 +29116,7 @@ pub(crate) fn loader_symbol(name: &[u8]) -> Option<usize> {
         b"relax_set_payload_end" => Some(relax_set_payload_end as *const () as usize),
         b"relax_alloc_error" => Some(crate::os::fault::relax_alloc_error as *const () as usize),
         b"relax_app_main" => Some(relax_app_main as *const () as usize),
+        b"relax_confine_roots" => Some(crate::run::relax_confine_roots as *const () as usize),
         b"relax_first_present" => Some(relax_first_present as *const () as usize),
         b"relax_frame_done" => Some(crate::postframe::relax_frame_done as *const () as usize),
         b"relax_frame_patch" => Some(crate::postframe::relax_frame_patch as *const () as usize),
@@ -31736,6 +31890,12 @@ pub(crate) fn lower_ahead_fn_key(id: u32) -> Option<FnKey> {
     LOWER_AHEAD_IDS.with(|a| a.borrow().keys.get((u32::MAX - id) as usize).cloned())
 }
 
+/// Whether the current thread is inside an off-owner lowering pass.
+#[inline]
+pub(crate) fn lowering_ahead_active() -> bool {
+    LOWERING_AHEAD.try_with(|a| a.get()).unwrap_or(false)
+}
+
 /// FRONT_RW readers must never acquire the unit lock: its owner may be waiting for their
 /// read guard to re-collect types. Abort *before* acquiring it, including when uncontended.
 /// resume_unwind avoids the panic hook; the helper leaves the checked body for a normal build.
@@ -32019,6 +32179,8 @@ fn lower_ahead_as(u: &Unit, into: u32, base: u32, d: DefId, args: &[TyId], epoch
             if p.is::<crate::preempt::NeedsUnit>() {
                 owner::pure_note(owner::PURE_AHEAD_BAIL);
                 Err(AF_NEEDS_UNIT)
+            } else if is_off_owner_statics_panic(&*p) || crate::cache::is_off_owner_cache_panic(&*p) {
+                std::panic::resume_unwind(p);
             } else {
                 if ahead_trace() {
                     eprintln!("ahead-lower panic: {}", u.prog.def_path(d));
@@ -33534,12 +33696,30 @@ mod inspect_tiers_tests;
 #[cfg(test)]
 #[path = "tier_stuck_tests.rs"]
 mod tier_stuck_tests;
+
+#[cfg(test)]
+static STORED_OWNER_VERDICT_HOOK: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn stored_owner_verdict_hook() {
+    if owner::is_owner() { return; }
+    let hook = STORED_OWNER_VERDICT_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(hook) = hook { hook(); }
+}
+
+#[cfg(test)]
+#[path = "cache_race_tests.rs"]
+mod cache_race_tests;
 #[cfg(test)]
 #[path = "code_window_tests.rs"]
 mod code_window_tests;
 #[cfg(test)]
 #[path = "trap_fill_tests.rs"]
 mod trap_fill_tests;
+#[cfg(test)]
+#[path = "static_race_tests.rs"]
+mod static_race_tests;
 
 #[cfg(test)]
 mod own_work_tests {
@@ -37581,6 +37761,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&QUIT_COMPILES, [const { AtomicU64::new(0) }; 2]);
     reset(&PENDING_RECORDS, std::sync::atomic::AtomicUsize::new(0));
     reset(&PARK_NOTED, relax_session::sync::Mutex::new(Vec::new()));
+    reset(&UNBOUND_OPS, relax_session::sync::Mutex::new(Vec::new()));
     reset(&FRAMES, relax_session::sync::Mutex::new(Vec::new()));
     reset(&FRAME_SLOTS, relax_session::sync::Mutex::new(Vec::new()));
     reset(&O2_LATER, relax_session::sync::Mutex::new(Vec::new()));

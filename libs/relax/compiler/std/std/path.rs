@@ -268,6 +268,7 @@ const BODY: u8 = 2;
 const DONE: u8 = 3;
 
 #[derive(Clone)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Components<'a> {
     // the path left to parse components from
     path: &'a [u8],
@@ -593,6 +594,7 @@ impl<'a> fmt::Debug for Components<'a> {
 }
 
 #[derive(Clone)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Iter<'a> {
     inner: Components<'a>,
 }
@@ -645,6 +647,7 @@ impl<'a> DoubleEndedIterator for Iter<'a> {
 }
 
 #[derive(Copy, Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Ancestors<'a> {
     next: Option<&'a Path>,
 }

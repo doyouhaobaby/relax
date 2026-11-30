@@ -130,7 +130,7 @@ fn borrow(g: &mut Gen, s: &Src) {
     match s {
         Src::Expr(e) => tg!(g; & #expr(*e)),
         Src::RefTmp => tg!(g; && __relax_tmp),
-        Src::Capture(n, at) => tg!(g; & #word_at(n, *at)),
+        Src::Capture(n, at) => tg!(g; & #ident_at(n, *at)),
         Src::Local(t) => tg!(g; & (#word(t))),
         Src::Call0(t) => tg!(g; & (#word(t) ! ())),
         Src::Nested(b) => tg!(g; & (#append(b))),
@@ -1074,7 +1074,13 @@ fn arg_ref(a: &str) -> Result<ArgRef, String> {
     if let Ok(n) = a.parse::<usize>() {
         return Ok(ArgRef::Index(n));
     }
-    let a = a.strip_prefix("r#").unwrap_or(a);
+    // (rustc_parse_format `position` and `word`: a raw identifier and a lone `_` are no names)
+    if a.starts_with("r#") {
+        return Err("invalid format string: raw identifiers are not supported".to_string());
+    }
+    if a == "_" {
+        return Err("invalid format string: invalid argument name `_`".to_string());
+    }
     let ok = a.chars().next().map_or(false, |c| c.is_alphabetic() || c == '_') && a.chars().all(|c| c.is_alphanumeric() || c == '_');
     if !ok {
         return Err(format!("invalid format argument `{}` -- use a name, an index or nothing", a));

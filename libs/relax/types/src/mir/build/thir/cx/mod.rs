@@ -26,7 +26,7 @@ use crate::mir::build::{BuildError, BuildResult, BuildRoot, UnsupportedReason};
 use crate::mir::{BindingMode, ByRef, Mutability, Span};
 use crate::program::{DefId, DefKind, Program};
 use crate::region_scope::{Node, ScopeData, ScopeId};
-use crate::tcx::Tcx;
+use crate::tcx::{Tcx, TypingEnv, TypingMode};
 use crate::typeck;
 use crate::types::{RegionArgsId, RegionId, TyId, TyKind, TypeFlags};
 
@@ -239,7 +239,14 @@ impl<'a> Cx<'a> {
         let late = |v: crate::types::BoundVar| tcx.tys.intern_region(crate::types::RegionKind::ReLateParam(crate::types::RegionScope::Item(def), crate::types::LateParamKind::Anon(v.0)));
         let mut f = crate::types::fold::BoundVarReplacer::new(late, |_| panic!("signature bound type"));
         let ret = f.instantiate(&tcx.tys, sig.ret);
-        Some(if own_rpitits { tcx.own_rpitit_projections_as_opaques(prog, def, ret) } else { ret })
+        let ret = if own_rpitits { tcx.own_rpitit_projections_as_opaques(prog, def, ret) } else { ret };
+        // rustc takes the return place from the writeback-normalized liberated signature, keeping its opaques.
+        // The builder's defining set would reveal their hidden types, so empty it as NormalizeSignature does.
+        let env = TypingEnv {
+            mode: TypingMode::PostTypeckUntilBorrowck { defining_opaque_types: Default::default() },
+            ..self.root.cx.env
+        };
+        Some(tcx.try_normalize_erasing_regions(prog, env, ret).unwrap_or(ret))
     }
 
     // ---- bodies

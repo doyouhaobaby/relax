@@ -31,6 +31,9 @@ test-tree = "its build script runs cargo metadata on the checkout"
 "corpus:tests/import_library_dlls.rs" = "an import library's imports bound to the DLLs it names (mincore: API sets)"
 "lib" = "its Windows code: SEH, its memory, sockets and handles"
 
+[package.metadata.relax]
+unit-graph = true
+
 [lib]
 name = "relax_compiler"
 path = "src/lib.rs"
@@ -38,6 +41,10 @@ path = "src/lib.rs"
 [[test]]
 name = "enum_tag16"
 path = "tests/enum_tag16.rs"
+
+[[test]]
+name = "build_stamp"
+path = "tests/build_stamp.rs"
 
 [dependencies]
 makepad-thread-local = { path = "../../thread_local", version = "1.0.0" }

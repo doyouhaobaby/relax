@@ -5,7 +5,7 @@ use std::{
     net::{Shutdown, TcpStream},
     ptr,
     sync::OnceLock,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::tls::{engine::SocketPump, TlsEngine, TlsIdentity};
@@ -167,7 +167,7 @@ impl NativeEngine {
     }
 
     pub(crate) fn strict_server(identity: &TlsIdentity) -> io::Result<Self> {
-        crate::tls::platform::ServerConfig::new(&identity.cert_der, &identity.key)?.engine(true)
+        crate::tls::platform::ServerConfig::new(&identity.cert_der, &crate::tls::ServerKey::P256(identity.key))?.engine(true)
     }
 
     // Called on a private per-connection context before SSL_new.
@@ -365,9 +365,14 @@ impl NativeEngine {
 type OpenSslStream = SocketPump;
 
 impl SocketPump {
-    fn connect(tcp: TcpStream, host: &str, verify: bool) -> io::Result<Self> {
+    fn connect(
+        tcp: TcpStream,
+        host: &str,
+        verify: bool,
+        deadline: Option<Instant>,
+    ) -> io::Result<Self> {
         let native = NativeEngine::client(Some(host), verify, None, false)?;
-        Self::handshake(tcp, TlsEngine::start(native, None, false, None)?, None)
+        Self::handshake(tcp, TlsEngine::start(native, None, false, None)?, deadline)
     }
 }
 
@@ -382,9 +387,11 @@ impl SocketStream {
         port: &str,
         use_tls: bool,
         ignore_ssl_cert: bool,
+        timeout: Option<Duration>,
     ) -> io::Result<Self> {
         let port_number: u16 = port.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?;
-        let tcp_stream = crate::lan::connect_host("socket stream", host, port_number, None)?;
+        let deadline = SocketPump::handshake_deadline(timeout.filter(|_| use_tls))?;
+        let tcp_stream = crate::lan::connect_host("socket stream", host, port_number, timeout)?;
         let _ = tcp_stream.set_nodelay(true);
 
         if use_tls {
@@ -392,6 +399,7 @@ impl SocketStream {
                 tcp_stream,
                 host,
                 !ignore_ssl_cert,
+                deadline,
             )?))
         } else {
             Ok(SocketStream::Plain(tcp_stream))
@@ -468,13 +476,19 @@ impl SocketStream {
         }
     }
 
-    pub fn into_tls(self, host: &str, ignore_ssl_cert: bool) -> io::Result<Self> {
+    pub fn into_tls(
+        self,
+        host: &str,
+        ignore_ssl_cert: bool,
+        timeout: Option<Duration>,
+    ) -> io::Result<Self> {
         match self {
             SocketStream::Tls(stream) => Ok(SocketStream::Tls(stream)),
             SocketStream::Plain(tcp_stream) => Ok(SocketStream::Tls(OpenSslStream::connect(
                 tcp_stream,
                 host,
                 !ignore_ssl_cert,
+                SocketPump::handshake_deadline(timeout)?,
             )?)),
         }
     }
@@ -555,6 +569,14 @@ fn connect_lan(host: &str, port: &str) -> io::Result<TcpStream> {
 }
 
 #[cfg(test)]
+pub(crate) fn tls12_client(previous: Option<&TlsEngine>) -> TlsEngine {
+    let native = NativeEngine::client(None, false, previous.map(|p| &p.native), false).unwrap();
+    // SSL_CTRL_SET_MAX_PROTO_VERSION. TLS 1.2 exercises real renegotiation and tickets.
+    assert_eq!(unsafe { SSL_ctrl(native.ssl, 124, 0x0303, ptr::null_mut()) }, 1);
+    TlsEngine::start(native, None, true, None).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tls::engine::tests::{deliver, handshake, identity};
@@ -581,7 +603,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("makepad-tls-names-{}", crate::tls::to_hex(&nonce)));
         let id = TlsIdentity::load_or_create_for_names(&dir, DNS, &names).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
-        let config = ServerConfig::new(&id.cert_der, &id.key).unwrap();
+        let config = ServerConfig::new(&id.cert_der, &crate::tls::ServerKey::P256(id.key)).unwrap();
 
         let connect = |host: &str, verify: bool, previous: Option<&TlsEngine>, expected_error: Option<c_long>| {
             let server = config.engine(false).unwrap();
@@ -626,17 +648,10 @@ mod tests {
         connect("other.example", true, Some(&unchecked), Some(HOSTNAME_MISMATCH));
     }
 
-    fn tls12_client(previous: Option<&TlsEngine>) -> TlsEngine {
-        let native = NativeEngine::client(None, false, previous.map(|p| &p.native), false).unwrap();
-        // SSL_CTRL_SET_MAX_PROTO_VERSION. TLS 1.2 exercises real renegotiation and tickets.
-        assert_eq!(unsafe { SSL_ctrl(native.ssl, 124, 0x0303, ptr::null_mut()) }, 1);
-        TlsEngine::start(native, None, true, None).unwrap()
-    }
-
     #[test]
     fn tls_strict_server_refuses_an_existing_session_and_renegotiation() {
         let id = identity();
-        let config = ServerConfig::new(&id.cert_der, &id.key).unwrap();
+        let config = ServerConfig::new(&id.cert_der, &crate::tls::ServerKey::P256(id.key)).unwrap();
         let mut original = tls12_client(None);
         let mut server = TlsEngine::start(config.engine(false).unwrap(), None, false, None).unwrap();
         handshake(&mut original, &mut server);

@@ -476,7 +476,6 @@ impl<'a> Late<'a> {
             }
             ExprKind::MethodCall(_, row) => {
                 if let Some(m) = self.body.methods.get(&e.0) { let (d, pos) = (m.def, self.ast.row(row).name.lo); self.check_deprecated(d, pos); }
-                self.check_map_unit_fn(e);
                 self.check_unused_allocation(e);
                 self.check_noop_method_call(e);
                 self.check_atomic_load_store(e);
@@ -765,7 +764,8 @@ impl<'a> Late<'a> {
     }
 
     // ---- map_unit_fn.rs
-    fn check_map_unit_fn(&self, e: ExprId) {
+    fn check_map_unit_fn(&self, stmt_expr: ExprId) {
+        let e = unparen(self.ast, stmt_expr);
         let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind else { return };
         let m = *self.ast.row(row);
         let args = self.ast.list(m.args);
@@ -773,15 +773,20 @@ impl<'a> Late<'a> {
         let pf = &self.prog.files[self.body.file as usize];
         if pf.text(m.name) != "map" { return; }
         let pos = m.name.lo;
-        if lint::external(self.prog, self.body.file, pos) { return; }
+        let recv = unparen(self.ast, recv);
+        let arg = unparen(self.ast, args[0]);
+        if [stmt_expr, recv, arg].into_iter().any(|id| {
+            let lo = self.ast.expr(id).lo;
+            pf.expansion_kind(lo) != crate::parser::ExpnKind::Root || pf.made_by_proc_macro(lo)
+        }) { return; }
         // the receiver's method is an inherent slice method (`.iter()`)
-        let Some(rm) = self.body.methods.get(&unparen(self.ast, recv).0) else { return };
+        let Some(rm) = self.body.methods.get(&recv.0) else { return };
         let ip = self.prog.def(rm.def).parent;
         if ip == crate::program::NO_DEF || self.prog.def(ip).kind != DefKind::Impl { return; }
         if !self.tcx.impl_self.get(&ip).is_some_and(|&st| matches!(self.kind(st), TyKind::Slice(_))) { return; }
         let Some(mm) = self.body.methods.get(&e.0) else { return };
         if self.diag_item(mm.def).as_deref() != Some("IteratorMap") { return; }
-        let Some(at) = self.expr_ty(args[0]) else { return };
+        let Some(at) = self.expr_ty(arg) else { return };
         let ret = match self.kind(at) {
             TyKind::Closure(_, _, ca) => match self.kind(ca.closure_sig_as_fn_ptr_ty) { TyKind::FnPtr(_, r, _, _) => r, _ => return },
             TyKind::FnDef(d, ..) => match self.tcx.fn_item_sig(self.prog, d) { Some(sig) => sig.ret, None => return },
@@ -917,6 +922,7 @@ impl<'a> Visitor<'a> for Late<'a> {
             Stmt::Expr(true, e) => {
                 let attrs = self.ast.stmt_attrs(e);
                 self.enter_attrs(attrs);
+                self.check_map_unit_fn(e);
                 self.check_path_statement(e);
                 self.check_unused_results(self.ast.expr(e).lo, e);
                 self.leave_attrs(attrs);
@@ -931,6 +937,7 @@ impl<'a> Visitor<'a> for Late<'a> {
                 let a = *self.ast.row(r);
                 if a.semi {
                     self.enter_attrs(a.attrs);
+                    self.check_map_unit_fn(a.expr);
                     self.check_path_statement(a.expr);
                     self.check_unused_results(self.ast.expr(a.expr).lo, a.expr);
                     self.leave_attrs(a.attrs);

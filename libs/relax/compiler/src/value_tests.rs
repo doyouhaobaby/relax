@@ -600,7 +600,10 @@ pub fn values(out: &mut [usize; 12]) {{
 /// puts a dangling symlink there, probes it, and removes the whole bank. In a virtual folder
 /// remove_dir went to rmdir(2) on the virtual path (NotFound for the folder create_dir had just
 /// made), the symlink went there too, its probe followed it (Missing), and the dangling link could
-/// not be removed (11-25). Each step answers as it does in a disk folder.
+/// not be removed (11-25). A DirBuilder (Town's confine makes `local/screencap` with one, mode
+/// 0o700) made its folder with mkdir(2) at the virtual path, on the real disk: the overlay's
+/// virtual root stood there and the box refused every other overlay lease (11-28). Each step
+/// answers as it does in a disk folder.
 #[cfg(unix)]
 #[test]
 fn folders_and_symlinks_made_in_a_virtual_folder_behave_as_on_the_disk() {
@@ -625,9 +628,10 @@ fn code<T>(r: std::io::Result<T>) -> usize {{
         Err(_) => 9,
     }}
 }}
-pub fn values(out: &mut [usize; 22]) {{
+pub fn values(out: &mut [usize; 26]) {{
+    use std::os::unix::fs::DirBuilderExt;
     for (k, root) in [{disk_root:?}, {root:?}].into_iter().enumerate() {{
-        let out = &mut out[k * 11..k * 11 + 11];
+        let out = &mut out[k * 13..k * 13 + 13];
         let app = std::path::Path::new(root).join("app");
         let (dir, slot) = (app.join("t"), app.join("t/slot.ron"));
         out[0] = code(std::fs::create_dir_all(&dir));
@@ -641,17 +645,24 @@ pub fn values(out: &mut [usize; 22]) {{
         out[8] = code(std::os::unix::fs::symlink("x", app.join("a.rs")));
         out[9] = code(std::fs::read_link(app.join("a.rs")));
         out[10] = code(std::fs::remove_dir_all(&dir)) * 10 + std::fs::symlink_metadata(&dir).is_err() as usize;
+        let caps = app.join("local/screencap");
+        out[11] = code(std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&caps));
+        out[12] = std::fs::metadata(&caps).map_or(0, |m| m.is_dir() as usize);
     }}
 }}
 "#);
-    let got = values::<22>(&src, "vfs_links");
+    let got = values::<26>(&src, "vfs_links");
+    // (a virtual folder's stat says 0o755: its mode is the edits folder's on the disk)
+    let in_edits = std::fs::metadata(edits.join("app/local/screencap")).map(|m| (m.is_dir(), std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777));
     crate::vfs::set_edits(None);
     std::fs::remove_dir_all(&disk).unwrap();
     let _ = std::fs::remove_dir_all(&edits);
     // made, made, removed, linked, read NotFound, a symlink, its text, EEXIST over the link and
-    // over a file, a file is no link (EINVAL), the folder removed with the link in it
-    assert_eq!(&got[..11], [1, 1, 1, 1, 2, 2, 1, 3, 3, 4, 11], "the disk folder: {got:?}");
-    assert_eq!(&got[11..], &got[..11], "the virtual folder as the disk folder: {got:?}");
+    // over a file, a file is no link (EINVAL), the folder removed with the link in it, a
+    // DirBuilder's folders made, a folder
+    assert_eq!(&got[..13], [1, 1, 1, 1, 2, 2, 1, 3, 3, 4, 11, 1, 1], "the disk folder: {got:?}");
+    assert_eq!(&got[13..], &got[..13], "the virtual folder as the disk folder: {got:?}");
+    assert_eq!(in_edits.ok(), Some((true, 0o700)), "the DirBuilder's folder is made in the edits folder, of its mode");
 }
 
 /// std::backtrace (it was a stub that printed "unsupported backtrace", so a lane learned who held a

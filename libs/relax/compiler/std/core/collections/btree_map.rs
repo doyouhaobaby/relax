@@ -716,6 +716,7 @@ impl<'a, K: fmt::Debug + Ord, V: fmt::Debug> fmt::Debug for OccupiedEntry<'a, K,
 
 // ---------------------------------------------------------------- iterators
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Iter<'a, K: 'a, V: 'a> {
     map: &'a BTreeMap<K, V>,
     front: Cursor,
@@ -788,6 +789,7 @@ impl<'a, K: fmt::Debug, V: fmt::Debug> fmt::Debug for Iter<'a, K, V> {
     }
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct IterMut<'a, K: 'a, V: 'a> {
     map: *mut BTreeMap<K, V>,
     front: Cursor,
@@ -879,6 +881,7 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for IntoIter<K, V> {
     }
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Range<'a, K: 'a, V: 'a> {
     map: &'a BTreeMap<K, V>,
     front: Cursor,
@@ -931,6 +934,7 @@ impl<'a, K, V> DoubleEndedIterator for Range<'a, K, V> {
 
 impl<'a, K, V> FusedIterator for Range<'a, K, V> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct RangeMut<'a, K: 'a, V: 'a> {
     map: *mut BTreeMap<K, V>,
     front: Cursor,
@@ -976,6 +980,8 @@ impl<'a, K, V> DoubleEndedIterator for RangeMut<'a, K, V> {
     }
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed; \
+    use `retain` or `extract_if().for_each(drop)` to remove and discard elements"]
 pub struct ExtractIf<'a, K, V, R, F> {
     inner: ExtractIfInner<'a, K, V, R>,
     pred: F,
@@ -1032,6 +1038,7 @@ impl<'a, K: Ord, V, R: RangeBounds<K>, F: FnMut(&K, &mut V) -> bool> Iterator fo
 
 impl<'a, K: Ord, V, R: RangeBounds<K>, F: FnMut(&K, &mut V) -> bool> FusedIterator for ExtractIf<'a, K, V, R, F> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Keys<'a, K: 'a, V: 'a> {
     inner: Iter<'a, K, V>,
 }
@@ -1071,6 +1078,7 @@ impl<'a, K, V> DoubleEndedIterator for Keys<'a, K, V> {
 impl<'a, K, V> ExactSizeIterator for Keys<'a, K, V> {}
 impl<'a, K, V> FusedIterator for Keys<'a, K, V> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Values<'a, K: 'a, V: 'a> {
     inner: Iter<'a, K, V>,
 }
@@ -1105,6 +1113,7 @@ impl<'a, K, V> DoubleEndedIterator for Values<'a, K, V> {
 
 impl<'a, K, V> ExactSizeIterator for Values<'a, K, V> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ValuesMut<'a, K: 'a, V: 'a> {
     inner: IterMut<'a, K, V>,
 }
@@ -1139,6 +1148,7 @@ impl<'a, K, V: fmt::Debug> fmt::Debug for ValuesMut<'a, K, V> {
     }
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct IntoKeys<K, V> {
     inner: IntoIter<K, V>,
 }
@@ -1174,6 +1184,7 @@ impl<K: fmt::Debug, V> fmt::Debug for IntoKeys<K, V> {
     }
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct IntoValues<K, V> {
     inner: IntoIter<K, V>,
 }

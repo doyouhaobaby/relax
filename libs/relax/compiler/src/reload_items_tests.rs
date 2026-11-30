@@ -442,7 +442,81 @@ pub fn evens(out: &mut u64) { imp::publish(out) }
 
 #[test]
 fn removed_inner_items_are_not_checked_against_the_next_edit() {
-    in_child("reload_items_tests::removed_inner_items_are_not_checked_against_the_next_edit", &["two_saves", "one_save", "nested_opaque"], |case| {
+    in_child("reload_items_tests::removed_inner_items_are_not_checked_against_the_next_edit", &["two_saves", "one_save", "nested_opaque", "local_items"], |case| {
+        if case == "local_items" {
+            let files = [
+                ("lib.rs", "mod mesh; mod meter; mod traits; mod nested; mod fields;"),
+                ("mesh.rs", r#"pub fn method_arity(out: &mut u64) {
+    struct Mesh { seen: u64 }
+    impl Mesh {
+        fn until(&mut self, mut ready: impl FnMut(&mut Self) -> bool) {
+            while !ready(self) { self.seen += 1; }
+        }
+    }
+    let mut mesh = Mesh { seen: 0 };
+    mesh.until(|m| m.seen >= 1);
+    mesh.until(|m| m.seen >= 3);
+    *out = mesh.seen;
+}"#),
+                ("meter.rs", "pub fn added_method(out: &mut u64) {
+    struct Meter;
+    impl Meter {
+        fn base(&self) -> u64 { 2 }
+    }
+    *out = Meter.base();
+}"),
+                ("traits.rs", "pub fn trait_signature(out: &mut u64) {
+    trait T { fn f(&self) -> u64; }
+    struct S;
+    impl T for S { fn f(&self) -> u64 { 3 } }
+    *out = S.f();
+}"),
+                ("nested.rs", "pub fn nested_signature(out: &mut u64) {
+    fn count() -> u64 { 4 }
+    *out = count();
+}"),
+                ("fields.rs", "pub fn struct_field(out: &mut u64) {
+    struct Point { x: u64 }
+    let p = Point { x: 5 };
+    *out = p.x;
+}"),
+            ];
+            let names = ["method_arity", "added_method", "trait_signature", "nested_signature", "struct_field"];
+            live_app("inner-local-items", &files, &names, |call, edit| {
+                for (kind, before) in names.into_iter().zip([3, 2, 3, 4, 5]) {
+                    assert_eq!(call(kind), before, "{kind} before edit");
+                }
+                let patched = |kind: &str, outcome: crate::reload::Outcome, after: u64| {
+                    assert_eq!(outcome.rung, Rung::Patch, "{kind}: {:?}", outcome.lines);
+                    assert_eq!(call(kind), after, "{kind} after edit");
+                };
+                patched("method_arity", edit("mesh.rs", &[
+                    ("self, mut ready", "self, what: &str, mut ready"),
+                    ("self.seen += 1", "self.seen += what.len() as u64"),
+                    ("until(|m| m.seen >= 1)", "until(\"go\", |m| m.seen >= 1)"),
+                    ("until(|m| m.seen >= 3)", "until(\"end\", |m| m.seen >= 3)"),
+                ]), 5);
+                patched("added_method", edit("meter.rs", &[
+                    ("fn base", "fn doubled(&self) -> u64 { self.base() * 2 }\n        fn base"),
+                    ("Meter.base()", "Meter.doubled()"),
+                ]), 4);
+                patched("trait_signature", edit("traits.rs", &[
+                    ("fn f(&self)", "fn f(&self, n: u64)"),
+                    ("{ 3 }", "{ 3 + n }"),
+                    ("S.f()", "S.f(4)"),
+                ]), 7);
+                patched("nested_signature", edit("nested.rs", &[
+                    ("fn count() -> u64 { 4 }", "fn count(n: u64) -> u64 { 4 + n }"),
+                    ("= count()", "= count(2)"),
+                ]), 6);
+                patched("struct_field", edit("fields.rs", &[
+                    ("x: u64 }", "x: u64, y: u64 }"),
+                    ("x: 5 }", "x: 5, y: 3 }"),
+                    ("= p.x;", "= p.x + p.y;"),
+                ]), 8);
+            });
+            return;
+        }
         if case == "nested_opaque" {
             live_app("inner-opaque", &[("lib.rs", NESTED_OPAQUE)], &["evens"], |call, edit| {
                 assert_eq!(call("evens"), 12);

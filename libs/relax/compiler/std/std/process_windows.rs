@@ -1712,6 +1712,7 @@ impl fmt::Debug for ChildStderr {
 }
 
 /// Iterator over a Command's arguments (Command::get_args).
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct CommandArgs<'a> {
     inner: core::slice::Iter<'a, Arg>,
 }
@@ -1739,6 +1740,7 @@ impl<'a> fmt::Debug for CommandArgs<'a> {
 }
 
 /// Iterator over a Command's explicitly set / removed variables (Command::get_envs).
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct CommandEnvs<'a> {
     inner: alloc::vec::IntoIter<(&'a OsStr, Option<&'a OsStr>)>,
 }

@@ -410,6 +410,7 @@ fn run_ended(code: i32, json: bool, args: &[String], start: Instant) -> i32 {
         crate::hot_failure::pump();
     }
     let code = crate::check::finish_app_check(code);
+    crate::harness::live::plain_ended(code);
     let code = crate::hot_failure::verdict(code).code();
     crate::tui::exit_code(code);
     if let Some(exit) = EXIT_SUMMARY.get() {
@@ -1375,7 +1376,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     if driver_options.verbose { crate::tui::track_for_verbose(); }
     // the boot progress line (tui.rs): a terminal run of a program, with nothing asking for plain output
     unsafe { std::env::remove_var("RELAX_PROGRESS") };
-    if (live_tests && (!harness || no_live || check)) || (test_restart.is_some() && !live_tests) { return usage(); }
+    if (live_tests && ((!harness && !plain_test) || no_live || check)) || (test_restart.is_some() && !live_tests) { return usage(); }
     let test_save = live_tests.then(|| crate::reload::host::TestSave::at_boot(boot_start));
     if live_tests {
         if let Err(e) = crate::harness::live::start(test_restart) {
@@ -2270,7 +2271,13 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     if !check && !harness && !plain_test {
         for k in crate::check::app_crates(&prog, root) { prog.crates[k as usize].validate = true; }
     }
-    let mut tcx = collected_tcx.take().unwrap_or_else(crate::tcx::Tcx::new);
+    let mut tcx = collected_tcx.take().unwrap_or_else(|| {
+        let mut t = crate::tcx::Tcx::new();
+        t.tys.ptr_bytes = prog.ptr_bytes;
+        t
+    });
+    assert_eq!(tcx.tys.ptr_bytes, prog.ptr_bytes,
+        "type context pointer width ({}) differs from program ({})", tcx.tys.ptr_bytes, prog.ptr_bytes);
     // RELAX_PERTURB: type ids shift (code must not depend on them; syms.rs reloc_sig)
     for i in 0..crate::syms::perturb(options) {
         let u8_ = tcx.tys.prim(crate::program::Prim::U8);
@@ -2483,7 +2490,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             // collected image), whose verdicts are written right after (record_check_front may
             // write nothing); else every check that repeats no passing one checks all of std again.
             let lent = u.cache.is_none() && match boot_cache.take().map(Ok).or_else(|| crate::cache::mode_from_env(options).map(|m| crate::cache::Cache::open_collected(&*u, m, None))) {
-                Some(Ok(c)) => { u.cache = Some(Box::new(crate::cache::CacheCell::new(c))); true }
+                Some(Ok(c)) => { u.set_cache(c); true }
                 Some(Err(e)) => { verbose!("relax check: std's verdicts not looked up: {e}"); false }
                 None => false,
             };
@@ -2546,8 +2553,9 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         match find_main(&prog, root) {
             Some(d) => Some(d),
             None => {
-                eprintln!("relax: the `harness = false` target {} has no `fn main` at its root", g.crates[subject_ci].src_path);
-                return 101;
+                let error = format!("the `harness = false` target {} has no `fn main` at its root", g.crates[subject_ci].src_path);
+                eprintln!("relax: {error}");
+                return compile_failure(101, &[error]);
             }
         }
     } else {
@@ -2684,7 +2692,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 // (build scripts, the proc-macro host) do not make a first run warm
                 unsafe { std::env::set_var("RELAX_CACHE_STATE", if c.has_startup_manifest() { "warm" } else { "cold" }) };
                 crate::first_frame::classified(c.has_startup_manifest());
-                u.cache = Some(Box::new(crate::cache::CacheCell::new(c)));
+                u.set_cache(c);
             }
             Err(e) => verbose!("relax cache: off ({})", e),
         }
@@ -2891,18 +2899,17 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     jit::ORDER_UNTIL_NS.store(jit::wall_ns() + 5_000_000_000, Ordering::Relaxed);
     // the manifest's slots before the first present: installed now, from its prelinked image
     let t_pre = Instant::now();
-    let prelinked = unsafe { jit::prelink_startup(up) };
-    if prelinked == 0 && warm_start.is_some() {
-        if let Some(c) = unsafe { (*up).cache.as_ref() } {
+    let prelink = unsafe { jit::prelink_startup_report(up) };
+    if prelink.prelinked == 0 && warm_start.is_some() {
+        if let Some(s) = prelink.stats.as_ref() {
             verbose!("relax cache: warm start without a prelinked startup image (image {}, {} stale, {} unresolved, {} had code)",
-                if c.has_startup_image() { "present" } else { "missing" }, c.stats.prelink_changed, c.stats.prelink_failed, c.stats.prelink_had_code);
+                if prelink.has_startup_image { "present" } else { "missing" }, s.prelink_changed, s.prelink_failed, s.prelink_had_code);
         }
     }
-    if prelinked > 0 {
+    if prelink.prelinked > 0 {
         // a warm start: the watcher (started below) takes edits once no demand compile runs
         jit::prelinked_start();
-        if let Some(c) = unsafe { (*up).cache.as_ref() } {
-            let s = &c.stats;
+        if let Some(s) = prelink.stats.as_ref() {
             let ms = |ns: u64| ns as f64 / 1e6;
             verbose!("relax cache: prelinked {} startup slots and {} data objects in {:.1} ms (image read {:.1}, keys {:.1}, symbols {:.1}, placed+linked+installed {:.1}; {} naming a changed crate kept, checked in {:.1}; {} left lazy: {} stale, {} unresolved, {} had code)", s.prelinked, s.prelink_data, t_pre.elapsed().as_secs_f64() * 1e3,
                 ms(s.prelink_parse_ns), ms(s.prelink_keys_ns), ms(s.prelink_syms_ns), ms(s.prelink_ns.saturating_sub(s.prelink_parse_ns + s.prelink_keys_ns + s.prelink_syms_ns + s.prelink_check_ns)),
@@ -3088,6 +3095,15 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 return 1;
             }
             (false, None) => {}
+        }
+    }
+    // Arm after the compile checks and before the first constructor: it too can call exit.
+    if plain_test && !harness {
+        if let Some(save) = test_save {
+            let subject = &g.crates[subject_ci];
+            let name = units.roots.iter().map(|&i| &units.units[i]).find(|u| u.src_path == subject.src_path)
+                .map_or(&subject.name, |u| &u.name);
+            crate::harness::live::start_plain(name.clone(), save);
         }
     }
     // the platform's start code runs the program's constructors before its entry (sections.rs)
@@ -5124,6 +5140,42 @@ pub(crate) extern "C" fn relax_main_hosted() -> bool {
 pub(crate) extern "C" fn relax_quit_requested() {
     crate::tui::abnormal();
     quit_mark();
+}
+
+/// Returns the size of the NUL-terminated access/path rows. A short buffer is untouched.
+pub(crate) unsafe extern "C" fn relax_confine_roots(out: *mut u8, cap: usize) -> usize {
+    jit::host_boundary("relax_confine_roots", || {
+        let mut roots = crate::dirs::confine_roots();
+        let std = crate::std_dir();
+        // A verified store std is read from the git store. A folder mount has a disk spelling.
+        if !crate::vfs::in_store(&std) {
+            roots.push((b'r', crate::vfs::folder_path(&std).unwrap_or_else(|| std.into())));
+        }
+        let loader = crate::dirs::loader_exe().and_then(std::path::absolute).unwrap_or_default();
+        if let Some(dir) = loader.parent() {
+            roots.push((b'x', dir.to_path_buf()));
+        }
+        roots.push((b'x', loader));
+
+        let mut rows = Vec::new();
+        for (access, path) in roots {
+            rows.extend_from_slice(&[access, b':']);
+            // An unresolvable path yields an empty field, which the platform refuses.
+            // An embedded NUL must never introduce a second access rule.
+            if let Ok(path) = std::path::absolute(path) {
+                let bytes = path.as_os_str().as_encoded_bytes();
+                if !bytes.contains(&0) {
+                    rows.extend_from_slice(bytes);
+                }
+            }
+            rows.push(0);
+        }
+        if !out.is_null() && rows.len() <= cap {
+            // SAFETY: the host ABI caller supplies cap writable bytes at out.
+            unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr(), out, rows.len()) };
+        }
+        rows.len()
+    })
 }
 
 /// The app's own shutdown starts (it quit, its last window closed, a remote quit: platform

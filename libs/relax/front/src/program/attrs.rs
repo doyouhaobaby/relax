@@ -10,29 +10,36 @@ const STD_DERIVES: &[&str] = &["Clone", "Copy", "Debug", "Default", "Eq", "Hash"
 
 impl Program {
     /// Does a derive macro of this name exist anywhere the crates could reach it: Relax's own derives,
-    /// a macro of the table, an import binding the name, or a glob import of another crate?
-    fn derive_in_scope(&self, name: &str, krate: u32) -> bool {
+    /// a macro of the table, an import binding the name, or a glob import of another module that
+    /// brings it? A glob brings only what its module exports (rustc_resolve): `scoped` is the macro
+    /// table's lookup of the name from the item's module, which follows the globs and the renames
+    /// of re-exports; None (not looked up: an item in a block, whose imports that lookup does not
+    /// see) takes any such glob as bringing it.
+    fn derive_in_scope(&self, name: &str, krate: u32, scoped: Option<bool>) -> bool {
         // (a macro_rules! macro is no derive macro)
         if crate::macro_reg::has_derive(name) || self.macros.defs.get(name).is_some_and(|v| v.iter().any(|d| d.builtin != 0)) {
             return true;
         }
-        self.imports.iter().filter(|im| self.file_crate.get(im.file as usize) == Some(&krate)).any(|im| {
+        let mut glob = false;
+        for im in self.imports.iter().filter(|im| self.file_crate.get(im.file as usize) == Some(&krate)) {
             if im.glob {
-                !matches!(im.segs.first().map(|s| self.syms.str(s.1)), Some("crate" | "self" | "super" | "std" | "core" | "alloc"))
-            } else {
-                im.bind.is_some_and(|b| self.syms.str(b) == name)
+                glob |= !matches!(im.segs.first().map(|s| self.syms.str(s.1)), Some("crate" | "self" | "super" | "std" | "core" | "alloc"));
+            } else if im.bind.is_some_and(|b| self.syms.str(b) == name) {
+                return true;
             }
-        })
+        }
+        glob && scoped.unwrap_or(true)
     }
 
     /// E0433 / "cannot find attribute" for the attributes of the files judged (the own crates', or
     /// an edit's).
     pub fn attribute_errors(&self, j: Judged) -> Vec<String> {
         let mut out = Vec::new();
-        // the helper attributes of a derive, by crate, module and path: the macro table answers
-        // them, the same for every file (None: no proc-macro derive of the table answers the path)
+        // a derive's proc macro and its helper attributes, by crate, module and path: the macro
+        // table answers them, the same for every file (false: no proc-macro derive of the table
+        // answers the path; None: no helpers known)
         let scope = crate::macros::MacroScope::new(self.macros.clone());
-        let mut derive_helpers: HashMap<(&str, String, Vec<String>), Option<Vec<String>>> = HashMap::default();
+        let mut derive_helpers: HashMap<(&str, String, Vec<String>), (bool, Option<Vec<String>>)> = HashMap::default();
         let mut by_file: Vec<Vec<DefId>> = vec![Vec::new(); self.files.len()];
         for i in j.defs(self) {
             let d = self.def(i);
@@ -61,6 +68,9 @@ impl Program {
             let mut unjudged = crate::fxhash::HashSet::default();
             // what each attribute is on: 0 the crate, 1 a struct / enum / union, 2 another item, 3 a field or variant
             let mut targets: Vec<u8> = vec![0; n_root];
+            // a plain derive name of an item outside a block (by its token): whether the macro
+            // table finds it from the item's module (derive_in_scope)
+            let mut scoped_derives: HashMap<u32, bool> = HashMap::default();
             for &d in &by_file[fi] {
                 let def = self.def(d);
                 if def.item.0 == u32::MAX || self.item_defs.get(&(def.file, def.item.0)) != Some(&d) {
@@ -78,10 +88,15 @@ impl Program {
                     let (lo, hi) = (a.toks.lo as usize, a.toks.hi as usize);
                     if hi <= lo || text(lo as u32) != "derive" { continue; }
                     let mname = mname.get_or_insert_with(|| self.def_path(self.mods[self.mods[def.scope as usize].normal as usize].def));
+                    let in_block = self.mods[def.scope as usize].normal != def.scope;
                     let mut path = Vec::new();
+                    let mut last = 0u32;
                     for i in lo + 2..hi {
                         match f.tok(i as u32).kind {
-                            T::Ident | T::RawIdent | T::KwCrate | T::KwSelfValue | T::KwSuper => path.push(text(i as u32).to_string()),
+                            T::Ident | T::RawIdent | T::KwCrate | T::KwSelfValue | T::KwSuper => {
+                                path.push(text(i as u32).to_string());
+                                last = i as u32;
+                            }
                             T::PathSep if path.is_empty() => path.push(String::new()),
                             T::Comma | T::CloseParen => {
                                 let path = std::mem::take(&mut path);
@@ -92,9 +107,14 @@ impl Program {
                                 if path.is_empty() || std_derive {
                                     continue;
                                 }
-                                let helpers = derive_helpers.entry((kname, mname.clone(), path)).or_insert_with_key(|(_, _, path)| {
-                                    scope.proc_macro_path(kname, mname, path, crate::macro_reg::Kind::Derive, &mut Default::default()).and_then(|entry| crate::macro_reg::derive_helpers(&entry))
+                                let plain = path.len() == 1;
+                                let (found, helpers) = derive_helpers.entry((kname, mname.clone(), path)).or_insert_with_key(|(_, _, path)| {
+                                    let entry = scope.proc_macro_path(kname, mname, path, crate::macro_reg::Kind::Derive, &mut Default::default());
+                                    (entry.is_some(), entry.and_then(|entry| crate::macro_reg::derive_helpers(&entry)))
                                 });
+                                if plain && !in_block {
+                                    scoped_derives.insert(last, *found);
+                                }
                                 match helpers {
                                     Some(helpers) => custom_helpers.extend(helpers.iter().cloned()),
                                     None => helpers_known = false,
@@ -173,7 +193,7 @@ impl Program {
                                 T::CloseParen => depth = depth.saturating_sub(1),
                                 T::Ident if depth == 1 && f.tok(i + 1).kind != T::PathSep && f.tok(i - 1).kind != T::PathSep => {
                                     let name = text(i);
-                                    if !STD_DERIVES.contains(&name) && !self.derive_in_scope(name, krate) && !unknown_derives.iter().any(|&(_, n)| n == name) {
+                                    if !STD_DERIVES.contains(&name) && !self.derive_in_scope(name, krate, scoped_derives.get(&i).copied()) && !unknown_derives.iter().any(|&(_, n)| n == name) {
                                         unknown_derives.push((f.tok(i).lo, name));
                                     }
                                 }

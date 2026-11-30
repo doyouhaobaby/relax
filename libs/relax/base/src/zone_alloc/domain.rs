@@ -6,7 +6,10 @@
 use super::compiler::{self, Arena};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::mem::MaybeUninit;
+use std::ops::Range;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// The program's Rust allocator, called by the loader in the owning domain's scope.
@@ -28,6 +31,223 @@ struct RegisteredAllocator {
     heap: *const Heap,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MapRange {
+    addr: usize,
+    end: usize,
+}
+
+const INLINE_MAPS: usize = 16;
+
+/// Sorted, disjoint, nonempty ranges under the registry lock. Adjacent reservations
+/// keep their individual bases so each can be released independently.
+struct MapSet {
+    inline: [MapRange; INLINE_MAPS],
+    heap: *mut MapRange,
+    len: usize,
+    cap: usize,
+    linked: bool,
+}
+
+impl MapSet {
+    fn new() -> Self {
+        Self { inline: [MapRange { addr: 0, end: 0 }; INLINE_MAPS], heap: ptr::null_mut(), len: 0, cap: INLINE_MAPS, linked: true }
+    }
+
+    fn slice(&self) -> &[MapRange] {
+        if self.heap.is_null() {
+            &self.inline[..self.len]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.heap, self.len) }
+        }
+    }
+
+    fn contains(&self, addr: usize) -> bool {
+        let ranges = self.slice();
+        ranges.get(ranges.partition_point(|r| r.end <= addr)).is_some_and(|r| r.addr <= addr)
+    }
+
+    fn overlaps(&self, range: MapRange) -> Range<usize> {
+        let ranges = self.slice();
+        let first = ranges.partition_point(|r| r.end <= range.addr);
+        let count = ranges[first..].partition_point(|r| r.addr < range.end);
+        first..first + count
+    }
+
+    /// Capacity is reserved before changing the set. Only the first `len` slots
+    /// of a spilled array are initialized.
+    fn splice(&mut self, old: Range<usize>, new: &[MapRange]) {
+        let len = self.len - old.len() + new.len();
+        assert!(old.end <= self.len && len <= self.cap);
+        let data = if self.heap.is_null() { self.inline.as_mut_ptr() } else { self.heap };
+        unsafe {
+            ptr::copy(data.add(old.end), data.add(old.start + new.len()), self.len - old.end);
+            ptr::copy_nonoverlapping(new.as_ptr(), data.add(old.start), new.len());
+        }
+        self.len = len;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapRecord {
+    /// Keep normal resource tracking for this mapping.
+    NotProgramAllocator,
+    /// The heap takes responsibility for unmapping the range.
+    Recorded,
+    /// Host storage could not grow. The caller must unmap and report allocation failure.
+    Failed,
+}
+
+const INLINE_TAKEN: usize = 4;
+
+struct TakenRange {
+    heap: Arc<Heap>,
+    range: MapRange,
+    join_left: bool,
+    join_right: bool,
+}
+
+/// Clipped fragments, their original owners, and one reserved insertion slot per
+/// fragment. Dropping this token accepts the removal and releases the slots.
+pub struct TakenMaps {
+    inline: [MaybeUninit<TakenRange>; INLINE_TAKEN],
+    heap: *mut TakenRange,
+    len: usize,
+    cap: usize,
+    keep_old: bool,
+    reserved_held: bool,
+}
+
+// The spill is exclusively owned, and every initialized entry owns a Send heap lease.
+unsafe impl Send for TakenMaps {}
+
+impl std::fmt::Debug for TakenMaps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TakenMaps").field("len", &self.len).field("keep_old", &self.keep_old).finish()
+    }
+}
+
+impl TakenMaps {
+    fn empty(keep_old: bool) -> Self {
+        Self {
+            inline: [const { MaybeUninit::uninit() }; INLINE_TAKEN], heap: ptr::null_mut(),
+            len: 0, cap: INLINE_TAKEN, keep_old, reserved_held: false,
+        }
+    }
+
+    // Preflight allocates before we capture the first fragment. A retry may need
+    // a larger spill, but there are still no initialized entries to copy.
+    fn reserve_storage(&mut self, cap: usize) -> bool {
+        debug_assert_eq!(self.len, 0);
+        let data = alloc_map_storage::<TakenRange>(cap);
+        if data.is_null() { return false; }
+        unsafe { free_map_storage(self.heap, self.cap); }
+        self.heap = data;
+        self.cap = cap;
+        true
+    }
+
+    fn data_mut(&mut self) -> *mut TakenRange {
+        if self.heap.is_null() { self.inline.as_mut_ptr().cast() } else { self.heap }
+    }
+
+    fn slice(&self) -> &[TakenRange] {
+        let data = if self.heap.is_null() { self.inline.as_ptr().cast() } else { self.heap.cast_const() };
+        unsafe { std::slice::from_raw_parts(data, self.len) }
+    }
+
+    fn push(&mut self, entry: TakenRange) {
+        assert!(self.len < self.cap);
+        unsafe { self.data_mut().add(self.len).write(entry); }
+        self.len += 1;
+    }
+
+    /// Restore the clipped fragments to their owners after an OS operation failed.
+    ///
+    /// # Safety
+    /// Each removed fragment must still belong to its original live OS mapping.
+    pub unsafe fn restore(mut self) {
+        if self.keep_old { return; }
+        self.finish(|e| Some((e.range, e.join_left, e.join_right)));
+    }
+
+    fn remap_entry(e: &TakenRange, old_addr: usize, old_len: usize, new_addr: usize, new_len: usize) -> Option<MapRange> {
+        let old_end = old_addr.checked_add(old_len)?;
+        let new_end = new_addr.checked_add(new_len)?;
+        let keep_end = old_addr.checked_add(old_len.min(new_len))?;
+        if e.range.addr < old_addr || e.range.addr >= keep_end || e.range.end > old_end { return None; }
+        let addr = new_addr.checked_add(e.range.addr - old_addr)?;
+        let end = if new_len > old_len && e.range.end == old_end {
+            new_end
+        } else {
+            new_addr.checked_add(e.range.end.min(keep_end) - old_addr)?
+        };
+        Some(MapRange { addr, end })
+    }
+
+    /// Destination bases and lengths that commit_remap will return to the captured heaps.
+    pub fn remap_destinations(&self, old_addr: usize, old_len: usize, new_addr: usize, new_len: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.slice().iter().filter_map(move |e| {
+            let r = Self::remap_entry(e, old_addr, old_len, new_addr, new_len)?;
+            Some((r.addr, r.end - r.addr))
+        })
+    }
+
+    /// Commit a successful remap. Returns whether a tracked fragment survived at
+    /// the destination. Only a fragment reaching the old end can own a grown tail.
+    ///
+    /// # Safety
+    /// The page-aligned, non-overflowing ranges must describe the successful OS
+    /// remap of the source taken or pinned by this token.
+    pub unsafe fn commit_remap(mut self, old_addr: usize, old_len: usize, new_addr: usize, new_len: usize) -> bool {
+        let in_place = old_addr == new_addr && !self.keep_old;
+        self.finish(|e| {
+            let range = Self::remap_entry(e, old_addr, old_len, new_addr, new_len)?;
+            Some((range, in_place && e.join_left, in_place && new_len == old_len && e.join_right))
+        })
+    }
+
+    unsafe fn finish(&mut self, destination: impl Fn(&TakenRange) -> Option<(MapRange, bool, bool)>) -> bool {
+        let Some(_registry) = Registry::for_maps() else { return false };
+        let mut any = false;
+        let mut active_changed = false;
+        for e in self.slice() {
+            e.heap.maps_reserved.fetch_sub(1, Ordering::Release);
+            if let Some((range, left, right)) = destination(e) {
+                e.heap.restore_range(range, left, right);
+                active_changed |= e.heap.pa_active.load(Ordering::Relaxed);
+                any = true;
+            }
+        }
+        self.reserved_held = false;
+        if active_changed { recompute_map_bounds(HEAD.load(Ordering::Relaxed)); }
+        any
+    }
+}
+
+impl Drop for TakenMaps {
+    fn drop(&mut self) {
+        if self.reserved_held {
+            for e in self.slice() { e.heap.maps_reserved.fetch_sub(1, Ordering::Release); }
+        }
+        unsafe {
+            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.data_mut(), self.len));
+            free_map_storage(self.heap, self.cap);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum MapForget {
+    /// No overlap, or the registry was unavailable in a fork child.
+    NotTracked,
+    /// All overlaps were removed or pinned, with space to restore or move them.
+    Removed(TakenMaps),
+    /// Preflight could not allocate storage. All ranges are intact;
+    /// the caller must withhold the OS operation and report ENOMEM.
+    Failed,
+}
+
 pub struct DomainHeap {
     inner: Arc<Heap>,
 }
@@ -35,7 +255,12 @@ pub struct DomainHeap {
 pub struct Heap {
     arena: Box<Arena>,
     program: Option<RegisteredAllocator>,
+    pa_active: AtomicBool,
     statics: (usize, usize),
+    maps_len: AtomicUsize,
+    // Slots kept for operations that have yet to restore or move their mappings.
+    maps_reserved: AtomicUsize,
+    maps: UnsafeCell<MapSet>,
     next: UnsafeCell<*mut Heap>,
 }
 unsafe impl Send for Heap {}
@@ -46,8 +271,79 @@ static HEAD: AtomicPtr<Heap> = AtomicPtr::new(std::ptr::null_mut());
 static PA_HEAPS: AtomicUsize = AtomicUsize::new(0);
 static STATICS_LOW: AtomicUsize = AtomicUsize::new(usize::MAX);
 static STATICS_HIGH: AtomicUsize = AtomicUsize::new(0);
+
+const MAP_SHIFT: usize = 22;
+const MAP_BITS_N: usize = 1024;
+const MAP_WORDS: usize = MAP_BITS_N / 64;
+
+/// Each active range contributes once per 4 MiB bucket modulo 4 GiB.
+/// The registry lock serializes counts; readers only consult the atomic bitmap.
+struct MapCounts(UnsafeCell<[u32; MAP_BITS_N]>);
+unsafe impl Sync for MapCounts {}
+static MAP_COUNTS: MapCounts = MapCounts(UnsafeCell::new([0; MAP_BITS_N]));
+static MAP_BITS: [AtomicU64; MAP_WORDS] = [const { AtomicU64::new(0) }; MAP_WORDS];
+static MAPS_LOW: AtomicUsize = AtomicUsize::new(usize::MAX);
+static MAPS_HIGH: AtomicUsize = AtomicUsize::new(0);
+// Includes stopped heaps: their surviving mappings still need to be forgotten or unmapped.
+static HEAP_MAPS_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+fn for_each_bucket(r: MapRange, mut visit: impl FnMut(usize)) {
+    let first = r.addr >> MAP_SHIFT;
+    let last = (r.end - 1) >> MAP_SHIFT;
+    for i in 0..(last - first + 1).min(MAP_BITS_N) {
+        visit((first + i) & (MAP_BITS_N - 1));
+    }
+}
+
+unsafe fn map_filter_add(r: MapRange) {
+    let counts = &mut *MAP_COUNTS.0.get();
+    for_each_bucket(r, |b| {
+        counts[b] += 1;
+        if counts[b] == 1 {
+            MAP_BITS[b / 64].fetch_or(1 << (b % 64), Ordering::Release);
+        }
+    });
+}
+
+unsafe fn map_filter_sub(r: MapRange) {
+    let counts = &mut *MAP_COUNTS.0.get();
+    for_each_bucket(r, |b| {
+        counts[b] -= 1;
+        if counts[b] == 0 {
+            MAP_BITS[b / 64].fetch_and(!(1 << (b % 64)), Ordering::Release);
+        }
+    });
+}
+
+#[inline]
+fn map_bit_set(p: *mut u8) -> bool {
+    let b = (p as usize >> MAP_SHIFT) & (MAP_BITS_N - 1);
+    MAP_BITS[b / 64].load(Ordering::Acquire) & (1 << (b % 64)) != 0
+}
+
+/// Under the registry lock, only the endpoints of each sorted set are needed.
+unsafe fn recompute_map_bounds(mut head: *mut Heap) {
+    let (mut low, mut high) = (usize::MAX, 0);
+    while let Some(heap) = head.as_ref() {
+        if heap.pa_active.load(Ordering::Relaxed) {
+            let ranges = (*heap.maps.get()).slice();
+            if let [first, ..] = ranges {
+                low = low.min(first.addr);
+                high = high.max(ranges[ranges.len() - 1].end);
+            }
+        }
+        head = *heap.next.get();
+    }
+    MAPS_LOW.store(low, Ordering::Release);
+    MAPS_HIGH.store(high, Ordering::Release);
+}
+
 struct Registry;
 impl Registry {
+    fn for_maps() -> Option<Self> {
+        if super::arenas_closed() { Self::try_lock() } else { Some(Self::lock()) }
+    }
+
     fn try_lock() -> Option<Self> {
         HELD.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok().map(|_| Self)
     }
@@ -85,6 +381,285 @@ impl Drop for Registry {
     }
 }
 
+fn alloc_map_storage<T>(cap: usize) -> *mut T {
+    #[cfg(test)]
+    if FAIL_MAP_GROW.swap(false, Ordering::Relaxed) { return ptr::null_mut(); }
+    let Ok(layout) = Layout::array::<T>(cap) else { return ptr::null_mut() };
+    unsafe { System.alloc(layout).cast() }
+}
+
+unsafe fn free_map_storage<T>(data: *mut T, cap: usize) {
+    if !data.is_null() {
+        System.dealloc(data.cast(), Layout::array::<T>(cap).unwrap());
+    }
+}
+
+/// The caller keeps the heap alive across the unlock. Allocate the replacement and
+/// free the discarded buffer (possibly our own, after a competing grow) outside the lock.
+fn reserve_map_storage(heap: &Heap, min_cap: usize) -> bool {
+    let Some(cap) = min_cap.checked_next_power_of_two() else { return false };
+    unsafe {
+        let data = alloc_map_storage::<MapRange>(cap);
+        if data.is_null() { return false; }
+        let Some(_registry) = Registry::for_maps() else {
+            free_map_storage(data, cap);
+            return false;
+        };
+        let maps = &mut *heap.maps.get();
+        let discarded = if maps.cap < min_cap {
+            ptr::copy_nonoverlapping(maps.slice().as_ptr(), data, maps.len);
+            (std::mem::replace(&mut maps.heap, data), std::mem::replace(&mut maps.cap, cap))
+        } else {
+            (data, cap)
+        };
+        drop(_registry);
+        free_map_storage(discarded.0, discarded.1);
+    }
+    true
+}
+
+#[cfg(test)]
+static FAIL_MAP_GROW: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(super) fn fail_next_map_grow() {
+    FAIL_MAP_GROW.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(super) fn take_fail_map_grow() -> bool {
+    FAIL_MAP_GROW.swap(false, Ordering::Relaxed)
+}
+
+/// The registry owns one Arc per linked heap. The guard pins both the links and
+/// the reference counts while we walk or take a lease.
+fn registered_heaps(_registry: &Registry) -> impl Iterator<Item = (*mut Heap, &Heap)> {
+    let mut next = HEAD.load(Ordering::Relaxed);
+    std::iter::from_fn(move || unsafe {
+        let raw = next;
+        let heap = raw.as_ref()?;
+        next = *heap.next.get();
+        Some((raw, heap))
+    })
+}
+
+unsafe fn lease_heap(raw: *const Heap) -> Arc<Heap> {
+    Arc::increment_strong_count(raw);
+    Arc::from_raw(raw)
+}
+
+impl Heap {
+    /// Spend at most one reserved slot. Only join an adjacent end that was cut
+    /// from this fragment; other adjacent reservations keep their distinct bases.
+    unsafe fn restore_range(&self, range: MapRange, join_left: bool, join_right: bool) {
+        let maps = &*self.maps.get();
+        let ranges = maps.slice();
+        let mut old = maps.overlaps(range);
+        if old.len() == 1 && ranges[old.start].addr <= range.addr && range.end <= ranges[old.start].end {
+            return;
+        }
+        let mut merged = range;
+        if join_left && old.start > 0 && ranges[old.start - 1].end == range.addr {
+            old.start -= 1;
+            merged.addr = ranges[old.start].addr;
+        }
+        if join_right && old.end < ranges.len() && ranges[old.end].addr == range.end {
+            merged.end = ranges[old.end].end;
+            old.end += 1;
+        }
+        self.splice_maps(merged, old, true);
+    }
+
+    /// Replace the overlap with its surviving ends and, for an insert, the new map.
+    /// The caller holds the registry and has reserved enough space for the splice.
+    unsafe fn splice_maps(&self, range: MapRange, old: Range<usize>, insert: bool) {
+        let maps = &mut *self.maps.get();
+        let replaced = &maps.slice()[old.clone()];
+        let mut new = [range; 3];
+        let mut n = 0;
+        if let Some(first) = replaced.first().filter(|first| first.addr < range.addr) {
+            new[n] = MapRange { addr: first.addr, end: range.addr };
+            n += 1;
+        }
+        if insert {
+            new[n] = range;
+            n += 1;
+        }
+        if let Some(last) = replaced.last().filter(|last| last.end > range.end) {
+            new[n] = MapRange { addr: range.end, end: last.end };
+            n += 1;
+        }
+        if self.pa_active.load(Ordering::Relaxed) {
+            // A lock-free reader of a survivor must always see its bit, even if
+            // the range being replaced used to be the only contributor.
+            for &r in &new[..n] { map_filter_add(r); }
+            for &r in replaced { map_filter_sub(r); }
+        }
+        let old_count = old.len();
+        maps.splice(old, &new[..n]);
+        self.maps_len.store(maps.len, Ordering::Release);
+        if !maps.linked { return; }
+        if n > old_count {
+            HEAP_MAPS_LIVE.fetch_add(n - old_count, Ordering::Release);
+        } else if n < old_count {
+            HEAP_MAPS_LIVE.fetch_sub(old_count - n, Ordering::Release);
+        }
+    }
+}
+
+/// Records a live anonymous mapping on the calling thread's routing heap.
+///
+/// # Safety
+/// The nonempty, page-aligned range must be a live OS mapping, with a representable
+/// exclusive end. On Windows `addr` must be a reservation base. On `Recorded` the
+/// heap owns its release unless the caller first removes it with `forget_map` or
+/// `forget_map_exact`.
+pub unsafe fn record_map(addr: usize, len: usize) -> MapRecord {
+    let Some(end) = addr.checked_add(len) else { return MapRecord::NotProgramAllocator };
+    if len == 0 || super::arenas_closed() { return MapRecord::NotProgramAllocator; }
+    let Some(pa) = compiler::domain_here().and_then(program_allocator) else { return MapRecord::NotProgramAllocator };
+    let heap = &*pa.heap;
+    let range = MapRange { addr, end };
+    // Declared before the guard so the lease is dropped outside the lock on every return.
+    let mut lease = None;
+    let mut registry = Registry::lock();
+    loop {
+        if !heap.pa_active.load(Ordering::Relaxed) { return MapRecord::NotProgramAllocator; }
+        let maps = &*heap.maps.get();
+        let needed = maps.len + heap.maps_reserved.load(Ordering::Acquire) + 2;
+        if needed <= maps.cap {
+            heap.splice_maps(range, maps.overlaps(range), true);
+            recompute_map_bounds(HEAD.load(Ordering::Relaxed));
+            return MapRecord::Recorded;
+        }
+        let leased = lease.get_or_insert_with(|| lease_heap(pa.heap));
+        drop(registry);
+        if !reserve_map_storage(leased, needed) { return MapRecord::Failed; }
+        registry = Registry::lock();
+    }
+}
+
+/// Remove overlaps before releasing or moving the pages. The token can restore
+/// every clipped fragment if the OS operation fails.
+pub fn forget_map(addr: usize, len: usize) -> MapForget {
+    take_maps_inner(addr, len, false)
+}
+
+/// Pin the source of a remap that leaves its original mapping live.
+pub fn pin_maps(addr: usize, len: usize) -> MapForget {
+    take_maps_inner(addr, len, true)
+}
+
+fn take_maps_inner(addr: usize, len: usize, keep_old: bool) -> MapForget {
+    let mut taken = TakenMaps::empty(keep_old);
+    match change_maps(addr, len, Some(&mut taken)) {
+        Ok(true) => MapForget::Removed(taken),
+        Ok(false) => MapForget::NotTracked,
+        Err(()) => MapForget::Failed,
+    }
+}
+
+/// Discard overwritten ranges after a fixed mapping has committed. Only a split
+/// can need storage; a false result means that split could not be recorded.
+pub fn forget_map_discard(addr: usize, len: usize) -> bool {
+    change_maps(addr, len, None).is_ok()
+}
+
+/// Preflight the entire registry before capturing a lease or changing a range.
+/// Without a token no rollback slots are needed, even for a multi-heap discard.
+fn change_maps(addr: usize, len: usize, mut taken: Option<&mut TakenMaps>) -> Result<bool, ()> {
+    let Some(end) = addr.checked_add(len) else { return Ok(false) };
+    if len == 0 || HEAP_MAPS_LIVE.load(Ordering::Acquire) == 0 { return Ok(false); }
+    let range = MapRange { addr, end };
+    let keep_old = taken.as_ref().is_some_and(|t| t.keep_old);
+    loop {
+        let Some(registry) = Registry::for_maps() else { return Ok(false) };
+        unsafe {
+            let mut total_frags = 0;
+            let grow = registered_heaps(&registry).find_map(|(raw, heap)| {
+                let maps = &*heap.maps.get();
+                let old = maps.overlaps(range);
+                if old.is_empty() { return None; }
+                total_frags += old.len();
+                let extra = if keep_old {
+                    old.len()
+                } else {
+                    let replaced = &maps.slice()[old];
+                    let ends = usize::from(replaced[0].addr < addr) + usize::from(replaced[replaced.len() - 1].end > end);
+                    // Capturing a removed entry reserves its vacated slot. A discard
+                    // needs extra space only to cut a hole strictly inside one entry.
+                    if taken.is_some() { ends } else { ends.saturating_sub(replaced.len()) }
+                };
+                let needed = maps.len + heap.maps_reserved.load(Ordering::Acquire) + extra;
+                (needed > maps.cap).then(|| (lease_heap(raw), needed))
+            });
+            if let Some((leased, needed)) = grow {
+                drop(registry);
+                if !reserve_map_storage(&leased, needed) { return Err(()); }
+                continue;
+            }
+            if total_frags == 0 { return Ok(false); }
+            if let Some(buf) = taken.as_deref_mut() {
+                if total_frags > buf.cap {
+                    drop(registry);
+                    if !buf.reserve_storage(total_frags) { return Err(()); }
+                    continue;
+                }
+            }
+            let mut active_changed = false;
+            for (raw, heap) in registered_heaps(&registry) {
+                let maps = &*heap.maps.get();
+                let old = maps.overlaps(range);
+                let m = old.len();
+                if m == 0 { continue; }
+                if let Some(buf) = taken.as_deref_mut() {
+                    for r in &maps.slice()[old.clone()] {
+                        buf.push(TakenRange {
+                            heap: lease_heap(raw),
+                            range: MapRange { addr: r.addr.max(addr), end: r.end.min(end) },
+                            join_left: !keep_old && r.addr < addr,
+                            join_right: !keep_old && r.end > end,
+                        });
+                    }
+                }
+                if !keep_old {
+                    heap.splice_maps(range, old, false);
+                    active_changed |= heap.pa_active.load(Ordering::Relaxed);
+                }
+                if taken.is_some() { heap.maps_reserved.fetch_add(m, Ordering::Relaxed); }
+            }
+            if let Some(buf) = taken { buf.reserved_held = true; }
+            if active_changed { recompute_map_bounds(HEAD.load(Ordering::Relaxed)); }
+            return Ok(true);
+        }
+    }
+}
+
+/// Remove a single reservation by base before releasing it. Its own slot is
+/// sufficient for rollback, and its lease fits inline.
+pub fn forget_map_exact(addr: usize) -> Option<TakenMaps> {
+    if HEAP_MAPS_LIVE.load(Ordering::Acquire) == 0 { return None; }
+    let registry = Registry::for_maps()?;
+    unsafe {
+        for (raw, heap) in registered_heaps(&registry) {
+            let ranges = (*heap.maps.get()).slice();
+            if let Ok(i) = ranges.binary_search_by_key(&addr, |r| r.addr) {
+                let range = ranges[i];
+                let mut taken = TakenMaps::empty(false);
+                taken.push(TakenRange { heap: lease_heap(raw), range, join_left: false, join_right: false });
+                heap.splice_maps(range, i..i + 1, false);
+                heap.maps_reserved.fetch_add(1, Ordering::Relaxed);
+                taken.reserved_held = true;
+                if heap.pa_active.load(Ordering::Relaxed) {
+                    recompute_map_bounds(HEAD.load(Ordering::Relaxed));
+                }
+                return Some(taken);
+            }
+        }
+    }
+    None
+}
+
 impl DomainHeap {
     /// `statics` is the domain's fixed (base, length), or (0, 0) for a heap with no static block.
     ///
@@ -99,7 +674,11 @@ impl DomainHeap {
             inner: Arc::new_cyclic(|owner| Heap {
                 arena,
                 program: program.map(|entries| RegisteredAllocator { entries, heap: owner.as_ptr() }),
+                pa_active: AtomicBool::new(program.is_some()),
                 statics,
+                maps_len: AtomicUsize::new(0),
+                maps_reserved: AtomicUsize::new(0),
+                maps: UnsafeCell::new(MapSet::new()),
                 next: UnsafeCell::new(std::ptr::null_mut()),
             }),
         });
@@ -130,8 +709,15 @@ impl DomainHeap {
     /// resizes its blocks itself. Called before the domain's code runs; a region added later
     /// copies the first one's cleared entry.
     pub fn stop_routing(&self) {
+        let _registry = Registry::lock();
+        if !self.inner.pa_active.swap(false, Ordering::AcqRel) { return; }
         for r in self.inner.arena.regions() {
             r.program.store(std::ptr::null_mut(), Ordering::Release);
+        }
+        PA_HEAPS.fetch_sub(1, Ordering::Release);
+        unsafe {
+            for &r in (*self.inner.maps.get()).slice() { map_filter_sub(r); }
+            recompute_map_bounds(HEAD.load(Ordering::Relaxed));
         }
     }
     /// A fork child cannot drain inherited leases. Its still-registered heap keeps its PA
@@ -165,6 +751,20 @@ impl DomainHeap {
     pub fn ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.inner.arena.regions().map(|r| r.range())
     }
+    /// Snapshot the mapping bases and lengths, including those retained by a stopped heap.
+    pub fn mapped_ranges(&self) -> Vec<(usize, usize)> {
+        loop {
+            let cap = self.inner.maps_len.load(Ordering::Acquire);
+            if cap == 0 { return Vec::new(); }
+            let mut out = Vec::with_capacity(cap);
+            let Some(_registry) = Registry::for_maps() else { return Vec::new() };
+            let ranges = unsafe { (*self.inner.maps.get()).slice() };
+            if ranges.len() <= out.capacity() {
+                for r in ranges { out.push((r.addr, r.end - r.addr)); }
+                return out;
+            }
+        }
+    }
     pub fn metadata_bytes(&self) -> usize {
         self.inner.arena.regions().count() * std::mem::size_of::<Arena>() + std::mem::size_of::<Heap>() + std::mem::size_of::<Self>()
     }
@@ -184,8 +784,16 @@ impl Drop for DomainHeap {
                     if std::ptr::eq(*link, Arc::as_ptr(&self.inner)) {
                         removed = Some(Arc::from_raw(*link));
                         *link = *self.inner.next.get();
-                        if self.inner.program.is_some() {
+                        let maps = &mut *self.inner.maps.get();
+                        maps.linked = false;
+                        let ranges = maps.slice();
+                        if self.inner.pa_active.swap(false, Ordering::AcqRel) {
                             PA_HEAPS.fetch_sub(1, Ordering::Release);
+                            for &r in ranges { map_filter_sub(r); }
+                            recompute_map_bounds(head);
+                        }
+                        if !ranges.is_empty() {
+                            HEAP_MAPS_LIVE.fetch_sub(ranges.len(), Ordering::Release);
                         }
                         break;
                     }
@@ -200,6 +808,28 @@ impl Drop for DomainHeap {
         // the registry, then the last Arc drop frees the mapping and metadata together.
         while Arc::strong_count(&self.inner) != 1 {
             std::thread::yield_now();
+        }
+    }
+}
+
+impl Drop for Heap {
+    fn drop(&mut self) {
+        if super::arenas_closed() { return; }
+        let maps = self.maps.get_mut();
+        unsafe {
+            for r in maps.slice() {
+                #[cfg(unix)]
+                {
+                    extern "C" { fn munmap(addr: *mut core::ffi::c_void, len: usize) -> i32; }
+                    munmap(r.addr as *mut _, r.end - r.addr);
+                }
+                #[cfg(windows)]
+                {
+                    use relax_session::win32::{VirtualFree, MEM_RELEASE};
+                    VirtualFree(r.addr as *mut u8, 0, MEM_RELEASE);
+                }
+            }
+            free_map_storage(maps.heap, maps.cap);
         }
     }
 }
@@ -233,13 +863,26 @@ pub fn raw(heap: *const DomainHeap) -> *const () {
     unsafe { heap.as_ref() }.map_or(std::ptr::null(), |h| &*h.inner.arena as *const Arena as *const ())
 }
 
-/// Checks a PA result against its own statics and arena regions without locking.
+/// Check statics and arena regions without locking. Only a candidate mapped
+/// address on a routing heap needs an exact lookup under the registry lock.
 ///
 /// # Safety
 /// The domain or an owner lease must keep `heap` alive for the call.
+#[inline]
 pub unsafe fn heap_owns(heap: *const Heap, p: *mut u8) -> bool {
     let heap = &*heap;
     (p as usize).wrapping_sub(heap.statics.0) < heap.statics.1 || heap.arena.region_of(p).is_some()
+        || heap_owns_mapped(heap, p)
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn heap_owns_mapped(heap: &Heap, p: *mut u8) -> bool {
+    if !heap.pa_active.load(Ordering::Acquire) || heap.maps_len.load(Ordering::Acquire) == 0 || !map_bit_set(p) {
+        return false;
+    }
+    let Some(_registry) = Registry::for_maps() else { return true };
+    heap.pa_active.load(Ordering::Relaxed) && (*heap.maps.get()).contains(p as usize)
 }
 
 #[derive(Clone, Copy)]
@@ -301,12 +944,22 @@ pub(super) fn hold_registry() -> impl Drop { Registry::lock() }
 #[cfg(test)]
 pub(super) unsafe fn system_owned(p: *mut u8) -> bool { owner::<true>(p).is_none() }
 
+#[cfg(test)]
+pub(super) fn map_state() -> (usize, usize, usize) {
+    (MAPS_LOW.load(Ordering::Acquire), MAPS_HIGH.load(Ordering::Acquire), HEAP_MAPS_LIVE.load(Ordering::Acquire))
+}
+
+#[cfg(test)]
+pub(super) fn map_candidate(addr: usize) -> bool { may_be_program_memory(addr as *mut u8) }
+
 // Outside the arena bounds, ordinary loader frees pay just the count load without a PA.
 // With a PA, only a candidate for one of its other ranges needs the registry lock.
 #[inline]
 fn may_be_program_memory(p: *mut u8) -> bool {
-    PA_HEAPS.load(Ordering::Acquire) != 0 && p as usize >= STATICS_LOW.load(Ordering::Acquire)
-        && (p as usize) < STATICS_HIGH.load(Ordering::Acquire)
+    if PA_HEAPS.load(Ordering::Acquire) == 0 { return false; }
+    let a = p as usize;
+    (a >= STATICS_LOW.load(Ordering::Acquire) && a < STATICS_HIGH.load(Ordering::Acquire))
+        || (a >= MAPS_LOW.load(Ordering::Acquire) && a < MAPS_HIGH.load(Ordering::Acquire) && map_bit_set(p))
 }
 
 /// The heap holding `p` and its region, kept alive by the lease. For non-arena program
@@ -338,7 +991,8 @@ unsafe fn owner_in_bounds<const LOADER: bool>(p: *mut u8) -> Owner {
         // The loader owns Rust blocks by range. Program mappings join the static block here,
         // while the heap routes through its program allocator (`stop_routing` ends that).
         let region = heap.arena.region_of(p).or_else(|| {
-            (LOADER && program_allocator(&heap.arena).is_some() && (p as usize).wrapping_sub(heap.statics.0) < heap.statics.1)
+            (LOADER && program_allocator(&heap.arena).is_some()
+                && ((p as usize).wrapping_sub(heap.statics.0) < heap.statics.1 || (*heap.maps.get()).contains(p as usize)))
                 .then_some(&*heap.arena)
         });
         if let Some(r) = region {

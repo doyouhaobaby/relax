@@ -193,10 +193,12 @@ impl fmt::Debug for Vars {
 
 // ---- args
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ArgsOs {
     inner: alloc::vec::IntoIter<OsString>,
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Args {
     inner: ArgsOs,
 }
@@ -361,6 +363,7 @@ pub fn home_dir() -> Option<PathBuf> {
 
 // ---- PATH-style lists
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct SplitPaths<'a> {
     rest: Option<&'a [u8]>,
 }

@@ -147,6 +147,7 @@ extern "C" {
 extern "C" {
     pub fn dispatch_queue_create(label: *const u8, attr: ObjcId) -> ObjcId;
     pub fn dispatch_get_global_queue(ident: u64, flags: u64) -> ObjcId;
+    pub fn dispatch_async_f(queue: ObjcId, context: *mut c_void, work: unsafe extern "C" fn(*mut c_void));
     pub fn dispatch_release(object: ObjcId);
     pub fn _NSGetExecutablePath(buf: *mut u8, buf_size: &mut u32);
 
@@ -368,6 +369,7 @@ pub const kCMVideoCodecType_JPEG: u32 = four_char_as_u32("jpeg");
 pub const kCMVideoCodecType_JPEG_OpenDML: u32 = four_char_as_u32("dmb1");
 pub const kCMPixelFormat_8IndexedGray_WhiteIsZero: u32 = 0x00000028;
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: u32 = four_char_as_u32("420v");
+pub const kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange: u32 = four_char_as_u32("444v");
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: u32 = four_char_as_u32("420f");
 pub const kCVPixelFormatType_420YpCbCr8Planar: u32 = four_char_as_u32("y420");
 pub const kCVPixelFormatType_32BGRA: u32 = four_char_as_u32("BGRA");
@@ -575,6 +577,10 @@ extern "C" {
 
     pub fn CMTimeMakeWithSeconds(seconds: f64, preferredTimescale: i32) -> CMTime;
     pub fn CMTimeGetSeconds(time: CMTime) -> f64;
+    pub static kCMTimeZero: CMTime;
+    pub fn CMTimeRangeGetIntersection(range: CMTimeRange, other: CMTimeRange) -> CMTimeRange;
+    pub fn CMTimeAdd(lhs: CMTime, rhs: CMTime) -> CMTime;
+    pub fn CMTimeCompare(lhs: CMTime, rhs: CMTime) -> i32;
 
     // Video file codec seam (AVAssetReader/Writer backends).
     pub fn CMAudioFormatDescriptionCreate(
@@ -680,7 +686,6 @@ extern "C" {
     ) -> *mut c_void;
     pub fn CVPixelBufferRelease(pixelBuffer: CVPixelBufferRef);
     pub fn CVPixelBufferRetain(pixelBuffer: CVPixelBufferRef) -> CVPixelBufferRef;
-    #[cfg(target_os = "ios")]
     pub fn CVPixelBufferGetIOSurface(pixelBuffer: CVPixelBufferRef) -> IOSurfaceRef;
     pub fn CVPixelBufferCreateWithPlanarBytes(
         allocator: *const c_void,
@@ -784,6 +789,10 @@ extern "C" {
     pub static kVTCompressionPropertyKey_DataRateLimits: CFStringRef;
     /// macOS 12+: a CFNumber: the highest frame QP; the encoder drops pictures rather than exceed it.
     pub static kVTCompressionPropertyKey_MaxAllowedFrameQP: CFStringRef;
+    /// A CFBoolean indicating support for per-frame base QP requests.
+    pub static kVTCompressionPropertyKey_SupportsBaseFrameQP: CFStringRef;
+    /// A CFNumber requesting the base QP for this picture.
+    pub static kVTEncodeFrameOptionKey_BaseFrameQP: CFStringRef;
     /// The dictionary of codec atoms hung off a format description, keyed by
     /// atom name (`hvcC` for HEVC).
     pub static kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: CFStringRef;
@@ -1240,6 +1249,7 @@ pub struct MTLClearColor {
 #[allow(non_camel_case_types)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum MTLPixelFormat {
+    Invalid = 0,
     R8Unorm = 10,
     R16Float = 25,
     RG8Unorm = 30,
