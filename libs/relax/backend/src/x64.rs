@@ -4373,8 +4373,9 @@ impl<'a> Gen<'a> {
                 if p != i64::MIN && p == self.slot_pos[src.0 as usize] {
                     return;
                 }
-                let rd = self.use_i(options, *dst, R10);
-                let rs = self.use_i(options, *src, R11);
+                // an end that is a slot's address (+ k) is addressed off the frame, no register
+                let (rd, od) = self.base_disp(options, *dst, R10, 0);
+                let (rs, os) = self.base_disp(options, *src, R11, 0);
                 // overlapping bytes of the frame (frame::copy_overlap; a verify build fails on it,
                 // compile_freq): memmove order, each piece loaded whole before it is stored.
                 // Valid RIR never gets here (a Copy is a memcpy): coalesce_slot_copies joins slots in
@@ -4387,11 +4388,11 @@ impl<'a> Gen<'a> {
                 if delta != 0 {
                     for (o, w) in crate::frame::copy_pieces(*size, 16, delta > 0) {
                         if w == 16 {
-                            self.a.sse_rm(0, 0x10, XS, rs, o);
-                            self.a.sse_rm(0, 0x11, XS, rd, o);
+                            self.a.sse_rm(0, 0x10, XS, rs, os + o);
+                            self.a.sse_rm(0, 0x11, XS, rd, od + o);
                         } else {
-                            self.a.load_ext(RAX, rs, o, w, false);
-                            self.a.store_n(rd, o, RAX, w);
+                            self.a.load_ext(RAX, rs, os + o, w, false);
+                            self.a.store_n(rd, od + o, RAX, w);
                         }
                     }
                     return;
@@ -4403,19 +4404,19 @@ impl<'a> Gen<'a> {
                     let mut o = 0i32;
                     if self.avx && options.cpu.avx2 {
                         while o + 32 <= size {
-                            self.a.vex_lm(0, 1, false, true, 0x10, XS, 0, rs, o);
-                            self.a.vex_lm(0, 1, false, true, 0x11, XS, 0, rd, o);
+                            self.a.vex_lm(0, 1, false, true, 0x10, XS, 0, rs, os + o);
+                            self.a.vex_lm(0, 1, false, true, 0x11, XS, 0, rd, od + o);
                             o += 32;
                         }
                         if o + 16 <= size {
-                            self.a.vex_lm(0, 1, false, false, 0x10, XS, 0, rs, o);
-                            self.a.vex_lm(0, 1, false, false, 0x11, XS, 0, rd, o);
+                            self.a.vex_lm(0, 1, false, false, 0x10, XS, 0, rs, os + o);
+                            self.a.vex_lm(0, 1, false, false, 0x11, XS, 0, rd, od + o);
                             o += 16;
                         }
                     }
                     while o + 16 <= size {
-                        self.a.sse_rm(0, 0x10, XS, rs, o);
-                        self.a.sse_rm(0, 0x11, XS, rd, o);
+                        self.a.sse_rm(0, 0x10, XS, rs, os + o);
+                        self.a.sse_rm(0, 0x11, XS, rd, od + o);
                         o += 16;
                     }
                     // the tail in 8/4/2/1-byte pieces, not one overlapping 16-byte move: a value
@@ -4425,8 +4426,8 @@ impl<'a> Gen<'a> {
                     // forward per chained copy)
                     for w in [8i32, 4, 2, 1] {
                         while o + w <= size {
-                            self.a.load_ext(RAX, rs, o, w as u8, false);
-                            self.a.store_n(rd, o, RAX, w as u8);
+                            self.a.load_ext(RAX, rs, os + o, w as u8, false);
+                            self.a.store_n(rd, od + o, RAX, w as u8);
                             o += w;
                         }
                     }
@@ -4437,8 +4438,9 @@ impl<'a> Gen<'a> {
                     self.a.push(RSI);
                     self.a.push(RDI);
                     self.a.push(RCX);
-                    self.a.mov_rr(RAX, rs);
-                    self.a.mov_rr(RDI, rd);
+                    // (the source through rax first: either end may sit in rdi or rsi)
+                    self.a.lea(RAX, rs, os);
+                    self.a.lea(RDI, rd, od);
                     self.a.mov_rr(RSI, RAX);
                     self.a.mov_ri(RCX, *size as i64);
                     self.a.byte(0xf3);
@@ -4451,18 +4453,18 @@ impl<'a> Gen<'a> {
                 let mut o = 0i32;
                 let size = *size as i32;
                 while o + 8 <= size {
-                    self.a.load64(RAX, rs, o);
-                    self.a.store64(rd, o, RAX);
+                    self.a.load64(RAX, rs, os + o);
+                    self.a.store64(rd, od + o, RAX);
                     o += 8;
                 }
                 while o + 4 <= size {
-                    self.a.load_ext(RAX, rs, o, 4, false);
-                    self.a.store_n(rd, o, RAX, 4);
+                    self.a.load_ext(RAX, rs, os + o, 4, false);
+                    self.a.store_n(rd, od + o, RAX, 4);
                     o += 4;
                 }
                 while o < size {
-                    self.a.load_ext(RAX, rs, o, 1, false);
-                    self.a.store_n(rd, o, RAX, 1);
+                    self.a.load_ext(RAX, rs, os + o, 1, false);
+                    self.a.store_n(rd, od + o, RAX, 1);
                     o += 1;
                 }
             }
@@ -7514,6 +7516,9 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
     // a carry read only by an add: next to it, for `adc`
     let carries = if env.opt_regs || f.full { regalloc::sink_carries(options, f) } else { None };
     let f = carries.as_ref().unwrap_or(f);
+    // a slot's address + k read as a base: off the frame, whoever else holds the address
+    let based = if env.opt_regs || f.full { regalloc::own_slot_bases(options, f) } else { None };
+    let f = based.as_ref().unwrap_or(f);
     // the backend-internal rewrites above run after the last pipeline verify
     f.verify_after("x64 backend rewrites (legalize/pair256/switch/hoist/sink)")?;
     let mut cfg = reg_config(options);

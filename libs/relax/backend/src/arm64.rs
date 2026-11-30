@@ -6058,6 +6058,9 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
     // add / sub overflow checks on the op's own flag (cmn / cmp; b.vs); no flag-setting multiply
     let ovfs = if env.opt_regs || f.full { regalloc::overflows_into_branches(options, f, false) } else { None };
     let f = ovfs.as_ref().unwrap_or(f);
+    // a slot's address + k read as a base: off the frame, whoever else holds the address
+    let based = if env.opt_regs || f.full { regalloc::own_slot_bases(options, f) } else { None };
+    let f = based.as_ref().unwrap_or(f);
     // the backend-internal rewrites above run after the last pipeline verify
     f.verify_after("arm64 backend rewrites (legalize/switch/folds/hoist/share/sink)")?;
     // v0-v7 are allocatable outside the instructions that name them (arm64_clobbers), except

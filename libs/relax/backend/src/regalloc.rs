@@ -980,6 +980,10 @@ fn allocate_low(options: &relax_session::Options, f: &Func, cfg: &RegConfig, tho
                 for &u in tab.uses(k0 + k) {
                     let mut at = u;
                     while let Remat::Offset(base, _) = remat[at as usize] {
+                        // a frame address needs no live base: it is the frame's own register
+                        if base_only[base.0 as usize] {
+                            break;
+                        }
                         if !live_at(base.0, p) {
                             ok[u as usize] = false;
                             break;
@@ -3449,6 +3453,9 @@ fn allocate_baseline(options: &relax_session::Options, f: &Func, cfg: &RegConfig
         let mut at = v;
         while let Remat::Offset(b, _) = remat[at] {
             let b = b.0 as usize;
+            if base_only[b] {
+                break;
+            }
             if !(start[b] <= start[v] && end[v] <= end[b]) {
                 remat[v] = Remat::No;
                 break;
@@ -3642,6 +3649,11 @@ fn remat_values(options: &relax_session::Options, f: &Func, reach: &[bool], cfg:
         let mut movs: Vec<(u32, u32)> = Vec::new();
         // call arguments and returned values (no Remat::Offset for them)
         let mut argret = vec![false; nv];
+        // `d = base + k` instructions: (d, base) -- whether that read of base needs it in a
+        // register is decided with d's recomputation, below
+        let mut offsets: Vec<(u32, u32)> = Vec::new();
+        // RELAX_OPT=-slotbase: a slot's address takes a register when `+ k` or a copy reads it
+        let slot_base = !crate::stats::opt_off(options, "-slotbase");
         for (bi, b) in f.blocks.iter().enumerate() {
             if !reach[bi] {
                 continue;
@@ -3677,6 +3689,9 @@ fn remat_values(options: &relax_session::Options, f: &Func, reach: &[bool], cfg:
                 // uses other than as a memory base
                 match i {
                     Inst::Load(_, _, _, _) => {}
+                    // both ends of a copy are memory bases
+                    Inst::Copy(..) if slot_base => {}
+                    Inst::IBinI(IOp::Add, IntTy { bits: 64, .. }, d, b2, k) if slot_base && *k == *k as i32 as i64 => offsets.push((d.0, b2.0)),
                     Inst::Call(_, a, _) => a.iter().for_each(|v| nonbase[v.0 as usize] = true),
                     Inst::Store(_, _, _, s2) => nonbase[s2.0 as usize] = true,
                     Inst::LoadX(_, _, b2, x, _, _) => {
@@ -3758,6 +3773,40 @@ fn remat_values(options: &relax_session::Options, f: &Func, reach: &[bool], cfg:
             }
             if !more {
                 break;
+            }
+        }
+        if slot_base {
+            // a sum kept as a value (not recomputed, or read as one) reads its base in a register
+            loop {
+                let mut more = false;
+                for &(d, b2) in &offsets {
+                    let (d, b2) = (d as usize, b2 as usize);
+                    if !(matches!(remat[d], Remat::Offset(..)) && !nonbase[d]) && !nonbase[b2] {
+                        nonbase[b2] = true;
+                        more = true;
+                    }
+                }
+                if !more {
+                    break;
+                }
+            }
+            for v in 0..nv {
+                base_only[v] = !nonbase[v] && matches!(remat[v], Remat::Slot(..));
+            }
+            // a slot's address + k read only as a memory base is [frame + constant] too: no
+            // register, and nothing to spill or save around a call
+            loop {
+                let mut more = false;
+                for &(d, b2) in &offsets {
+                    let (d, b2) = (d as usize, b2 as usize);
+                    if !base_only[d] && !nonbase[d] && base_only[b2] && matches!(remat[d], Remat::Offset(b3, _) if b3.0 as usize == b2) {
+                        base_only[d] = true;
+                        more = true;
+                    }
+                }
+                if !more {
+                    break;
+                }
             }
         }
     }
@@ -4691,6 +4740,71 @@ fn allocate_split_loops_inner(options: &relax_session::Options, f: &Func, al: Al
     g.dbg_add_pieces(&pairs);
     let gf: Option<Vec<f32>> = gfreq.map(|x| x.to_vec());
     (Some(g), al2, through, gf)
+}
+
+/// `d = base + k` of a slot's address, d read only as a memory base: the sum gets the slot's
+/// address afresh, right before it, so that d is [frame + constant] (remat_values) even where the
+/// address itself is also read as a value (a call's out pointer) and holds a register. RELAX_OPT=-slotbase: off.
+pub fn own_slot_bases(options: &relax_session::Options, f: &Func) -> Option<Func> {
+    if crate::stats::opt_off(options, "-slotbase") {
+        return None;
+    }
+    // per vreg: the slot whose address it is (one definition, by SlotAddr)
+    let mut ndef = vec![0u32; f.vregs.len()];
+    let mut slot = vec![u32::MAX; f.vregs.len()];
+    for p in &f.params {
+        ndef[p.0 as usize] += 2;
+    }
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        for_defs(i, |d| ndef[d.0 as usize] += 1);
+        if let Inst::SlotAddr(d, n) = *i {
+            slot[d.0 as usize] = n;
+        }
+    }
+    // the ones some instruction or terminator reads as more than a base
+    let mut value = vec![false; f.vregs.len()];
+    let mut uses = Vec::new();
+    for b in &f.blocks {
+        for i in &b.insts {
+            match *i {
+                Inst::Load(..) | Inst::Copy(..) | Inst::IBinI(IOp::Add, IntTy { bits: 64, .. }, ..) => {}
+                Inst::Store(_, _, _, v) => value[v.0 as usize] = true,
+                _ => for_uses(i, |u| value[u.0 as usize] = true),
+            }
+        }
+        term_uses(&b.term, &mut uses);
+        for u in &uses {
+            value[u.0 as usize] = true;
+        }
+    }
+    let wanted = |i: &Inst| match *i {
+        Inst::IBinI(IOp::Add, IntTy { bits: 64, .. }, d, base, k) if k == k as i32 as i64 && d != base => {
+            let b = base.0 as usize;
+            (slot[b] != u32::MAX && ndef[b] == 1 && ndef[d.0 as usize] == 1 && !value[d.0 as usize]).then_some(slot[b])
+        }
+        _ => None,
+    };
+    if !f.blocks.iter().flat_map(|b| &b.insts).any(|i| wanted(i).is_some()) {
+        return None;
+    }
+    let mut g = f.clone();
+    for bi in 0..g.blocks.len() {
+        let mut k = 0;
+        while k < g.blocks[bi].insts.len() {
+            if let Some(n) = wanted(&g.blocks[bi].insts[k]) {
+                let fresh = g.vreg(Cls::I);
+                if let Inst::IBinI(_, _, _, base, _) = &mut g.blocks[bi].insts[k] {
+                    *base = fresh;
+                }
+                let at = g.blocks[bi].pos[k];
+                g.blocks[bi].insts.insert(k, Inst::SlotAddr(fresh, n));
+                g.blocks[bi].pos.insert(k, at);
+                k += 1;
+            }
+            k += 1;
+        }
+    }
+    Some(g)
 }
 
 /// The blocks the counting tier saw never run, behind all the others (each group in its old
