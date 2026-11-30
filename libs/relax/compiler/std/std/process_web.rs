@@ -369,6 +369,7 @@ impl Command {
 }
 
 /// Iterator over a Command's arguments (Command::get_args).
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct CommandArgs<'a> {
     inner: core::slice::Iter<'a, OsString>,
 }
@@ -397,6 +398,7 @@ impl<'a> fmt::Debug for CommandArgs<'a> {
 
 /// Iterator over a Command's explicitly set / removed variables (Command::get_envs).
 #[derive(Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct CommandEnvs<'a> {
     iter: crate::collections::btree_map::Iter<'a, OsString, Option<OsString>>,
 }

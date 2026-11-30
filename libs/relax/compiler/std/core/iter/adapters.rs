@@ -7,6 +7,7 @@ use crate::intrinsics_mem as im;
 
 // ---------------------------------------------------------------- Map
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct Map<I, F> {
     iter: I,
@@ -56,6 +57,7 @@ unsafe impl<I: TrustedRandomAccessNoCoerce, F> TrustedRandomAccessNoCoerce for M
 
 // ---------------------------------------------------------------- Filter
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct Filter<I, P> {
     iter: I,
@@ -109,6 +111,7 @@ impl<I: FusedIterator, P: FnMut(&I::Item) -> bool> FusedIterator for Filter<I, P
 
 // ---------------------------------------------------------------- FilterMap
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct FilterMap<I, F> {
     iter: I,
@@ -151,6 +154,7 @@ impl<B, I: DoubleEndedIterator, F: FnMut(I::Item) -> Option<B>> DoubleEndedItera
 // ---------------------------------------------------------------- Enumerate
 
 #[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Enumerate<I> {
     iter: I,
     count: usize,
@@ -267,6 +271,7 @@ unsafe impl<I: TrustedRandomAccessNoCoerce> TrustedRandomAccessNoCoerce for Enum
 // body of the impl real core would pick. `index`, `len` and `a_len` are only used by the
 // TrustedRandomAccess path.
 #[derive(Clone)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Zip<A, B> {
     a: A,
     b: B,
@@ -553,6 +558,7 @@ impl<A: fmt::Debug, B: fmt::Debug> fmt::Debug for Zip<A, B> {
 // ---------------------------------------------------------------- Rev
 
 #[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Rev<I> {
     iter: I,
 }
@@ -598,6 +604,7 @@ impl<I: DoubleEndedIterator + FusedIterator> FusedIterator for Rev<I> {}
 // ---------------------------------------------------------------- Take / Skip
 
 #[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Take<I> {
     iter: I,
     n: usize,
@@ -693,6 +700,7 @@ unsafe impl<I: super::TrustedLen> super::TrustedLen for Take<I> {}
 impl<I: FusedIterator> FusedIterator for Take<I> {}
 
 #[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Skip<I> {
     iter: I,
     n: usize,
@@ -795,6 +803,7 @@ unsafe impl<I: TrustedRandomAccessNoCoerce> TrustedRandomAccessNoCoerce for Skip
 
 // ---------------------------------------------------------------- StepBy
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone, Debug)]
 pub struct StepBy<I> {
     iter: I,
@@ -897,6 +906,7 @@ impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for StepBy<
 // ---------------------------------------------------------------- Chain
 
 #[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Chain<A, B> {
     a: Option<A>,
     b: Option<B>,
@@ -1033,6 +1043,7 @@ unsafe impl<A: super::TrustedLen, B: super::TrustedLen<Item = A::Item>> super::T
 
 // ---------------------------------------------------------------- Cloned / Copied
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone, Debug)]
 pub struct Cloned<I> {
     it: I,
@@ -1072,6 +1083,7 @@ unsafe impl<I: TrustedRandomAccessNoCoerce> TrustedRandomAccessNoCoerce for Clon
     const MAY_HAVE_SIDE_EFFECT: bool = true;
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone, Debug)]
 pub struct Copied<I> {
     it: I,
@@ -1123,6 +1135,7 @@ unsafe impl<I: TrustedRandomAccessNoCoerce> TrustedRandomAccessNoCoerce for Copi
 // ---------------------------------------------------------------- Peekable
 
 #[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Peekable<I: Iterator> {
     iter: I,
     /// Some(None) = peeked the end
@@ -1278,6 +1291,7 @@ impl<I: FusedIterator> FusedIterator for Peekable<I> {}
 
 // ---------------------------------------------------------------- SkipWhile / TakeWhile / MapWhile
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct SkipWhile<I, P> {
     iter: I,
@@ -1308,6 +1322,7 @@ impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for SkipWhile<I, P> {
     }
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct TakeWhile<I, P> {
     iter: I,
@@ -1345,6 +1360,7 @@ impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for TakeWhile<I, P> {
     }
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct MapWhile<I, P> {
     iter: I,
@@ -1371,6 +1387,7 @@ impl<B, I: Iterator, P: FnMut(I::Item) -> Option<B>> Iterator for MapWhile<I, P>
 
 // ---------------------------------------------------------------- Scan
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct Scan<I, St, F> {
     iter: I,
@@ -1398,6 +1415,7 @@ impl<B, I: Iterator, St, F: FnMut(&mut St, I::Item) -> Option<B>> Iterator for S
 
 // ---------------------------------------------------------------- FlatMap / Flatten
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct FlatMap<I, U: IntoIterator, F> {
     iter: Fuse<Map<I, F>>,
     front: Option<U::IntoIter>,
@@ -1496,6 +1514,7 @@ where
 
 impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> FusedIterator for FlatMap<I, U, F> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Flatten<I: Iterator>
 where
     I::Item: IntoIterator,
@@ -1608,6 +1627,7 @@ impl<I: Iterator> FusedIterator for Flatten<I> where I::Item: IntoIterator {}
 // ---------------------------------------------------------------- Fuse / Inspect / Cycle
 
 #[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Fuse<I> {
     iter: Option<I>,
 }
@@ -1698,6 +1718,7 @@ unsafe impl<I: TrustedRandomAccessNoCoerce> TrustedRandomAccessNoCoerce for Fuse
     const MAY_HAVE_SIDE_EFFECT: bool = I::MAY_HAVE_SIDE_EFFECT;
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct Inspect<I, F> {
     iter: I,
@@ -1734,6 +1755,7 @@ impl<I: ExactSizeIterator, F: FnMut(&I::Item)> ExactSizeIterator for Inspect<I, 
 impl<I: FusedIterator, F: FnMut(&I::Item)> FusedIterator for Inspect<I, F> {}
 
 #[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Cycle<I> {
     orig: I,
     iter: I,

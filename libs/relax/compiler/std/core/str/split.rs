@@ -538,6 +538,7 @@ where
 // ---------------------------------------------------------------- lines / whitespace
 
 /// `str::lines`: split_inclusive('\n') with one trailing "\n" or "\r\n" removed per line.
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct Lines<'a>(pub(crate) SplitInclusive<'a, char>);
 

@@ -49,6 +49,7 @@ macro_rules! advance_by_nth {
     }};
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Iter<'a, T> {
     ptr: *const T,
     end: *const T,
@@ -219,6 +220,7 @@ unsafe impl<'a, T> crate::iter::TrustedRandomAccessNoCoerce for Iter<'a, T> {
 unsafe impl<'a, T> crate::iter::TrustedLen for Iter<'a, T> {}
 impl<'a, T> FusedIterator for Iter<'a, T> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct IterMut<'a, T> {
     ptr: *mut T,
     end: *mut T,
@@ -368,6 +370,7 @@ impl<'a, T> FusedIterator for IterMut<'a, T> {}
 
 // ---------------------------------------------------------------- Windows
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Windows<'a, T> {
     v: &'a [T],
     size: usize,
@@ -469,6 +472,7 @@ impl<'a, T> FusedIterator for Windows<'a, T> {}
 /// `<[T]>::array_windows::<N>()` (core slice/iter.rs, stable 1.94): the overlapping windows of
 /// `N` elements as `&[T; N]`. `v` is what is left (core's one field: its Debug shows it), and a
 /// step past either end leaves it as core does.
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ArrayWindows<'a, T, const N: usize> {
     v: &'a [T],
 }
@@ -549,6 +553,7 @@ impl<T> fmt::Debug for SlicePointerDebug<T> {
     }
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Chunks<'a, T> {
     v: &'a [T],
     chunk_size: usize,
@@ -668,6 +673,7 @@ unsafe impl<'a, T> crate::iter::TrustedRandomAccessNoCoerce for Chunks<'a, T> {
 }
 impl<'a, T> FusedIterator for Chunks<'a, T> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ChunksMut<'a, T> {
     v: &'a mut [T],
     chunk_size: usize,
@@ -784,6 +790,7 @@ unsafe impl<'a, T> crate::iter::TrustedRandomAccessNoCoerce for ChunksMut<'a, T>
 }
 impl<'a, T> FusedIterator for ChunksMut<'a, T> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ChunksExact<'a, T> {
     v: &'a [T],
     rem: &'a [T],
@@ -911,6 +918,7 @@ unsafe impl<'a, T> crate::iter::TrustedRandomAccessNoCoerce for ChunksExact<'a, 
 }
 impl<'a, T> FusedIterator for ChunksExact<'a, T> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ChunksExactMut<'a, T> {
     v: &'a mut [T],
     rem: &'a mut [T],
@@ -1033,6 +1041,7 @@ unsafe impl<'a, T> crate::iter::TrustedRandomAccessNoCoerce for ChunksExactMut<'
 }
 impl<'a, T> FusedIterator for ChunksExactMut<'a, T> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct RChunks<'a, T> {
     v: &'a [T],
     chunk_size: usize,
@@ -1152,6 +1161,7 @@ unsafe impl<'a, T> crate::iter::TrustedRandomAccessNoCoerce for RChunks<'a, T> {
 }
 impl<'a, T> FusedIterator for RChunks<'a, T> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct RChunksMut<'a, T> {
     v: &'a mut [T],
     chunk_size: usize,
@@ -1269,6 +1279,7 @@ unsafe impl<'a, T> crate::iter::TrustedRandomAccessNoCoerce for RChunksMut<'a, T
 }
 impl<'a, T> FusedIterator for RChunksMut<'a, T> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct RChunksExact<'a, T> {
     v: &'a [T],
     rem: &'a [T],
@@ -1395,6 +1406,7 @@ unsafe impl<'a, T> crate::iter::TrustedRandomAccessNoCoerce for RChunksExact<'a,
 }
 impl<'a, T> FusedIterator for RChunksExact<'a, T> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct RChunksExactMut<'a, T> {
     v: &'a mut [T],
     rem: &'a mut [T],
@@ -1518,6 +1530,7 @@ impl<'a, T> FusedIterator for RChunksExactMut<'a, T> {}
 
 // ---------------------------------------------------------------- Split family
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Split<'a, T, P> {
     v: &'a [T],
     pred: P,
@@ -1596,6 +1609,7 @@ impl<'a, T, P: FnMut(&T) -> bool> DoubleEndedIterator for Split<'a, T, P> {
 
 impl<'a, T, P: FnMut(&T) -> bool> FusedIterator for Split<'a, T, P> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct SplitInclusive<'a, T, P> {
     v: &'a [T],
     pred: P,
@@ -1667,6 +1681,7 @@ impl<'a, T, P: FnMut(&T) -> bool> DoubleEndedIterator for SplitInclusive<'a, T, 
     }
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct SplitMut<'a, T, P> {
     v: &'a mut [T],
     pred: P,
@@ -1718,6 +1733,7 @@ impl<'a, T, P: FnMut(&T) -> bool> Iterator for SplitMut<'a, T, P> {
     }
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct SplitInclusiveMut<'a, T, P> {
     v: &'a mut [T],
     pred: P,
@@ -1872,6 +1888,7 @@ impl<'a, T: fmt::Debug, P: FnMut(&T) -> bool> fmt::Debug for SplitInclusiveMut<'
     }
 }
 impl<'a, T, P: FnMut(&T) -> bool> FusedIterator for SplitInclusiveMut<'a, T, P> {}
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct RSplit<'a, T, P> {
     inner: Split<'a, T, P>,
 }
@@ -1915,6 +1932,7 @@ impl<'a, T, P: Clone + FnMut(&T) -> bool> Clone for RSplit<'a, T, P> {
         }
     }
 }
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct RSplitMut<'a, T, P> {
     inner: SplitMut<'a, T, P>,
 }
@@ -1964,6 +1982,7 @@ impl<I: fmt::Debug> fmt::Debug for GenericSplitN<I> {
             .finish()
     }
 }
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct SplitN<'a, T, P> {
     inner: GenericSplitN<Split<'a, T, P>>,
 }
@@ -2008,6 +2027,7 @@ impl<'a, T: fmt::Debug, P: FnMut(&T) -> bool> fmt::Debug for SplitN<'a, T, P> {
             .finish()
     }
 }
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct SplitNMut<'a, T, P> {
     inner: GenericSplitN<SplitMut<'a, T, P>>,
 }
@@ -2052,6 +2072,7 @@ impl<'a, T: fmt::Debug, P: FnMut(&T) -> bool> fmt::Debug for SplitNMut<'a, T, P>
             .finish()
     }
 }
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct RSplitN<'a, T, P> {
     inner: GenericSplitN<RSplit<'a, T, P>>,
 }
@@ -2096,6 +2117,7 @@ impl<'a, T: fmt::Debug, P: FnMut(&T) -> bool> fmt::Debug for RSplitN<'a, T, P> {
             .finish()
     }
 }
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct RSplitNMut<'a, T, P> {
     inner: GenericSplitN<RSplitMut<'a, T, P>>,
 }
@@ -2144,6 +2166,7 @@ impl<'a, T: fmt::Debug, P: FnMut(&T) -> bool> fmt::Debug for RSplitNMut<'a, T, P
             .finish()
     }
 }
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ChunkBy<'a, T, P> {
     slice: &'a [T],
     predicate: P,
@@ -2212,6 +2235,7 @@ impl<'a, T, P: Clone> Clone for ChunkBy<'a, T, P> {
         }
     }
 }
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ChunkByMut<'a, T, P> {
     slice: &'a mut [T],
     predicate: P,

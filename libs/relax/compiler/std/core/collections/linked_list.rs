@@ -25,6 +25,7 @@ pub struct LinkedList<T> {
 unsafe impl<T: Send> Send for LinkedList<T> {}
 unsafe impl<T: Sync> Sync for LinkedList<T> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Iter<'a, T: 'a> {
     head: *mut Node<T>,
     tail: *mut Node<T>,
@@ -32,6 +33,7 @@ pub struct Iter<'a, T: 'a> {
     marker: PhantomData<&'a Node<T>>,
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct IterMut<'a, T: 'a> {
     head: *mut Node<T>,
     tail: *mut Node<T>,

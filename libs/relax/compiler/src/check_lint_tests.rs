@@ -1061,20 +1061,21 @@ fn a_constants_native_steps_follow_the_interpreters() {
     assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
 }
 
-/// rustc_lint/src/map_unit_fn.rs checks `StmtKind::Semi` in `check_stmt`. Upstream solidcore's
-/// `prism/sheet.rs` collects the mapped values, including inside another map. `unused_must_use`
-/// is allowed on the discarded case so that the list is this lint's alone, as rustc gives it.
+/// This case from upstream solidcore's `prism/sheet.rs` checks the port of rustc's `map_unit_fn`
+/// (`check_stmt` on `StmtKind::Semi`) and the iterator types' `must_use` attributes.
 #[test]
-fn map_unit_fn_warns_only_on_a_discarded_map_statement() {
-    let Some(warnings) = warnings_in_child("check_lint_tests::map_unit_fn_warns_only_on_a_discarded_map_statement") else {
+fn a_discarded_iterator_statement_warns_as_rustc_does() {
+    let Some(warnings) = warnings_in_child("check_lint_tests::a_discarded_iterator_statement_warns_as_rustc_does") else {
         return check_package(r#"pub fn collected(x: &[u32]) -> usize { x.iter().map(|_| ()).collect::<Vec<_>>().len() }
 pub fn bound(x: &[u32]) -> Vec<()> { let v = x.iter().map(|_| ()).collect::<Vec<_>>(); v }
 pub fn nested(x: &[Vec<u32>]) -> Vec<Vec<()>> { x.iter().map(|h| h.iter().map(|_| ()).collect::<Vec<_>>()).collect() }
-#[allow(unused_must_use)]
 pub fn discarded(x: &[u32]) { x.iter().map(|_| ()); }
+pub fn filtered(x: &[u32]) { x.iter().filter(|_| true); }
 "#, &[]);
     };
     assert_eq!(warnings, [
         "`Iterator::map` call that discard the iterator's values [map_unit_fn]",
+        "unused `Filter` that must be used [unused_must_use]",
+        "unused `Map` that must be used [unused_must_use]",
     ]);
 }

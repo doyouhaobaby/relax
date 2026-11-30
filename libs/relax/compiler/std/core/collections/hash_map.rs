@@ -648,6 +648,8 @@ impl<'a, K, V> Drop for Drain<'a, K, V> {
     }
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed; \
+    use `retain` to remove and discard elements"]
 pub struct ExtractIf<'a, K, V, F> {
     inner: RawExtractIf<'a, (K, V)>,
     pred: F,

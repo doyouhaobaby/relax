@@ -11,6 +11,7 @@ use crate::option::Option::{self, None, Some};
 // ---------------------------------------------------------------- Chars
 
 #[derive(Clone)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Chars<'a> {
     s: &'a str,
     front: usize,
@@ -87,6 +88,7 @@ impl<'a> fmt::Debug for Chars<'a> {
 // ---------------------------------------------------------------- CharIndices
 
 #[derive(Clone)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct CharIndices<'a> {
     iter: Chars<'a>,
 }
@@ -145,6 +147,7 @@ impl<'a> FusedIterator for CharIndices<'a> {}
 
 // ---------------------------------------------------------------- Bytes
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone, Debug)]
 pub struct Bytes<'a> {
     b: &'a [u8],
