@@ -143,6 +143,21 @@ mod tests {
     }
 
     #[test]
+    fn the_campaign_build_is_the_one_this_reads() {
+        let script = include_str!("../../../tools/fuzz/build.sh");
+        let exports = |name| script.lines().any(|line| line.trim().strip_prefix("export ") == Some(name));
+        assert!(exports("CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16"), "codegen units determine how many counter regions each crate registers");
+        assert!(exports("CARGO_INCREMENTAL=0"), "the campaign build must use fresh instrumented code rather than incremental artifacts");
+        let flags = script.split_once("export RUSTFLAGS=\"").unwrap().1.split('"').next().unwrap();
+        let words: Vec<_> = flags.split_whitespace().collect();
+        let has = |option, value| words.windows(2).any(|pair| pair == [option, value]);
+        assert!(has("-Z", "sanitizer=address"), "memory errors must reach AddressSanitizer");
+        assert!(has("-C", "passes=sancov-module"), "the coverage pass must emit the counter sections");
+        assert!(has("-C", "llvm-args=-sanitizer-coverage-level=3"), "the counters must describe edges");
+        assert!(has("-C", "llvm-args=-sanitizer-coverage-inline-8bit-counters"), "merge_new reads one byte per counter");
+    }
+
+    #[test]
     fn a_new_bucket_is_new_once() {
         let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let counters = fake_region(20);
