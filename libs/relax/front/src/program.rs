@@ -7141,7 +7141,7 @@ struct GlobQuery {
     hits: Vec<(u32, Option<(DefId, BindVis)>)>,
     /// modules of this pass whose answer read a module still being looked through (not final),
     /// and how often such an answer was read
-    tainted: std::collections::HashSet<u32>,
+    tainted: crate::fxhash::HashSet<u32>,
     taints: usize,
     /// a module whose globs' answers are kept, each glob's (`collected`, of the last pass): what
     /// they give the module within its own lookup (privacy.rs `glob_ambiguity_in`)

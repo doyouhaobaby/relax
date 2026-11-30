@@ -660,8 +660,12 @@ impl<'a> Sim<'a> {
         if let Some(set) = self.std_macro_module(m) {
             if set.names().contains(&n) { return Some(self.builtin_macro(name, set == StdMacros::Std && n == "panic")); }
         }
-        // a registered proc macro name no import of the module's reach binds has no walk to find it
-        if self.proc_names.get_or_insert_with(|| crate::macro_reg::proc_macro_names().into_iter().collect()).contains(n) && !self.ext_procs(m).contains(n) {
+        // a walk finds a proc macro only under a registered name, or one an import renames on the
+        // way: a registered name no import of the module's reach binds has no walk to find it, nor
+        // has a name that is neither registered nor renamed to (most imported names: types,
+        // functions, modules)
+        let registered = self.proc_names.get_or_insert_with(|| crate::macro_reg::proc_macro_names().into_iter().collect()).contains(n);
+        if if registered { !self.ext_procs(m).contains(n) } else { !self.p.macros.renames.contains(n) } {
             #[cfg(debug_assertions)]
             assert_eq!(self.ext_macro_walk(m, n), None, "the proc macro reach of module {m} for `{n}`");
             return None;

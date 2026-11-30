@@ -7194,15 +7194,7 @@ impl ParsedFile {
         }
         let pos = self.diagnostic_pos(pos);
         // binary search over line starts (errors are reported by the thousand on a cold graph)
-        let starts = self.line_starts.get_or_init(|| {
-            let mut v = vec![0u32];
-            for (i, &c) in self.src[..self.src_len as usize].iter().enumerate() {
-                if c == b'\n' {
-                    v.push(i as u32 + 1);
-                }
-            }
-            v
-        });
+        let starts = self.line_starts.get_or_init(|| crate::source::line_starts(&self.src[..self.src_len as usize]));
         let pos = pos.min(self.src_len);
         let line = match starts.binary_search(&pos) {
             Ok(i) => i,

@@ -49,7 +49,23 @@ pub fn origin_at(origins: &[TokenOrigin], pos: u32) -> Option<SourceSpan> {
 
 pub fn line_starts(src: &[u8]) -> Vec<u32> {
     let mut starts = vec![0];
-    starts.extend(src.iter().enumerate().filter_map(|(i, c)| (*c == b'\n').then_some(i as u32 + 1)));
+    // eight bytes at a time: a check builds these for every file whose positions it asks about
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let words = src.chunks_exact(8);
+    let tail = words.remainder();
+    let mut at = 0u32;
+    for w in words {
+        let x = u64::from_le_bytes(w.try_into().unwrap()) ^ 0x0a0a_0a0a_0a0a_0a0a;
+        // the high bit of each byte of `x` that is zero, and of no other (no borrow or carry
+        // crosses a byte: the sum of two 7-bit values stays below 256)
+        let mut found = !(((x & LOW) + LOW) | x | LOW);
+        while found != 0 {
+            starts.push(at + found.trailing_zeros() / 8 + 1);
+            found &= found - 1;
+        }
+        at += 8;
+    }
+    starts.extend(tail.iter().enumerate().filter_map(|(i, c)| (*c == b'\n').then_some(at + i as u32 + 1)));
     starts
 }
 
@@ -400,4 +416,30 @@ pub(crate) unsafe fn reset_statics() {
     reset(&MAPPED_SOURCES, std::sync::atomic::AtomicU64::new(0));
     reset(&MAPPED_SOURCE_NOT_FOUND, std::sync::atomic::AtomicU64::new(0));
     reset(&MAPPED_SOURCE_NO_SNAPSHOT, std::sync::atomic::AtomicU64::new(0));
+}
+
+#[cfg(test)]
+mod line_tests {
+    /// The word-at-a-time scan finds the newlines a byte-at-a-time one finds, at every alignment,
+    /// beside bytes one bit from a newline and bytes with the high bit set.
+    #[test]
+    fn line_starts_match_a_byte_scan() {
+        let bytes = [b'\n', 0x0b, 0x08, 0x02, 0x1a, 0x2a, 0x8a, 0x00, 0xff, 0x80, b'a'];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for len in 0..200usize {
+            for newlines in [1, 3, 11] {
+                let src: Vec<u8> = (0..len).map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    // the first `newlines` of the table, newline first: sparse to dense
+                    if seed % 11 < newlines { b'\n' } else { bytes[(seed >> 32) as usize % bytes.len()] }
+                }).collect();
+                let mut want = vec![0u32];
+                want.extend(src.iter().enumerate().filter(|(_, c)| **c == b'\n').map(|(i, _)| i as u32 + 1));
+                assert_eq!(super::line_starts(&src), want, "{src:?}");
+            }
+        }
+        assert_eq!(super::line_starts(&[b'\n'; 17]), (0..=17).collect::<Vec<u32>>());
+    }
 }
