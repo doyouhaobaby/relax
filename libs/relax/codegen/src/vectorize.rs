@@ -654,7 +654,7 @@ fn stream_maps(options: &relax_session::Options, f: &mut Func, only: Option<u32>
             // a body that branches only to pick values (`if c { a } else { b }` of arithmetic):
             // every lane computes both arms anyway, so fold the member blocks in place and
             // restore them if the folded loop cannot be widened
-            if nonlinear && only.is_none() && value_branch_loop(f, head, &members) {
+            if nonlinear && only.is_none() && value_branch_loop(f, head, &members, fast_sums) {
                 let nv = f.vregs.len();
                 let nb = f.blocks.len();
                 let saved: Vec<_> = members.iter().enumerate().filter(|(_, m)| **m).map(|(b, _)| (b, f.blocks[b].clone())).collect();
@@ -703,6 +703,8 @@ struct Plan<'a> {
     loads: Vec<(Stream, usize)>,
     store: Option<(Stream, usize)>,
     sums: Vec<(VReg, Reduction)>,
+    ordered_bounds: Vec<(VReg, VReg)>,
+    invariant_guards: Vec<(VReg, bool)>,
     row: Option<VReg>,
     wops: Vec<WOp>,
     zero_guards: Vec<(VReg, i64)>,
@@ -723,7 +725,7 @@ struct Checks {
 
 /// Vector width, elements per vector and element-to-byte shift for emission.
 struct Shape {
-    pair: bool,
+    chunks: usize,
     use_cursors: bool,
     span: i64,
     lanes: i64,
@@ -813,6 +815,8 @@ fn plan<'a>(f: &Func, fast_sums: bool, head: u32, members: &'a [bool], preds: &[
     let mut end_guards: Vec<(VReg, i64, VReg, i64)> = Vec::new();
     // order tests `a + off < bound` that keep the loop going: (a, off, bound, signed)
     let mut lt_guards: Vec<(VReg, i64, Bound, bool)> = Vec::new();
+    let mut ordered_bounds = Vec::new();
+    let mut invariant_guards = Vec::new();
     let mut loads: Vec<(Stream, usize)> = Vec::new(); // (stream, op index)
     let mut wops: Vec<WOp> = Vec::new();
     let mut store: Option<(Stream, usize)> = None;
@@ -877,8 +881,10 @@ fn plan<'a>(f: &Func, fast_sums: bool, head: u32, members: &'a [bool], preds: &[
     for &b in &chain {
         if b == last { before_last = (zero_guards.len(), end_guards.len(), lt_guards.len()); }
         let block = &f.blocks[b as usize];
-        if let Term::Branch(c, ..) = block.term {
-            if !matches!(block.insts.last(), Some(Inst::ICmpI(Cond::Eq | Cond::Ne, false, d, _, 0) | Inst::ICmpI(Cond::Lt | Cond::Ge, _, d, _, _) | Inst::ICmp(Cond::Eq | Cond::Ne | Cond::Lt | Cond::Ge, _, d, _, _)) if *d == c) {
+        if let Term::Branch(c, t, _) = block.term {
+            if fast_sums && b != last && !defined[c.0 as usize] {
+                invariant_guards.push((c, members[t as usize]));
+            } else if !matches!(block.insts.last(), Some(Inst::ICmpI(Cond::Eq | Cond::Ne, false, d, _, 0) | Inst::ICmpI(Cond::Lt | Cond::Ge, _, d, _, _) | Inst::ICmp(Cond::Eq | Cond::Ne | Cond::Lt | Cond::Ge, _, d, _, _)) if *d == c) {
                 refuse!("guard-terminator");
             }
         }
@@ -1078,7 +1084,19 @@ fn plan<'a>(f: &Func, fast_sums: bool, head: u32, members: &'a [bool], preds: &[
                     let m = lane_of!(c, Wt::M);
                     let t = if f.vregs[d.0 as usize] == Cls::F32 { Wt::F } else { Wt::I };
                     let (x, y) = (lane_of!(a, t), lane_of!(b2, t));
-                    wops.push(WOp::Sel(m, x, y));
+                    // x < lo ? lo : min(hi, x). For inverted bounds the
+                    // original branches have priority, so check lo <= hi before widening.
+                    let clamp = match (wops[m], wops[x], wops[y]) {
+                        (WOp::Bin(VX::FCmp(Cond::Lt, _), v, l), WOp::Splat(lo), WOp::Bin(VX::FMinLt(w), h, v2))
+                            if fast_sums && v == v2 && matches!(wops[l], WOp::Splat(r) if r == lo) => {
+                                if let WOp::Splat(hi) = wops[h] {
+                                    ordered_bounds.push((lo, hi));
+                                    Some(WOp::Bin(VX::FMaxGt(w), x, y))
+                                } else { None }
+                            }
+                        _ => None,
+                    };
+                    wops.push(clamp.unwrap_or(WOp::Sel(m, x, y)));
                     sv[d.0 as usize] = Sv::Lane(wops.len() - 1);
                 }
                 Inst::Store(m, p, off, s) if store.is_none() => {
@@ -1141,7 +1159,7 @@ fn plan<'a>(f: &Func, fast_sums: bool, head: u32, members: &'a [bool], preds: &[
     let sz = kind.bytes();
     let mut p = Plan {
         head, nv, chain, members, roots, slots, defined, inputs, definitions, sv, kind,
-        loads, store, sums, row, wops, zero_guards, end_guards, lt_guards,
+        loads, store, sums, row, wops, ordered_bounds, invariant_guards, zero_guards, end_guards, lt_guards,
         before_last, last, sz, counts: Vec::new(), walkers: Vec::new(), ivs: Vec::new(),
     };
     let streams: Vec<Stream> = p.loads.iter().map(|x| x.0).chain(store.map(|s| s.0)).collect();
@@ -1320,17 +1338,19 @@ fn cost(options: &relax_session::Options, p: &Plan<'_>) -> Shape {
     // makes one 256-bit vector; one vector more when that many elements are left
     let use_cursors = options.target.starts_with("aarch64-") && p.kind != Lane::Byte;
     let pair = !p.loads.is_empty() && (use_cursors || (options.target.starts_with("x86_64-") && options.cpu.avx2 && p.kind != Lane::Byte));
-    // the bytes of a stream an iteration reads or writes
-    let span = if pair { 32 } else { 16 };
-    Shape { pair, use_cursors, span, lanes, shift }
+    // Four independent chains hide reduction latency. Keep the live-vector budget
+    // for dual reductions and for maps carrying a separate float index per chunk.
+    let chunks = if !pair { 1 } else if p.sums.len() == 1 && p.wops.len() <= 12
+        && !p.wops.iter().any(|w| matches!(w, WOp::Index(..))) { 4 } else { 2 };
+    Shape { chunks, use_cursors, span: 16 * chunks as i64, lanes, shift }
 }
 
 /// Build the guards and vector blocks, preserving scalar allocation and block order.
 fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
-    let Plan { head, members, slots, sv, loads, mut store, sums, row, wops,
+    let Plan { head, members, slots, sv, loads, mut store, sums, row, wops, ordered_bounds, invariant_guards,
         zero_guards, end_guards, lt_guards, last, sz, counts, walkers, ivs, .. } = p;
     let Checks { tail } = checks;
-    let Shape { pair, use_cursors, span, lanes, shift } = shape;
+    let Shape { chunks, use_cursors, span, lanes, shift } = shape;
     // entry: one guard's run length against a vector's elements, so a short run (the common
     // entry of a loop over a few elements) goes to the scalar loop after two instructions;
     // guard: every check (any one failing also leaves for the scalar loop); then the vector loop
@@ -1378,6 +1398,16 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
         init.push(i);
         init.push(Inst::IBin(IOp::And, U64_TY, ok, ok, c));
     };
+    for (lo, hi) in ordered_bounds {
+        let ordered = f.vreg(Cls::I);
+        init.push(Inst::FCmp(Cond::Le, sz == 8, ordered, lo, hi));
+        init.push(Inst::IBin(IOp::And, U64_TY, ok, ok, ordered));
+    }
+    for (c, on_true) in invariant_guards {
+        let pass = f.vreg(Cls::I);
+        init.push(Inst::ICmpI(if on_true { Cond::Ne } else { Cond::Eq }, false, pass, c, 0));
+        init.push(Inst::IBin(IOp::And, U64_TY, ok, ok, pass));
+    }
     // a counter tested after `-o` steps must have them to give
     for &(c, o) in &zero_guards {
         if !counts.contains(&c) { continue; }
@@ -1580,7 +1610,6 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
     // An exact integer progression can also be stepped in floating point. Check the
     // converted type and mantissa before making any floats. Leave headroom for the
     // unused high lanes of the last update (also for a pair with only one vector left).
-    let chunks = if pair { 2 } else { 1 };
     let arm = options.target.starts_with("aarch64-");
     let partials: Vec<Vec<VReg>> = sums.iter().map(|&(seed, reduction)| {
         let first = f.vreg(Cls::V128);
@@ -1597,14 +1626,14 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
             } else { init.push(Inst::VSplat(first, seed)); }
         } else { init.push(Inst::VConst(first, 0)); }
         let mut parts = vec![first];
-        if pair {
+        for _ in 1..chunks {
             let other = f.vreg(Cls::V128);
             init.push(if reduction.extremum() { Inst::Mov(other, first) } else { Inst::VConst(other, 0) });
             parts.push(other);
         }
         parts
     }).collect();
-    let step = chunks * lanes;
+    let step = chunks as i64 * lanes;
     let mut index_init = Vec::new();
     let mut indices = Vec::new();
     let mut increment = None;
@@ -1632,7 +1661,7 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
         for h in 0..chunks {
             let mut v = f.vreg(Cls::V128);
             for lane in 0..lanes {
-                let delta = off.wrapping_add(h * lanes + lane);
+                let delta = off.wrapping_add(h as i64 * lanes + lane);
                 let idx = if delta == 0 { iv } else {
                     let idx = f.vreg(Cls::I);
                     index_init.push(Inst::IBinI(IOp::Add, U64_TY, idx, iv, delta));
@@ -1753,7 +1782,7 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
             }
         }
         let n = n as i64;
-        if let Some(inc) = increment.filter(|_| n == chunks) {
+        if let Some(inc) = increment.filter(|_| n == chunks as i64) {
             let add = VX::FAdd(if sz == 8 { VW::D } else { VW::S }, NanBits::Host);
             for &v in indices.iter().flatten().flatten() {
                 wide.push(Inst::VX(add, v, v, inc));
@@ -1766,11 +1795,10 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
         wide.push(Inst::IBinI(IOp::Sub, U64_TY, trip, trip, lanes * n));
         wide
     };
-    // (pair: the two-vector loop's invariants are made ahead of it, as 256-bit vectors; the
-    // one vector after it makes its own, so that no 128-bit copy is held across the loop)
+    // Keep invariants in the main loop's preferred width. The cleanup materializes its own.
     let inv = invariants(f, &mut init);
-    let (mut one, two) = if pair {
-        (iteration(f, 1, None), Some(iteration(f, 2, Some(&inv))))
+    let (mut one, unrolled) = if chunks > 1 {
+        (iteration(f, 1, None), Some(iteration(f, chunks, Some(&inv))))
     } else {
         (iteration(f, 1, Some(&inv)), None)
     };
@@ -1819,9 +1847,13 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
             let horizontal = reduction.horizontal();
             let vector = parts[0];
             let double = sz == 8;
-            if pair {
+            if chunks > 1 {
                 let width = if double { VW::D } else { VW::S };
                 let op = if reduction.extremum() { reduction.vector(width, arm) } else { VX::FAdd(width, NanBits::Host) };
+                if chunks == 4 {
+                    tested.push(Inst::VX(op, parts[0], parts[0], parts[2]));
+                    tested.push(Inst::VX(op, parts[1], parts[1], parts[3]));
+                }
                 tested.push(Inst::VX(op, vector, vector, parts[1]));
             }
             let cls = if double { Cls::F64 } else { Cls::F32 };
@@ -1841,28 +1873,31 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
         }
         tail_term.get_or_insert(Term::Jump(head));
     }
-    // the blocks after the guard: one vector at a time while a vector's elements are left,
-    // or (pair) two at a time while two vectors' are, then one when one vector's are; then
-    // the tail or the scalar loop
+    // The unrolled body consumes whole groups, then the cleanup consumes whole vectors.
     let mut made: Vec<(Vec<Inst>, Term)> = Vec::new();
     let at = entry + 2;
-    match two {
+    match unrolled {
         None => {
             let after = if tail_term.is_some() { at + 1 } else { head };
             let again = f.vreg(Cls::I);
             one.push(Inst::ICmpI(Cond::Ge, false, again, trip, lanes));
             made.push((one, Term::Branch(again, at, after)));
         }
-        Some(mut two) => {
-            // at: two vectors' elements left? at + 1: two at a time; at + 2: one vector's
-            // left? at + 3: one vector
+        Some(mut wide) => {
+            // The vector entry guard guarantees at least one vector. After the
+            // four-way body the cleanup can still have up to three vectors.
             let after = if tail_term.is_some() { at + 4 } else { head };
             let (first, again, rest) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-            made.push((vec![Inst::ICmpI(Cond::Ge, false, first, trip, 2 * lanes)], Term::Branch(first, at + 1, at + 3)));
-            two.push(Inst::ICmpI(Cond::Ge, false, again, trip, 2 * lanes));
-            made.push((two, Term::Branch(again, at + 1, at + 2)));
+            made.push((vec![Inst::ICmpI(Cond::Ge, false, first, trip, step)], Term::Branch(first, at + 1, at + 3)));
+            wide.push(Inst::ICmpI(Cond::Ge, false, again, trip, step));
+            made.push((wide, Term::Branch(again, at + 1, at + 2)));
             made.push((vec![Inst::ICmpI(Cond::Ge, false, rest, trip, lanes)], Term::Branch(rest, at + 3, after)));
-            made.push((one, Term::Jump(after)));
+            let done = if chunks == 4 {
+                let more = f.vreg(Cls::I);
+                one.push(Inst::ICmpI(Cond::Ge, false, more, trip, lanes));
+                Term::Branch(more, at + 3, after)
+            } else { Term::Jump(after) };
+            made.push((one, done));
         }
     }
     if let Some(term) = tail_term {
@@ -1959,7 +1994,7 @@ fn speculatable(i: &Inst) -> bool {
 
 /// Whether the loop at `head` could be a stream map but for branches that pick values: one store,
 /// no calls or other writes, and some branch inside it whose two ways both stay in the loop.
-fn value_branch_loop(f: &Func, head: u32, members: &[bool]) -> bool {
+fn value_branch_loop(f: &Func, head: u32, members: &[bool], fast_sums: bool) -> bool {
     let mut stores = 0;
     let mut inner = false;
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -1976,7 +2011,7 @@ fn value_branch_loop(f: &Func, head: u32, members: &[bool]) -> bool {
             inner |= t != e && t != head && e != head && members.get(t as usize).copied().unwrap_or(false) && members.get(e as usize).copied().unwrap_or(false);
         }
     }
-    stores == 1 && inner
+    inner && (stores == 1 || fast_sums && stores == 0)
 }
 
 /// Folds each value branch of the loop at `head` into its block: a block ending in `branch c`

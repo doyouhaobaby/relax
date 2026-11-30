@@ -936,3 +936,36 @@ fn an_impl_item_assumes_the_header_types_its_trait_signature_names_and_no_more()
         assert!(!has(&e, item, ""), "{item} is fine: {e:?}");
     }
 }
+
+/// A `use` in a body that names what an enclosing rib binds -- a fn or closure
+/// parameter, an earlier `let`, a match arm's binding (`use name;`), a type parameter (`use T::X`)
+/// -- is an error
+/// (rustc_resolve late.rs `future_proof_import`). A pattern that names a constant binds nothing,
+/// and a binding is gone after its rib and not there before its `let`. The feature gates read a
+/// pattern's names only when such a `use` asks.
+#[test]
+fn a_use_naming_a_binding_of_its_ribs_is_refused() {
+    let source = "#![no_std]
+        macro_rules! modules { ($($m:ident)*) => { $(pub mod $m { pub const X: u8 = 0; })* } }
+        modules!(a b c d e f g h T LIMIT);
+        pub const LIMIT: u8 = 1;
+        pub fn parameter(a: u8) { use a; }
+        pub fn earlier_let() { let (_, b) = (0, 1); use b; }
+        pub fn later_let() { use c; let c = 1; }
+        pub fn arm() { match 1u8 { d => { use d; } } }
+        pub fn closure() { let _ = |e: u8| { use e; }; }
+        pub fn ended() { { let f = 1; } if let g = 1 {} use f; }
+        pub fn type_parameter<T>() { use T::X; }
+        pub fn nested_pattern() { let [(_, h @ _)] = [(0, 1)]; use h; }
+        pub fn constant() { match 1u8 { LIMIT => { use LIMIT; } _ => {} } }";
+    let (prog, tcx, user) = load(source);
+    let errors = crate::feature_gate::check_crates(&prog, &tcx, &[user]).remove(0);
+    let refused: Vec<(String, &str)> = errors.iter().filter_map(|e| {
+        let what = e.split("imports cannot refer to ").nth(1)?;
+        let line: usize = e.split(':').nth(1)?.parse().ok()?;
+        let name = source.lines().nth(line - 1)?.split("pub fn ").nth(1)?.split(['(', '<']).next()?;
+        Some((name.to_string(), if what.starts_with("type parameters") { "type" } else { "local" }))
+    }).collect();
+    let want = [("parameter", "local"), ("earlier_let", "local"), ("arm", "local"), ("closure", "local"), ("type_parameter", "type"), ("nested_pattern", "local")];
+    assert_eq!(refused, want.map(|(f, w)| (f.to_string(), w)), "{errors:?}");
+}

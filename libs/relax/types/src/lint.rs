@@ -517,7 +517,7 @@ fn report(prog: &Program, def: DefId, lint: &Lint, spec: Resolved, file: u32, po
 /// the next item (the biggest first balance them), results in item order. A lint pass may run
 /// its crates or items so: the sink takes reports from any thread, and the check's sort orders
 /// them (check_order.rs), never the order they came in.
-pub(crate) fn par_each<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub fn par_each<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let jobs = crate::preload::jobs().min(items.len());
     if jobs < 2 { return items.iter().map(&f).collect(); }
     let next = std::sync::atomic::AtomicUsize::new(0);

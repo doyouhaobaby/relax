@@ -149,10 +149,54 @@ fn fast_min(a: f32, b: f32) -> f32 {
     }
 }
 
+#[relax_api::simd(fast)]
+#[inline(never)]
+fn clamp_f32(src: &[f32], dst: &mut [f32], lo: f32, hi: f32) {
+    for i in 0..src.len() {
+        dst[i] = src[i].clamp(lo, hi);
+    }
+}
+
+#[inline(never)]
+fn strict_clamp(src: &[f32], dst: &mut [f32], lo: f32, hi: f32) {
+    for i in 0..src.len() {
+        dst[i] = src[i].clamp(lo, hi);
+    }
+}
+
+#[relax_api::simd(fast)]
+#[inline(never)]
+fn nested_clamp_sum(src: &[f32], lo: f32, hi: f32) -> f32 {
+    let mut sum = 0.0;
+    for &x in src {
+        sum += if x < lo { lo } else if x > hi { hi } else { x };
+    }
+    sum
+}
+
+const LENGTHS: &[usize] = &[0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 33, 1025, 4097];
+
+#[relax_api::simd(fast)]
+#[inline(never)]
+fn nested_value(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
 fn check_extrema() {
     let a: Vec<_> = (0..4097).map(|i| ((i * 83 + 7) % 997) as f32 - 492.5).collect();
     let d: Vec<_> = a.iter().map(|&x| x as f64).collect();
-    for n in [0, 1, 2, 3, 5, 17, 4097] {
+    let mut out = vec![f32::NAN; a.len() + 1];
+    for &n in LENGTHS {
+        for (lo, hi) in [(-5.5, 3.0), (7.0, -5.5)] {
+            let mut expected = 0.0;
+            for &x in &a[..n] {
+                expected += if x < lo { lo } else if x > hi { hi } else { x };
+            }
+            assert_eq!(nested_clamp_sum(&a[..n], lo, hi), expected);
+        }
+        clamp_f32(&a[..n], &mut out, -5.5, 3.0);
+        assert!(out[..n].iter().zip(&a).all(|(&r, &v)| r.to_bits() == v.clamp(-5.5, 3.0).to_bits()));
+        assert!(out[n].is_nan());
         let (a, d) = (&a[..n], &d[..n]);
         for (low, high) in [(17.25, -3.0), (-900.0, 900.0)] {
             let (mut lo, mut hi) = (low, high);
@@ -172,6 +216,22 @@ fn check_extrema() {
         }
     }
     let nan = f32::from_bits(0x7fc0_0123);
+    let inputs = [nan, -0.0, 0.0, f32::NEG_INFINITY, f32::INFINITY, -1.0, 1.0, nan, -0.0];
+    for (lo, hi) in [(-0.0, 1.0), (1.0, -1.0), (nan, 1.0), (-1.0, nan)] {
+        for &x in &inputs {
+            let expected = if x < lo { lo } else if x > hi { hi } else { x };
+            assert_eq!(nested_value(black_box(x), lo, hi).to_bits(), expected.to_bits());
+        }
+    }
+    for clamp in [strict_clamp, clamp_f32] {
+        for (lo, hi) in [(-0.0, 1.0), (-1.0, 0.0)] {
+            clamp(&inputs, &mut out, lo, hi);
+            for (i, &x) in inputs.iter().enumerate() {
+                let expected = if x < lo { lo } else if x > hi { hi } else { x };
+                assert_eq!(out[i].to_bits(), expected.to_bits());
+            }
+        }
+    }
     for (a, b, want) in [(0.0, -0.0, -0.0), (-0.0, 0.0, 0.0), (nan, 1.0, 1.0), (1.0, nan, nan)] {
         assert_eq!(strict_min(black_box(a), black_box(b)).to_bits(), want.to_bits());
     }
@@ -184,12 +244,12 @@ fn check_extrema() {
 fn check_results() -> u64 {
     check_extrema();
     let mut strict_bits = 0u64;
-    let a: Vec<_> = (0..1025).map(|i| (i % 23 + 1) as f32 / 27.0).collect();
-    let b: Vec<_> = (0..1025).map(|i| (i % 37 + 1) as f32 / 31.0).collect();
+    let a: Vec<_> = (0..4097).map(|i| (i % 23 + 1) as f32 / 27.0).collect();
+    let b: Vec<_> = (0..4097).map(|i| (i % 37 + 1) as f32 / 31.0).collect();
     let x: Vec<_> = a.iter().map(|&x| f64::from(x)).collect();
     let y: Vec<_> = b.iter().map(|&x| f64::from(x)).collect();
     let taps = [0.125, 0.75, -0.2, 0.5, 0.25, 0.4, 0.1, 0.375];
-    for n in [0, 1, 2, 3, 5, 17, 1025] {
+    for &n in LENGTHS {
         let mut d = 0.75f32;
         let mut dd = 0.75f64;
         let mut sq = -0.25;
@@ -240,5 +300,9 @@ fn main() {
 fn strict_and_opted_in_results() {
     check_results();
     let a = [1.0; 17];
+    clamp_f32(&[], &mut [], 1.0, -1.0);
+    for (lo, hi) in [(1.0, -1.0), (f32::NAN, 1.0), (-1.0, f32::NAN)] {
+        assert!(std::panic::catch_unwind(|| clamp_f32(&a, &mut [0.0; 17], lo, hi)).is_err());
+    }
     assert!(std::panic::catch_unwind(|| dot_f32(&a, &a[..16], 17, 0.0)).is_err());
 }

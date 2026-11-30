@@ -168,6 +168,23 @@ fn reduction_requires_independence_and_keeps_the_unfused_simd_fallback() {
             for b in &mut f.blocks {
                 b.pos.resize(b.insts.len(), 0);
             }
+            if fast && !dependent {
+                let mut single = f.clone();
+                single.blocks[1].insts.remove(3); // keep only the sum of squares
+                single.blocks[1].pos.pop();
+                vectorize_reductions(&opts, &mut single);
+                single.verify().unwrap();
+                let updates = |b: &Block| {
+                    b.insts.iter().filter_map(|i| match i {
+                        Inst::VFma(_, _, _, _, acc, _, _, old) if acc == old => Some(*acc),
+                        Inst::VX(VX::FAdd(_, _), acc, old, _) if acc == old => Some(*acc),
+                        _ => None,
+                    }).collect::<std::collections::HashSet<_>>().len()
+                };
+                assert!(single.blocks.iter().enumerate().any(|(j, b)| {
+                    b.term.succs().any(|t| t == j as u32) && updates(b) == 4
+                }), "single reduction needs four independent accumulators");
+            }
             vectorize_reductions(&opts, &mut f);
             f.verify().unwrap();
             let any = |test: fn(&Inst) -> bool| f.blocks.iter().flat_map(|b| &b.insts).any(test);

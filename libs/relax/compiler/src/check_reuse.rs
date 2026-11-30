@@ -981,11 +981,10 @@ impl Reuse {
     pub(crate) fn writes(&self) -> bool { self.write }
 
     /// The late inputs checked crate `c`'s check rests on (`late_of`), with the values this check
-    /// read, sorted.
-    pub(crate) fn late_inputs_of(&self, prog: &Program, c: u32) -> Vec<(String, u8, String, u128)> {
+    /// read, sorted; `late`: every late input it read (`sip::late_inputs`).
+    pub(crate) fn late_inputs_of(&self, prog: &Program, c: u32, late: &[(String, u8, String, u128)]) -> Vec<(String, u8, String, u128)> {
         let Ok(j) = self.checked.binary_search(&c) else { return Vec::new() };
-        let late = crate::sip::late_inputs();
-        let mut v: Vec<_> = self.late_of(prog, j, &late).into_iter().cloned().collect();
+        let mut v: Vec<_> = self.late_of(prog, j, late).into_iter().cloned().collect();
         v.sort_unstable();
         v
     }

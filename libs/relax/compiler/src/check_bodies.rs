@@ -20,6 +20,11 @@
 //!
 //! A replayed body is still parsed and its macros expanded (check.rs): the late inputs it reads,
 //! the names its expansions write and the expansion records the early lints read come from that.
+//!
+//! Keys, decoding and encoding run on the pool: the definition keys are shared (`DefIndex`, each
+//! computed once a check), the bodies decode in slices with a resolver each, and the blobs
+//! encode side by side, each table's indices assigned by one thread in the bodies' order -- the
+//! bytes written do not depend on the thread count.
 //! Verify mode (cache Mode::Verify) checks every body and compares the stored verdicts under each
 //! body's key with its check's facts.
 
@@ -27,7 +32,9 @@ use crate::cache::{def_key_in, def_kind_code};
 use crate::program::{DefId, DefKind, Program, Sym};
 use crate::tcx::Tcx;
 use relax_types::body_facts::{BodyFacts, FactCodec, FactDecodec};
+use relax_types::lint::par_each;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 #[cfg(test)]
 use std::cell::Cell;
 
@@ -44,22 +51,141 @@ struct DefEntry {
     key: u128,
 }
 
-/// The encoder's stable names and deduplication maps, checked by one resolver before use.
-pub(crate) struct FactTable<'a> {
+/// A worker's memo of the keys it computed (cache.rs `def_key_in`): parents and files recur.
+#[derive(Default)]
+struct Memo {
+    keys: HashMap<DefId, u128>,
+    files: HashMap<u32, u128>,
+}
+
+/// The program's definitions by crate, name and kind, with their stable keys: shared by every
+/// table and every worker of a check, so a key is computed once, and only for the names asked.
+pub(crate) struct DefIndex<'a> {
     /// The checked program supplies names and module ownership.
     prog: &'a Program,
     /// Collected types provide the impl identities used by definition keys.
     tcx: &'a Tcx,
-    /// Crate identities in this program's crate order, shared by all body encodings.
+    /// Crate identities in this program's crate order.
     idents: &'a [u128],
-    /// Stable definitions in the order their indices were assigned.
+    /// Identity lookup, independent of the reading program's crate order.
+    crate_ids: HashMap<u128, u32>,
+    /// Every definition by crate: one pass, at the first name asked.
+    crate_defs: OnceLock<Vec<Vec<DefId>>>,
+    /// A crate's name-and-kind buckets, built when its first definition is asked.
+    names: Vec<OnceLock<HashMap<(Sym, u32), Bucket>>>,
+}
+
+/// The definitions of one crate with one name and kind.
+#[derive(Default)]
+struct Bucket {
+    /// In definition order.
+    defs: Vec<DefId>,
+    /// Computed when first asked.
+    keys: OnceLock<Keys>,
+}
+
+/// A bucket's keys.
+struct Keys {
+    /// By position in the bucket's definitions.
+    of: Vec<u128>,
+    /// The definition a key names; None: two of them share it.
+    only: HashMap<u128, Option<DefId>>,
+}
+
+/// Looks definitions up by their stored names, computing keys only for matching candidates.
+impl<'a> DefIndex<'a> {
+    /// `idents` names every crate of the program.
+    pub(crate) fn new(prog: &'a Program, tcx: &'a Tcx, idents: &'a [u128]) -> DefIndex<'a> {
+        DefIndex {
+            prog, tcx, idents,
+            crate_ids: idents.iter().enumerate().map(|(i, &k)| (k, i as u32)).collect(),
+            crate_defs: OnceLock::new(),
+            names: prog.crates.iter().map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    /// The bucket of a name and kind in crate `krate`, its keys computed.
+    fn bucket(&self, krate: u32, name: Sym, kind: u32, memo: &mut Memo) -> Option<(&Bucket, &Keys)> {
+        let names = self.names.get(krate as usize)?.get_or_init(|| {
+            let by_crate = self.crate_defs.get_or_init(|| {
+                let mut by_crate = vec![Vec::new(); self.prog.crates.len()];
+                for (i, def) in self.prog.defs.iter().enumerate() { by_crate[def.krate as usize].push(DefId(i as u32)); }
+                by_crate
+            });
+            let mut names: HashMap<(Sym, u32), Bucket> = HashMap::new();
+            for &d in &by_crate[krate as usize] {
+                let def = self.prog.def(d);
+                names.entry((def.name, def_kind_code(&def.kind))).or_default().defs.push(d);
+            }
+            names
+        });
+        let bucket = names.get(&(name, kind))?;
+        // (the initialiser asks the index nothing, so no cell waits on itself)
+        let keys = bucket.keys.get_or_init(|| {
+            let of: Vec<u128> = bucket.defs.iter().map(|&d| def_key_in(self.prog, self.tcx, self.idents, &mut memo.keys, &mut memo.files, d)).collect();
+            let mut only = HashMap::with_capacity(of.len());
+            for (&key, &d) in of.iter().zip(&bucket.defs) { only.entry(key).and_modify(|x| *x = None).or_insert(Some(d)); }
+            Keys { of, only }
+        });
+        Some((bucket, keys))
+    }
+
+    /// `d`'s stable key (cache.rs `def_key_in`).
+    fn key(&self, d: DefId, memo: &mut Memo) -> u128 {
+        let def = self.prog.def(d);
+        let at = self.bucket(def.krate, def.name, def_kind_code(&def.kind), memo)
+            .and_then(|(b, k)| b.defs.binary_search(&d).ok().map(|i| k.of[i]));
+        at.unwrap_or_else(|| def_key_in(self.prog, self.tcx, self.idents, &mut memo.keys, &mut memo.files, d))
+    }
+
+    /// The stable entry of `d`; None: no definition of this program.
+    fn entry(&self, d: DefId, memo: &mut Memo) -> Option<DefEntry> {
+        if d.0 as usize >= self.prog.defs.len() { return None; }
+        let def = self.prog.def(d);
+        Some(DefEntry {
+            krate: *self.idents.get(def.krate as usize)?,
+            name: self.prog.syms.str(def.name).to_string(),
+            kind: def_kind_code(&def.kind),
+            key: self.key(d, memo),
+        })
+    }
+
+    /// The one definition an entry names (no symbol interned); None: absent or ambiguous.
+    fn resolve(&self, e: &DefEntry, memo: &mut Memo) -> Option<DefId> {
+        let krate = *self.crate_ids.get(&e.krate)?;
+        let name = self.prog.syms.get(&e.name)?;
+        *self.bucket(krate, name, e.kind, memo)?.1.only.get(&e.key)?
+    }
+
+    /// The module a module's own definition owns; a block borrowing another module's def: None.
+    fn module_of(&self, d: DefId) -> Option<u32> {
+        let def = self.prog.def(d);
+        if def.kind != DefKind::Mod { return None; }
+        (self.prog.mods.get(def.sub as usize)?.def == d).then_some(def.sub)
+    }
+}
+
+/// A blob's stable table.
+#[derive(Clone, Default)]
+struct Table {
+    /// Stored definition names and keys in table order.
     defs: Vec<DefEntry>,
-    /// Module definitions by table index, so load-local module numbers are never written.
+    /// Module definitions by definition index, so load-local module numbers are never written.
     modules: Vec<u32>,
-    /// Crate identities in the order their indices were assigned.
+    /// Crate identities in table order.
     crates: Vec<u128>,
-    /// Symbol text in the order its indices were assigned.
+    /// Symbol text in table order.
     syms: Vec<String>,
+}
+
+/// Builds a single table for a blob so its bodies share stable names.
+pub(crate) struct FactTable<'i, 'a> {
+    /// The definitions' keys, shared with every other table.
+    index: &'i DefIndex<'a>,
+    /// The entries in the order their indices were assigned.
+    table: Table,
+    /// This table's key memo.
+    memo: Memo,
     /// Definition indices or failed stable names, so a failure is not recomputed per reference.
     def_indices: HashMap<DefId, Option<u32>>,
     /// Module indices or failed ownership checks, including block modules.
@@ -73,80 +199,59 @@ pub(crate) struct FactTable<'a> {
     def_at: HashMap<(u128, String, u32, u128), u32>,
     /// A stored table's modules by their definition's index (`extend`).
     module_at: HashMap<u32, u32>,
-    /// A resolver fed each new entry, proving that it names exactly the encoder's value.
-    resolver: FactResolver<'a>,
 }
 
-/// Builds a single table for a check so bodies share stable names and resolution work.
-impl<'a> FactTable<'a> {
-    /// Starts empty while preparing the resolver's crate lookup and one definition bucketing pass.
-    pub(crate) fn new(prog: &'a Program, tcx: &'a Tcx, idents: &'a [u128]) -> FactTable<'a> {
+/// Assigns indices in the order the bodies name their values.
+impl<'i, 'a> FactTable<'i, 'a> {
+    /// Starts empty.
+    pub(crate) fn new(index: &'i DefIndex<'a>) -> FactTable<'i, 'a> {
         FactTable {
-            prog, tcx, idents,
-            defs: Vec::new(), modules: Vec::new(), crates: Vec::new(), syms: Vec::new(),
+            index, table: Table::default(), memo: Memo::default(),
             def_indices: HashMap::new(), module_indices: HashMap::new(),
             crate_indices: HashMap::new(), sym_indices: HashMap::new(),
             def_at: HashMap::new(), module_at: HashMap::new(),
-            resolver: FactResolver::new(prog, tcx, idents),
         }
     }
 
-    /// The table of a stored blob (`resolver`), its entries kept at their indices (the facts of
+    /// The table of a stored blob (`stored`), its entries kept at their indices (the facts of
     /// the bodies replayed from it name them) and new ones added after them; an entry already
     /// there is used again when it resolves to the value named.
-    pub(crate) fn extend(resolver: FactResolver<'a>) -> FactTable<'a> {
-        let def_at = resolver.defs.iter().enumerate().rev().map(|(i, e)| ((e.krate, e.name.clone(), e.kind, e.key), i as u32)).collect();
-        let module_at = resolver.modules.iter().enumerate().rev().map(|(i, &d)| (d, i as u32)).collect();
-        let crate_indices = resolver.crates.iter().enumerate().rev().map(|(i, &k)| (k, i as u32)).collect();
-        let sym_indices = resolver.syms.iter().enumerate().rev().map(|(i, s)| (s.clone(), i as u32)).collect();
-        FactTable {
-            prog: resolver.prog, tcx: resolver.tcx, idents: resolver.idents,
-            defs: resolver.defs.clone(), modules: resolver.modules.clone(), crates: resolver.crates.clone(), syms: resolver.syms.clone(),
-            def_indices: HashMap::new(), module_indices: HashMap::new(), crate_indices, sym_indices, def_at, module_at, resolver,
-        }
+    pub(crate) fn extend(stored: &FactResolver<'i, 'a>) -> FactTable<'i, 'a> {
+        let table = Table::clone(&stored.table);
+        let mut t = FactTable::new(stored.index);
+        t.def_at = table.defs.iter().enumerate().rev().map(|(i, e)| ((e.krate, e.name.clone(), e.kind, e.key), i as u32)).collect();
+        t.module_at = table.modules.iter().enumerate().rev().map(|(i, &d)| (d, i as u32)).collect();
+        t.crate_indices = table.crates.iter().enumerate().rev().map(|(i, &k)| (k, i as u32)).collect();
+        t.sym_indices = table.syms.iter().enumerate().rev().map(|(i, s)| (s.clone(), i as u32)).collect();
+        t.table = table;
+        t
     }
 
     /// Writes the stable table in index order so a new resolver needs no encoder-side state.
     pub(crate) fn write(&self, out: &mut Vec<u8>) {
         let mut w = W(out);
-        w.u32(self.defs.len() as u32);
-        for e in &self.defs { w.u128(e.krate); w.str(&e.name); w.u32(e.kind); w.u128(e.key); }
-        w.u32(self.modules.len() as u32);
-        for &m in &self.modules { w.u32(m); }
-        w.u32(self.crates.len() as u32);
-        for &k in &self.crates { w.u128(k); }
-        w.u32(self.syms.len() as u32);
-        for s in &self.syms { w.str(s); }
+        w.u32(self.table.defs.len() as u32);
+        for e in &self.table.defs { w.u128(e.krate); w.str(&e.name); w.u32(e.kind); w.u128(e.key); }
+        w.u32(self.table.modules.len() as u32);
+        for &m in &self.table.modules { w.u32(m); }
+        w.u32(self.table.crates.len() as u32);
+        for &k in &self.table.crates { w.u128(k); }
+        w.u32(self.table.syms.len() as u32);
+        for s in &self.table.syms { w.str(s); }
     }
 }
 
 /// Rejects definitions and modules whose stable names cannot find the original value uniquely.
-impl FactCodec for FactTable<'_> {
-    /// Adds a definition only when the resolver finds exactly this DefId, remembering failures too.
+impl FactCodec for FactTable<'_, '_> {
+    /// Adds a definition only when its name finds exactly this DefId, remembering failures too.
     fn def(&mut self, d: DefId) -> Option<u32> {
         if let Some(&got) = self.def_indices.get(&d) { return got; }
         let got = (|| {
-            if d.0 as usize >= self.prog.defs.len() { return None; }
-            let def = self.prog.def(d);
-            let e = DefEntry {
-                krate: *self.idents.get(def.krate as usize)?,
-                name: self.prog.syms.str(def.name).to_string(),
-                kind: def_kind_code(&def.kind),
-                // (the resolver's memos: its candidate keys for this entry include this one)
-                key: def_key_in(self.prog, self.tcx, self.idents, &mut self.resolver.memo, &mut self.resolver.files, d),
-            };
-            if let Some(&i) = self.def_at.get(&(e.krate, e.name.clone(), e.kind, e.key)) {
-                if self.resolver.def(i) == Some(d) { return Some(i); }
-            }
-            let i = u32::try_from(self.defs.len()).ok()?;
-            self.resolver.defs.push(e.clone());
-            self.resolver.resolved_defs.push(None);
-            if self.resolver.def(i) != Some(d) {
-                self.resolver.defs.pop();
-                self.resolver.resolved_defs.pop();
-                return None;
-            }
-            self.defs.push(e);
+            let e = self.index.entry(d, &mut self.memo)?;
+            if self.index.resolve(&e, &mut self.memo) != Some(d) { return None; }
+            if let Some(&i) = self.def_at.get(&(e.krate, e.name.clone(), e.kind, e.key)) { return Some(i); }
+            let i = u32::try_from(self.table.defs.len()).ok()?;
+            self.table.defs.push(e);
             Some(i)
         })();
         self.def_indices.insert(d, got);
@@ -157,20 +262,12 @@ impl FactCodec for FactTable<'_> {
     fn module(&mut self, m: u32) -> Option<u32> {
         if let Some(&got) = self.module_indices.get(&m) { return got; }
         let got = (|| {
-            let def = self.prog.mods.get(m as usize)?.def;
-            let def = self.def(def)?;
-            if let Some(&i) = self.module_at.get(&def) {
-                if self.resolver.module(i) == Some(m) { return Some(i); }
-            }
-            let i = u32::try_from(self.modules.len()).ok()?;
-            self.resolver.modules.push(def);
-            self.resolver.resolved_modules.push(None);
-            if self.resolver.module(i) != Some(m) {
-                self.resolver.modules.pop();
-                self.resolver.resolved_modules.pop();
-                return None;
-            }
-            self.modules.push(def);
+            let d = self.index.prog.mods.get(m as usize)?.def;
+            let def = self.def(d)?;
+            if self.index.module_of(d) != Some(m) { return None; }
+            if let Some(&i) = self.module_at.get(&def) { return Some(i); }
+            let i = u32::try_from(self.table.modules.len()).ok()?;
+            self.table.modules.push(def);
             Some(i)
         })();
         self.module_indices.insert(m, got);
@@ -179,168 +276,180 @@ impl FactCodec for FactTable<'_> {
 
     /// Deduplicates crate identities so a later load can assign different crate numbers.
     fn krate(&mut self, k: u32) -> Option<u32> {
-        let ident = *self.idents.get(k as usize)?;
+        let ident = *self.index.idents.get(k as usize)?;
         if let Some(&i) = self.crate_indices.get(&ident) { return Some(i); }
-        let i = u32::try_from(self.crates.len()).ok()?;
-        self.crates.push(ident);
-        self.resolver.crates.push(ident);
-        self.resolver.resolved_crates.push(None);
+        let i = u32::try_from(self.table.crates.len()).ok()?;
+        self.table.crates.push(ident);
         self.crate_indices.insert(ident, i);
         Some(i)
     }
 
     /// Deduplicates symbol text so no interner indices enter stored facts.
     fn sym(&mut self, s: Sym) -> Option<u32> {
-        let name = self.prog.syms.str(s);
+        let name = self.index.prog.syms.str(s);
         if let Some(&i) = self.sym_indices.get(name) { return Some(i); }
-        let i = u32::try_from(self.syms.len()).ok()?;
-        self.syms.push(name.to_string());
-        self.resolver.syms.push(name.to_string());
-        self.resolver.resolved_syms.push(None);
+        let i = u32::try_from(self.table.syms.len()).ok()?;
+        self.table.syms.push(name.to_string());
         self.sym_indices.insert(name.to_string(), i);
         Some(i)
     }
 }
 
-/// A table in the reading program, resolving only requested entries and memoizing misses too.
-pub(crate) struct FactResolver<'a> {
-    /// The reading program supplies the current DefIds, modules and symbols.
-    prog: &'a Program,
-    /// Collected impl types participate in stable definition keys.
-    tcx: &'a Tcx,
-    /// Current crate identities let candidate keys use the same root as stored keys.
-    idents: &'a [u128],
-    /// Definition keys shared by all candidates and entries resolved in this table.
-    memo: HashMap<DefId, u128>,
-    /// File keys shared by candidate key computations.
-    files: HashMap<u32, u128>,
-    /// Stored definition names and keys in table order.
-    defs: Vec<DefEntry>,
-    /// Stored module-definition indices in table order.
-    modules: Vec<u32>,
-    /// Stored crate identities in table order.
-    crates: Vec<u128>,
-    /// Stored symbol text in table order.
-    syms: Vec<String>,
-    /// Identity lookup built once, independent of the reading program's crate order.
-    crate_ids: HashMap<u128, u32>,
-    /// One pass buckets every definition by crate without computing any stable keys.
-    crate_defs: Vec<Vec<DefId>>,
-    /// A crate's name-and-kind buckets, built only when its first definition is requested.
-    candidates: Vec<Option<HashMap<(Sym, u32), Vec<DefId>>>>,
-    /// None means unqueried; Some(None) keeps an absent or ambiguous definition from being retried.
-    resolved_defs: Vec<Option<Option<DefId>>>,
-    /// Cached current module numbers, including failed module-definition checks.
-    resolved_modules: Vec<Option<Option<u32>>>,
-    /// Cached current crate numbers, including identities absent from this program.
-    resolved_crates: Vec<Option<Option<u32>>>,
-    /// Cached existing symbols, including names absent from this program's interner.
-    resolved_syms: Vec<Option<Option<Sym>>>,
+/// Computes the keys an encoding will ask, naming nothing: run over slices of the bodies on the
+/// pool, it leaves the one thread that assigns a table's indices only look-ups.
+struct WarmKeys<'i, 'a> {
+    index: &'i DefIndex<'a>,
+    memo: Memo,
+    seen: HashSet<DefId>,
 }
 
-/// Reconstructs table state without carrying any memo from the encoding program.
-impl<'a> FactResolver<'a> {
-    /// Prepares crate lookup and definition buckets once, leaving stable keys and name indices lazy.
-    fn new(prog: &'a Program, tcx: &'a Tcx, idents: &'a [u128]) -> FactResolver<'a> {
-        let mut crate_defs = vec![Vec::new(); prog.crates.len()];
-        for (i, def) in prog.defs.iter().enumerate() { crate_defs[def.krate as usize].push(DefId(i as u32)); }
-        FactResolver {
-            prog, tcx, idents, memo: HashMap::new(), files: HashMap::new(),
-            defs: Vec::new(), modules: Vec::new(), crates: Vec::new(), syms: Vec::new(),
-            crate_ids: idents.iter().enumerate().map(|(i, &k)| (k, i as u32)).collect(),
-            crate_defs, candidates: vec![None; prog.crates.len()],
-            resolved_defs: Vec::new(), resolved_modules: Vec::new(),
-            resolved_crates: Vec::new(), resolved_syms: Vec::new(),
-        }
+/// Answers every name so that a body is walked to its end.
+impl FactCodec for WarmKeys<'_, '_> {
+    fn def(&mut self, d: DefId) -> Option<u32> {
+        if (d.0 as usize) < self.index.prog.defs.len() && self.seen.insert(d) { self.index.key(d, &mut self.memo); }
+        Some(0)
     }
+    fn module(&mut self, m: u32) -> Option<u32> {
+        if let Some(module) = self.index.prog.mods.get(m as usize) { self.def(module.def); }
+        Some(0)
+    }
+    fn krate(&mut self, _: u32) -> Option<u32> { Some(0) }
+    fn sym(&mut self, _: Sym) -> Option<u32> { Some(0) }
+}
 
+/// A table in the reading program, resolving only requested entries and memoizing misses too.
+pub(crate) struct FactResolver<'i, 'a> {
+    /// The reading program's definitions by stable name.
+    index: &'i DefIndex<'a>,
+    /// The stored table, shared by the resolvers of its blob (`fork`).
+    table: Arc<Table>,
+    /// This resolver's key memo.
+    memo: Memo,
+    /// Queried definitions; None keeps an absent or ambiguous one from being retried.
+    resolved_defs: HashMap<u32, Option<DefId>>,
+    /// Queried symbols, including names absent from this program's interner.
+    resolved_syms: HashMap<u32, Option<Sym>>,
+}
+
+/// Reconstructs table state without carrying anything from the encoding program's tables.
+impl<'i, 'a> FactResolver<'i, 'a> {
     /// Reads one table prefix, leaving body bytes to their own codec and rejecting malformed entries.
-    pub(crate) fn read(prog: &'a Program, tcx: &'a Tcx, idents: &'a [u128], bytes: &mut &[u8]) -> Option<FactResolver<'a>> {
-        if idents.len() != prog.crates.len() { return None; }
+    pub(crate) fn read(index: &'i DefIndex<'a>, bytes: &mut &[u8]) -> Option<FactResolver<'i, 'a>> {
+        if index.idents.len() != index.prog.crates.len() { return None; }
         let mut r = R(*bytes);
-        let mut resolver = FactResolver::new(prog, tcx, idents);
+        let mut table = Table::default();
         for _ in 0..r.u32()? {
-            resolver.defs.push(DefEntry { krate: r.u128()?, name: r.str()?, kind: r.u32()?, key: r.u128()? });
+            table.defs.push(DefEntry { krate: r.u128()?, name: r.str()?, kind: r.u32()?, key: r.u128()? });
         }
         for _ in 0..r.u32()? {
             let def = r.u32()?;
-            if def as usize >= resolver.defs.len() { return None; }
-            resolver.modules.push(def);
+            if def as usize >= table.defs.len() { return None; }
+            table.modules.push(def);
         }
-        for _ in 0..r.u32()? { resolver.crates.push(r.u128()?); }
-        for _ in 0..r.u32()? { resolver.syms.push(r.str()?); }
-        resolver.resolved_defs.resize(resolver.defs.len(), None);
-        resolver.resolved_modules.resize(resolver.modules.len(), None);
-        resolver.resolved_crates.resize(resolver.crates.len(), None);
-        resolver.resolved_syms.resize(resolver.syms.len(), None);
+        for _ in 0..r.u32()? { table.crates.push(r.u128()?); }
+        for _ in 0..r.u32()? { table.syms.push(r.str()?); }
         *bytes = r.0;
-        Some(resolver)
+        Some(FactResolver { index, table: Arc::new(table), memo: Memo::default(), resolved_defs: HashMap::new(), resolved_syms: HashMap::new() })
+    }
+
+    /// A resolver of the same table for another worker.
+    fn fork(&self) -> FactResolver<'i, 'a> {
+        FactResolver { index: self.index, table: self.table.clone(), memo: Memo::default(), resolved_defs: HashMap::new(), resolved_syms: HashMap::new() }
     }
 }
 
 /// Maps stored indices to current values without interning names or accepting ambiguous keys.
-impl FactDecodec for FactResolver<'_> {
+impl FactDecodec for FactResolver<'_, '_> {
     /// Computes keys only for matching name-and-kind candidates and requires exactly one match.
     fn def(&mut self, i: u32) -> Option<DefId> {
-        let i = i as usize;
-        if let Some(got) = *self.resolved_defs.get(i)? { return got; }
-        let got = (|| {
-            let entry = &self.defs[i];
-            let krate = *self.crate_ids.get(&entry.krate)? as usize;
-            let name = self.prog.syms.get(&entry.name)?;
-            if self.candidates[krate].is_none() {
-                let mut by_name: HashMap<(Sym, u32), Vec<DefId>> = HashMap::new();
-                for &d in &self.crate_defs[krate] {
-                    let def = self.prog.def(d);
-                    by_name.entry((def.name, def_kind_code(&def.kind))).or_default().push(d);
-                }
-                self.candidates[krate] = Some(by_name);
-            }
-            let candidates = self.candidates[krate].as_ref()?.get(&(name, entry.kind))?;
-            let mut found = None;
-            for &d in candidates {
-                if def_key_in(self.prog, self.tcx, self.idents, &mut self.memo, &mut self.files, d) == entry.key {
-                    if found.is_some() { return None; }
-                    found = Some(d);
-                }
-            }
-            found
-        })();
-        self.resolved_defs[i] = Some(got);
+        if let Some(&got) = self.resolved_defs.get(&i) { return got; }
+        let got = self.index.resolve(self.table.defs.get(i as usize)?, &mut self.memo);
+        self.resolved_defs.insert(i, got);
         got
     }
 
     /// Uses a module definition's documented sub index and verifies that it owns that module.
     fn module(&mut self, i: u32) -> Option<u32> {
-        let i = i as usize;
-        if let Some(got) = *self.resolved_modules.get(i)? { return got; }
-        let got = (|| {
-            let d = self.def(self.modules[i])?;
-            let def = self.prog.def(d);
-            if def.kind != DefKind::Mod { return None; }
-            (self.prog.mods.get(def.sub as usize)?.def == d).then_some(def.sub)
-        })();
-        self.resolved_modules[i] = Some(got);
-        got
+        let def = *self.table.modules.get(i as usize)?;
+        let d = self.def(def)?;
+        self.index.module_of(d)
     }
 
-    /// Resolves a crate identity once so reordered loads do not change the fact's meaning.
+    /// Resolves a crate identity so reordered loads do not change the fact's meaning.
     fn krate(&mut self, i: u32) -> Option<u32> {
-        let i = i as usize;
-        if let Some(got) = *self.resolved_crates.get(i)? { return got; }
-        let got = self.crate_ids.get(&self.crates[i]).copied();
-        self.resolved_crates[i] = Some(got);
-        got
+        self.index.crate_ids.get(self.table.crates.get(i as usize)?).copied()
     }
 
     /// Finds existing symbol text without mutating the reading program's symbol table.
     fn sym(&mut self, i: u32) -> Option<Sym> {
-        let i = i as usize;
-        if let Some(got) = *self.resolved_syms.get(i)? { return got; }
-        let got = self.prog.syms.get(&self.syms[i]);
-        self.resolved_syms[i] = Some(got);
+        if let Some(&got) = self.resolved_syms.get(&i) { return got; }
+        let got = self.index.prog.syms.get(self.table.syms.get(i as usize)?);
+        self.resolved_syms.insert(i, got);
         got
     }
+}
+
+/// `items` in the slices the pool's workers take: a few each, so an unevenly costly one does not
+/// leave the others idle.
+fn slices<T>(items: &[T]) -> std::slice::Chunks<'_, T> {
+    items.chunks(items.len().div_ceil(crate::preload::jobs() * 4).max(1))
+}
+
+/// A body to decode: its blob (an index into the resolvers), the owner and the stored bytes.
+type Stored<'r> = (usize, DefId, &'r [u8]);
+
+/// Each stored body's facts, in `bodies`' order, decoded in slices on the pool (None: a name
+/// this program does not have). A blob's bodies are adjacent.
+fn decode_bodies(tables: &[Option<FactResolver>], bodies: &[Stored]) -> Vec<(DefId, Option<BodyFacts>)> {
+    let tasks: Vec<&[Stored]> = slices(bodies).collect();
+    par_each(&tasks, |task| {
+        let mut resolver: Option<(usize, FactResolver)> = None;
+        task.iter().map(|&(bi, d, bytes)| {
+            if resolver.as_ref().is_none_or(|r| r.0 != bi) { resolver = tables[bi].as_ref().map(|t| (bi, t.fork())); }
+            (d, resolver.as_mut().and_then(|r| BodyFacts::decode(bytes, &mut r.1)))
+        }).collect::<Vec<_>>()
+    }).into_iter().flatten().collect()
+}
+
+/// One blob to encode: the stored table it extends, if any, and the facts to add.
+struct Encode<'r, 'i, 'a> {
+    extends: Option<FactResolver<'i, 'a>>,
+    facts: &'r [(DefId, BodyFacts)],
+}
+
+/// One blob encoded: its table, and each body that has a stable encoding.
+struct Encoded<'i, 'a> {
+    table: FactTable<'i, 'a>,
+    bodies: Vec<(DefId, Vec<u8>)>,
+}
+
+/// Encodes the blobs on the pool, the keys first (`WarmKeys`, in slices across all of them),
+/// then each blob's table by one thread in its bodies' order.
+fn encode_blobs<'i, 'a>(index: &'i DefIndex<'a>, blobs: &[Encode<'_, 'i, 'a>]) -> Vec<Encoded<'i, 'a>> {
+    let warm: Vec<&[(DefId, BodyFacts)]> = blobs.iter().flat_map(|b| slices(b.facts)).collect();
+    par_each(&warm, |facts| {
+        let mut keys = WarmKeys { index, memo: Memo::default(), seen: HashSet::new() };
+        let mut scratch = Vec::new();
+        for (_, f) in facts.iter() {
+            scratch.clear();
+            f.encode(&mut keys, &mut scratch);
+        }
+    });
+    // (the biggest first: the pool's workers end together)
+    let mut order: Vec<usize> = (0..blobs.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(blobs[i].facts.len()), i));
+    let mut out: Vec<(usize, Encoded)> = order.iter().copied().zip(par_each(&order, |&i| {
+        let blob = &blobs[i];
+        let mut table = blob.extends.as_ref().map_or_else(|| FactTable::new(index), FactTable::extend);
+        let mut bodies = Vec::new();
+        for (d, f) in blob.facts {
+            let mut bytes = Vec::new();
+            if f.encode(&mut table, &mut bytes) { bodies.push((*d, bytes)); }
+        }
+        Encoded { table, bodies }
+    })).collect();
+    out.sort_by_key(|x| x.0);
+    out.into_iter().map(|x| x.1).collect()
 }
 
 /// The blob format's version: a blob of another is no blob of this check's (it is in the key).
@@ -420,24 +529,33 @@ impl Bodies {
             b.blobs.push(Blob { krate: c, key, raw: Vec::new(), table: (0, 0), entries: HashMap::new() });
         }
         let idents = reuse.idents().to_vec();
-        let (mut memo, mut files) = (HashMap::new(), HashMap::new());
-        // (owner, blob, owner key, body key)
-        let mut keyed: Vec<(DefId, usize, u128, u128)> = Vec::new();
+        let index = DefIndex::new(prog, tcx, &idents);
+        // (owner, blob, its file and that file's digest)
+        let mut owned = Vec::new();
         for (owner, _) in fns {
             if owner.kind != crate::borrowck::body::BodyKind::Function { continue; }
             let d = owner.owner;
             let def = prog.def(d);
             let Some(bi) = slot.get(def.krate as usize).copied().flatten() else { continue };
             let (Some(pf), Some(dg)) = (prog.files.get(def.file as usize), reuse.digest(def.file as usize)) else { continue };
-            let Some(text) = crate::cache::owner_body_hash(pf, dg, def.item) else { continue };
-            let owner_key = def_key_in(prog, tcx, &idents, &mut memo, &mut files, d);
-            let mut h = crate::sip::Sip128::new();
-            h.str("relax-check-body");
-            h.u128(b.blobs[bi].key);
-            h.u128(owner_key);
-            h.u128(text);
-            keyed.push((d, bi, owner_key, h.finish128()));
+            owned.push((d, bi, pf, dg.clone()));
         }
+        let blobs = &b.blobs;
+        let tasks: Vec<_> = slices(&owned).collect();
+        // (owner, blob, owner key, body key)
+        let keyed: Vec<(DefId, usize, u128, u128)> = par_each(&tasks, |task| {
+            let mut memo = Memo::default();
+            task.iter().filter_map(|(d, bi, pf, dg)| {
+                let text = crate::cache::owner_body_hash(pf, dg, prog.def(*d).item)?;
+                let owner_key = index.key(*d, &mut memo);
+                let mut h = crate::sip::Sip128::new();
+                h.str("relax-check-body");
+                h.u128(blobs[*bi].key);
+                h.u128(owner_key);
+                h.u128(text);
+                Some((*d, *bi, owner_key, h.finish128()))
+            }).collect::<Vec<_>>()
+        }).into_iter().flatten().collect();
         // two owners of one stable identity: neither is stored (a verdict names no other's facts)
         let mut seen: HashMap<(usize, u128), usize> = HashMap::new();
         for k in &keyed { *seen.entry((k.1, k.2)).or_default() += 1; }
@@ -462,21 +580,23 @@ impl Bodies {
         // the owners whose verdicts stand: decoded with their blob's table
         let mut by_blob: Vec<Vec<(DefId, u128)>> = vec![Vec::new(); b.blobs.len()];
         for (&d, &(bi, key)) in &b.owners { if b.blobs[bi].entries.contains_key(&key) { by_blob[bi].push((d, key)); } }
-        let mut replay = Vec::new();
-        for (blob, mut want) in b.blobs.iter().zip(by_blob) {
-            if want.is_empty() { continue; }
-            want.sort_unstable();
+        let mut tables = Vec::new();
+        let mut stored: Vec<Stored> = Vec::new();
+        for (bi, (blob, mut want)) in b.blobs.iter().zip(by_blob).enumerate() {
             let mut table = &blob.raw[blob.table.0..blob.table.1];
-            let Some(mut resolver) = FactResolver::read(prog, tcx, &idents, &mut table) else { continue };
-            for (d, key) in want {
-                let (lo, hi) = blob.entries[&key];
-                let Some(facts) = BodyFacts::decode(&blob.raw[lo..hi], &mut resolver) else { continue };
-                if b.verify { b.expected.insert(d, facts); continue; }
-                #[cfg(test)]
-                let facts = test_dropped_uses(prog, d, facts);
-                b.replayed.insert(d);
-                replay.push((d, facts));
-            }
+            tables.push(if want.is_empty() { None } else { FactResolver::read(&index, &mut table) });
+            if tables[bi].is_none() { continue; }
+            want.sort_unstable();
+            stored.extend(want.into_iter().map(|(d, key)| { let (lo, hi) = blob.entries[&key]; (bi, d, &blob.raw[lo..hi]) }));
+        }
+        let mut replay = Vec::new();
+        for (d, facts) in decode_bodies(&tables, &stored) {
+            let Some(facts) = facts else { continue };
+            if b.verify { b.expected.insert(d, facts); continue; }
+            #[cfg(test)]
+            let facts = test_dropped_uses(prog, d, facts);
+            b.replayed.insert(d);
+            replay.push((d, facts));
         }
         b.stats.replayed = b.replayed.len();
         b.stats.open = t0.elapsed();
@@ -495,6 +615,7 @@ impl Bodies {
         let mut out = Vec::new();
         let none = BodyFacts::default();
         let mut by_blob: HashMap<usize, Vec<DefId>> = HashMap::new();
+        let index = DefIndex::new(prog, tcx, idents);
         for &d in again {
             if self.replayed.remove(&d) { by_blob.entry(self.owners[&d].0).or_default().push(d); }
         }
@@ -502,7 +623,7 @@ impl Bodies {
             ds.sort_unstable();
             let blob = &self.blobs[bi];
             let mut table = &blob.raw[blob.table.0..blob.table.1];
-            let mut resolver = FactResolver::read(prog, tcx, idents, &mut table);
+            let mut resolver = FactResolver::read(&index, &mut table);
             for d in ds {
                 self.stats.rechecked += 1;
                 let (lo, hi) = blob.entries[&self.owners[&d].1];
@@ -539,12 +660,16 @@ impl Bodies {
         owners.sort_unstable();
         let none = BodyFacts::default();
         let checked = &self.checked;
-        for d in owners {
-            let failed = unclean.contains(&d);
-            let stored = if failed { None } else {
+        let tasks: Vec<&[DefId]> = slices(&owners).collect();
+        let found: Vec<(DefId, Option<BodyFacts>)> = par_each(&tasks, |task| task.iter().map(|&d| {
+            let stored = if unclean.contains(&d) { None } else {
                 let f = facts.binary_search_by_key(&d, |x| x.0).map_or(&none, |i| &facts[i].1);
                 f.stored(prog, prog.def(d).krate).map(|mut f| { f.retain_uses(prog, |c| checked[c as usize]); f.canonical() })
             };
+            (d, stored)
+        }).collect::<Vec<_>>()).into_iter().flatten().collect();
+        for (d, stored) in found {
+            let failed = unclean.contains(&d);
             if let Some(expected) = self.expected.remove(&d) {
                 self.stats.verified += 1;
                 let why = match &stored {
@@ -576,6 +701,8 @@ impl Bodies {
         let mut replayed: Vec<Vec<u128>> = vec![Vec::new(); self.blobs.len()];
         for d in &self.replayed { let (bi, key) = self.owners[d]; replayed[bi].push(key); }
         let (mut new, mut keep) = (Vec::new(), Vec::new());
+        let index = DefIndex::new(prog, tcx, &idents);
+        let (mut which, mut jobs) = (Vec::new(), Vec::new());
         for (bi, blob) in self.blobs.iter().enumerate() {
             if fresh[bi].is_empty() {
                 if !blob.raw.is_empty() { keep.push((blob.key, blob.raw.clone())); }
@@ -583,23 +710,23 @@ impl Bodies {
             }
             // the stored table, extended, while its bodies are replayed (their facts name its
             // indices: carried only with it); else a new one
-            let extended = if replayed[bi].is_empty() { None } else {
+            let extends = if replayed[bi].is_empty() { None } else {
                 let mut t = &blob.raw[blob.table.0..blob.table.1];
-                FactResolver::read(prog, tcx, &idents, &mut t).map(FactTable::extend)
+                FactResolver::read(&index, &mut t)
             };
-            let carried: &[u128] = if extended.is_some() { &replayed[bi] } else { &[] };
-            let mut table = extended.unwrap_or_else(|| FactTable::new(prog, tcx, &idents));
-            let mut encoded: Vec<(u128, Vec<u8>)> = Vec::new();
-            for (d, f) in &fresh[bi] {
-                let mut bytes = Vec::new();
-                if f.encode(&mut table, &mut bytes) { encoded.push((self.owners[d].1, bytes)); }
-            }
-            self.stats.stored += encoded.len();
+            which.push(bi);
+            jobs.push(Encode { extends, facts: &fresh[bi] });
+        }
+        let late = crate::sip::late_inputs();
+        for ((&bi, job), encoded) in which.iter().zip(&jobs).zip(encode_blobs(&index, &jobs)) {
+            let blob = &self.blobs[bi];
+            let carried: &[u128] = if job.extends.is_some() { &replayed[bi] } else { &[] };
+            self.stats.stored += encoded.bodies.len();
             let mut entries: Vec<(u128, &[u8])> = carried.iter().map(|key| { let (lo, hi) = blob.entries[key]; (*key, &blob.raw[lo..hi]) }).collect();
-            entries.extend(encoded.iter().map(|(k, v)| (*k, v.as_slice())));
+            entries.extend(encoded.bodies.iter().map(|(d, v)| (self.owners[d].1, v.as_slice())));
             entries.sort_unstable_by_key(|e| e.0);
             entries.dedup_by_key(|e| e.0);
-            new.push((blob.key, write_blob(reuse.stow_late(reuse.late_inputs_of(prog, blob.krate)), &table, &entries)));
+            new.push((blob.key, write_blob(reuse.stow_late(reuse.late_inputs_of(prog, blob.krate, &late)), &encoded.table, &entries)));
         }
         reuse.put_bodies(new, keep);
         self.stats.store = t0.elapsed();
@@ -620,7 +747,7 @@ fn test_dropped_uses(prog: &Program, d: DefId, mut facts: BodyFacts) -> BodyFact
 /// A blob: the version, the worktree it is bound to and the late inputs (crate, kind, name, value)
 /// as check_reuse.rs stores them (`Reuse::stow_late`: tree 0, worktree-free), the table (its
 /// length first), the bodies by key (key, length, facts).
-fn write_blob((tree, late): (u128, Vec<(String, u8, String, u128)>), table: &FactTable, entries: &[(u128, &[u8])]) -> Vec<u8> {
+fn write_blob((tree, late): (u128, Vec<(String, u8, String, u128)>), table: &FactTable<'_, '_>, entries: &[(u128, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut tb = Vec::new();
     table.write(&mut tb);
@@ -715,10 +842,11 @@ thread_local! {
 /// Proves stored facts keep their meaning with a fresh resolver, before publishing the original facts.
 #[cfg(test)]
 pub(crate) fn assert_round_trip(prog: &Program, tcx: &Tcx, own_all: &[bool], facts: &[(DefId, relax_types::body_facts::BodyFacts)]) {
-    use relax_types::body_facts::BodyFacts;
     let idents: Vec<_> = (0..prog.crates.len()).map(|k| crate::check_reuse::ident(prog, k as u32)).collect();
-    let mut table = FactTable::new(prog, tcx, &idents);
+    let index = DefIndex::new(prog, tcx, &idents);
+    let mut table = FactTable::new(&index);
     let mut encoded = Vec::new();
+    let mut storable = Vec::new();
     let mut failed = 0;
     for (owner, facts) in facts {
         let krate = prog.def(*owner).krate;
@@ -728,17 +856,37 @@ pub(crate) fn assert_round_trip(prog: &Program, tcx: &Tcx, own_all: &[bool], fac
             continue;
         };
         let mut bytes = Vec::new();
-        if stored.encode(&mut table, &mut bytes) { encoded.push((*owner, stored, bytes)); } else { failed += 1; }
+        if stored.encode(&mut table, &mut bytes) { encoded.push((*owner, bytes)); storable.push((*owner, stored)); } else { failed += 1; }
     }
     let mut bytes = Vec::new();
     table.write(&mut bytes);
-    let mut bytes = bytes.as_slice();
-    let mut resolver = FactResolver::read(prog, tcx, &idents, &mut bytes).expect("body-fact table did not decode");
-    assert!(bytes.is_empty(), "body-fact table left trailing bytes");
-    for (owner, stored, bytes) in &encoded {
-        let decoded = BodyFacts::decode(bytes, &mut resolver)
-            .unwrap_or_else(|| panic!("body facts did not decode: {}", prog.def_path(*owner)));
-        assert!(stored.same_stored(&decoded), "body facts changed through the store codec: {}", prog.def_path(*owner));
+    // the pool's encoding, from keys nothing computed yet, writes the bytes one thread writes:
+    // two blobs of the same bodies side by side
+    let cold = DefIndex::new(prog, tcx, &idents);
+    let jobs = [Encode { extends: None, facts: &storable }, Encode { extends: None, facts: &storable }];
+    for pooled in encode_blobs(&cold, &jobs) {
+        let mut pooled_table = Vec::new();
+        pooled.table.write(&mut pooled_table);
+        assert!(pooled_table == bytes, "the pool's body-fact table differs from one thread's");
+        assert!(pooled.bodies == encoded, "the pool's body-fact bytes differ from one thread's");
+    }
+    // a stored table extended by its own bodies adds nothing and writes them as they were
+    let mut tail = bytes.as_slice();
+    let read = FactResolver::read(&cold, &mut tail).expect("body-fact table did not decode");
+    assert!(tail.is_empty(), "body-fact table left trailing bytes");
+    let again = encode_blobs(&cold, &[Encode { extends: Some(read.fork()), facts: &storable }]).remove(0);
+    let mut extended = Vec::new();
+    again.table.write(&mut extended);
+    assert!(extended == bytes && again.bodies == encoded, "a stored table extended by its own bodies changed");
+    // each body decodes to its facts, in slices on the pool, in the order asked
+    let tables = [Some(read)];
+    let asked: Vec<Stored> = encoded.iter().map(|(d, b)| (0, *d, b.as_slice())).collect();
+    let decoded = decode_bodies(&tables, &asked);
+    assert_eq!(decoded.len(), storable.len(), "a body was not decoded");
+    for ((owner, stored), (d, facts)) in storable.iter().zip(decoded) {
+        assert_eq!(*owner, d, "bodies decoded out of order");
+        let facts = facts.unwrap_or_else(|| panic!("body facts did not decode: {}", prog.def_path(d)));
+        assert!(stored.same_stored(&facts), "body facts changed through the store codec: {}", prog.def_path(d));
     }
     assert!(!encoded.is_empty(), "no body facts exercised the store codec");
     assert_eq!(failed, 0, "storable test owners had no stable fact encoding");

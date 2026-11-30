@@ -62,9 +62,19 @@ struct Gates<'a> {
     feats: &'a Features,
     /// the innermost position recorded so far (types and patterns keep none of their own)
     cur_pos: u32,
-    /// names a body's lexical ribs bind: (name, is a type parameter) -- for `future_proof_import`
-    binders: Vec<(String, bool)>,
+    /// what a body's lexical ribs bind, innermost last -- for `future_proof_import`
+    binders: Vec<Binder>,
     errors: Vec<String>,
+}
+
+/// One thing a body's ribs bind. A pattern's names are read only when a `use` in the body asks
+/// for one: whether each is a binding or names a constant is a name lookup, too costly to make
+/// for every pattern of every body.
+enum Binder {
+    /// a generic parameter: (name, is a type parameter)
+    Generic(String, bool),
+    /// the value bindings of a pattern, as the scope it is written in resolves its names
+    Pattern(PatId, u32),
 }
 
 impl<'a> Gates<'a> {
@@ -927,8 +937,8 @@ impl<'a> Gates<'a> {
             if let Some(g) = ast.kind_generics(&it.kind) {
                 for p in ast.list(g.params) {
                     match p.kind {
-                        GenericParamKind::Type(..) => self.binders.push((self.pf.text(p.name).to_string(), true)),
-                        GenericParamKind::Const(..) => self.binders.push((self.pf.text(p.name).to_string(), false)),
+                        GenericParamKind::Type(..) => self.binders.push(Binder::Generic(self.pf.text(p.name).to_string(), true)),
+                        GenericParamKind::Const(..) => self.binders.push(Binder::Generic(self.pf.text(p.name).to_string(), false)),
                         GenericParamKind::Lifetime(_) => {}
                     }
                 }
@@ -941,22 +951,24 @@ impl<'a> Gates<'a> {
         }
     }
 
-    /// Names a pattern binds (an identifier that names a constant or unit struct in scope is
-    /// not a binding).
-    fn pat_binders(&mut self, p: PatId) {
+    /// A pattern's bindings enter the innermost rib.
+    fn pat_binders(&mut self, p: PatId) { self.binders.push(Binder::Pattern(p, self.scope)); }
+
+    /// Whether pattern `p`, written in `scope`, binds `name` (an identifier that names a
+    /// constant or unit struct in scope is not a binding).
+    fn pat_binds(&self, p: PatId, scope: u32, name: &str) -> bool {
         let ast = self.ast;
+        let any = |l: List<PatId>| ast.list(l).iter().any(|&x| self.pat_binds(x, scope, name));
         match *ast.pat(p) {
-            Pat::Ident { name, sub, .. } => {
-                let n = self.pf.text(name).to_string();
-                let is_const = self.prog.syms.get(&n).and_then(|s| self.prog.lookup_in_scope(self.scope, s, false))
+            Pat::Ident { name: n, sub, .. } => {
+                let is_const = || self.prog.syms.get(name).and_then(|s| self.prog.lookup_in_scope(scope, s, false))
                     .is_some_and(|d| matches!(self.prog.def(d).kind, DefKind::Const | DefKind::Static | DefKind::Struct | DefKind::Variant | DefKind::AssocConst));
-                if !is_const { self.binders.push((n, false)); }
-                if let Some(s) = sub.get() { self.pat_binders(s); }
+                (self.pf.text(n) == name && !is_const()) || sub.get().is_some_and(|s| self.pat_binds(s, scope, name))
             }
-            Pat::TupleStruct(_, l) | Pat::Tuple(l) | Pat::Slice(l) | Pat::Or(l) => for &x in ast.list(l).to_vec().iter() { self.pat_binders(x) },
-            Pat::Struct(_, _, l) => for f in ast.list(l).to_vec() { self.pat_binders(f.pat) },
-            Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.pat_binders(x),
-            _ => {}
+            Pat::TupleStruct(_, l) | Pat::Tuple(l) | Pat::Slice(l) | Pat::Or(l) => any(l),
+            Pat::Struct(_, _, l) => ast.list(l).iter().any(|f| self.pat_binds(f.pat, scope, name)),
+            Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.pat_binds(x, scope, name),
+            _ => false,
         }
     }
 
@@ -987,8 +999,11 @@ impl<'a> Gates<'a> {
         for &ns_type in nss {
             if declared(ns_type) { continue; }
             // the innermost rib binding the name in that namespace
-            let hit = self.binders.iter().rev().find(|(n, tp)| *n == name && (*tp == ns_type || (!ns_type && !*tp)));
-            if let Some(&(_, tp)) = hit {
+            let hit = self.binders.iter().rev().find_map(|b| match *b {
+                Binder::Generic(ref n, tp) => (*n == name && (tp == ns_type || (!ns_type && !tp))).then_some(tp),
+                Binder::Pattern(p, scope) => (!ns_type && self.pat_binds(p, scope, &name)).then_some(false),
+            });
+            if let Some(tp) = hit {
                 if tp != ns_type { continue; }
                 let what = if ns_type { "type parameters" } else { "local variables" };
                 self.uncoded(seg.name.lo, &format!("imports cannot refer to {}", what));
@@ -1159,6 +1174,16 @@ impl<'a> Gates<'a> {
     }
 }
 
+/// The definitions of one pool task of a crate's bodies.
+const BODIES_PER_TASK: usize = 256;
+
+/// A pool task of one crate's gates.
+enum Part<'a> {
+    Items,
+    Bodies(&'a [crate::program::DefId]),
+    Imports,
+}
+
 /// The feature gates of each of `crates` once their bodies are loaded (`check_crate`, then
 /// `check_bodies` and `check_imports`), the crates on the pool: by crate, its errors in that order.
 pub fn check_crates(prog: &Program, tcx: &crate::tcx::Tcx, crates: &[u32]) -> Vec<Vec<String>> {
@@ -1180,14 +1205,22 @@ pub fn check_crates(prog: &Program, tcx: &crate::tcx::Tcx, crates: &[u32]) -> Ve
     }
     let mut order: Vec<usize> = (0..uniq.len()).collect();
     order.sort_by_key(|&s| (std::cmp::Reverse(defs[s].len()), s));
+    // each crate's parts in the order their errors take, its bodies in slices (one big crate's
+    // bodies are most of a check of it)
+    let tasks: Vec<(usize, Part)> = order.iter().flat_map(|&s| {
+        std::iter::once((s, Part::Items))
+            .chain(defs[s].chunks(BODIES_PER_TASK).map(move |c| (s, Part::Bodies(c))))
+            .chain(std::iter::once((s, Part::Imports)))
+    }).collect();
     let mut by: Vec<Vec<String>> = vec![Vec::new(); uniq.len()];
-    for (s, v) in order.iter().zip(crate::lint::par_each(&order, |&s| {
-        let k = uniq[s];
-        let mut v = check_crate(prog, tcx, k);
-        v.extend(check_bodies(prog, tcx, k, &defs[s]));
-        v.extend(check_imports(prog, k, &imports[s]));
-        v
-    })) { by[*s] = v; }
+    for ((s, _), v) in tasks.iter().zip(crate::lint::par_each(&tasks, |(s, part)| {
+        let k = uniq[*s];
+        match part {
+            Part::Items => check_crate(prog, tcx, k),
+            Part::Bodies(c) => check_bodies(prog, tcx, k, c),
+            Part::Imports => check_imports(prog, k, &imports[*s]),
+        }
+    })) { by[*s].extend(v); }
     crates.iter().map(|&k| by[slot[k as usize]].clone()).collect()
 }
 

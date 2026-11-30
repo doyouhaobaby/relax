@@ -38,7 +38,80 @@ pub enum FnVerdict { Clean, Errors(Vec<GandalfEvent>), Unchecked(String), Pendin
 // rustc mir_borrowck is per LocalDefId, independent of codegen substitutions.
 type ItemKey = (usize, DefId, u64);
 // Group by owner so live edits invalidate only that definition.
-static VERDICTS: LazyLock<Mutex<HashMap<DefId, HashMap<ItemKey, FnVerdict>>>> = LazyLock::new(|| Mutex::new(HashMap::default()));
+static VERDICTS: LazyLock<Mutex<HashMap<DefId, Instances>>> = LazyLock::new(|| Mutex::new(HashMap::default()));
+
+/// An owner's verdicts by key. A check records one clean verdict for each body it checks and
+/// keeps them to its end (a run in the same process checks none of those bodies again), so that
+/// one is held in the owner's entry, without a table of its own.
+enum Instances {
+    None,
+    /// one verdict, `Clean`, under this key
+    Clean(ItemKey),
+    Any(Box<HashMap<ItemKey, FnVerdict>>),
+}
+
+static CLEAN: FnVerdict = FnVerdict::Clean;
+
+impl Instances {
+    fn get(&self, key: &ItemKey) -> Option<&FnVerdict> {
+        match self {
+            Instances::None => None,
+            Instances::Clean(k) => (k == key).then_some(&CLEAN),
+            Instances::Any(m) => m.get(key),
+        }
+    }
+    /// The verdicts as a table, to change one of several.
+    fn table(&mut self) -> &mut HashMap<ItemKey, FnVerdict> {
+        if !matches!(self, Instances::Any(_)) {
+            let mut m = HashMap::default();
+            if let Instances::Clean(k) = *self { m.insert(k, FnVerdict::Clean); }
+            *self = Instances::Any(Box::new(m));
+        }
+        let Instances::Any(m) = self else { unreachable!() };
+        m
+    }
+    fn insert(&mut self, key: ItemKey, value: FnVerdict) {
+        let alone = match self {
+            Instances::None => true,
+            Instances::Clean(k) => *k == key,
+            Instances::Any(m) => m.keys().all(|k| *k == key),
+        };
+        if alone && value == FnVerdict::Clean { *self = Instances::Clean(key); } else { self.table().insert(key, value); }
+    }
+    fn remove(&mut self, key: &ItemKey) {
+        match self {
+            Instances::Clean(k) if k == key => *self = Instances::None,
+            Instances::Any(m) => { m.remove(key); }
+            _ => {}
+        }
+    }
+    fn retain(&mut self, keep: impl Fn(&ItemKey) -> bool) {
+        match self {
+            Instances::Clean(k) if !keep(k) => *self = Instances::None,
+            Instances::Any(m) => m.retain(|k, _| keep(k)),
+            _ => {}
+        }
+    }
+    /// Every verdict becomes `value`.
+    fn set_all(&mut self, value: &FnVerdict) {
+        match self {
+            Instances::None => {}
+            Instances::Clean(k) => { let k = *k; if *value != FnVerdict::Clean { self.table().insert(k, value.clone()); } }
+            Instances::Any(m) => for old in m.values_mut() { *old = value.clone(); },
+        }
+    }
+    fn keys(&self) -> Vec<ItemKey> {
+        match self {
+            Instances::None => Vec::new(),
+            Instances::Clean(k) => vec![*k],
+            Instances::Any(m) => m.keys().copied().collect(),
+        }
+    }
+    fn len(&self) -> usize {
+        match self { Instances::None => 0, Instances::Clean(_) => 1, Instances::Any(m) => m.len() }
+    }
+    fn is_empty(&self) -> bool { self.len() == 0 }
+}
 pub fn verdict(src: usize, def: DefId, _args: &[TyId], epoch: u64) -> FnVerdict {
     let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let epoch = queue.as_ref().map_or(epoch, |q| q.canon(src, epoch));
@@ -82,7 +155,7 @@ pub static RECORDED: AtomicU64 = AtomicU64::new(0);
 /// (SPEC-V's sweep looks again only at the slots of these owners; None: nobody asked yet).
 static RECORDED_OWNERS: Mutex<Option<Vec<DefId>>> = Mutex::new(None);
 fn record(key: ItemKey, value: FnVerdict) {
-    VERDICTS.lock().unwrap_or_else(|e| e.into_inner()).entry(key.1).or_default().insert(key, value);
+    VERDICTS.lock().unwrap_or_else(|e| e.into_inner()).entry(key.1).or_insert(Instances::None).insert(key, value);
     if let Some(owners) = RECORDED_OWNERS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         crate::zone_alloc::kept_with(|| owners.push(key.1));
     }
@@ -169,14 +242,14 @@ pub fn carry_epoch(src: usize, from: u64, to: u64, owner: &dyn Fn(DefId) -> Carr
     // lie past this program's defs, so `owner` is asked only about owners with a key of `src`.
     let mut verdicts = VERDICTS.lock().unwrap_or_else(|e| e.into_inner());
     let moved: Vec<(DefId, Carry)> = verdicts.iter().filter_map(|(&d, instances)| {
-        if !instances.keys().any(|k| k.0 == src) { return None; }
+        if !instances.keys().into_iter().any(|k| k.0 == src) { return None; }
         let how = if d == crate::program::NO_DEF { Carry::Drop } else { owner(d) };
         (how != Carry::Keep).then_some((d, how))
     }).collect();
     let mut gone: Vec<ItemKey> = vec![(src, crate::program::NO_DEF, base)];
     for (d, how) in moved {
         let Some(instances) = verdicts.get_mut(&d) else { continue };
-        let keys: Vec<ItemKey> = instances.keys().filter(|k| k.0 == src).cloned().collect();
+        let keys: Vec<ItemKey> = instances.keys().into_iter().filter(|k| k.0 == src).collect();
         for k in keys {
             // (a Pending entry is a queued check, or the one a writer preempted: the worker queues
             // that one again after this, [`still_wanted`])
@@ -366,7 +439,7 @@ impl Queue {
         self.pending_ranks.retain(|k, _| k.0 != src);
         self.pending_order.retain(|k| k.0 != src);
         VERDICTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, instances| {
-            instances.retain(|k, _| k.0 != src || k.2 >= epoch);
+            instances.retain(|k| k.0 != src || k.2 >= epoch);
             !instances.is_empty()
         });
         self.requeue_wanted(src, epoch, None);
@@ -1143,9 +1216,7 @@ pub fn check_now(prog: &Program, tcx: &Tcx, req: &CheckRequest<'_>) -> GateResul
     {
         let mut verdicts = VERDICTS.lock().unwrap_or_else(|e| e.into_inner());
         for def in req.changed {
-            if let Some(instances) = verdicts.get_mut(def) {
-                for value in instances.values_mut() { *value = FnVerdict::Unchecked("changed".into()); }
-            }
+            if let Some(instances) = verdicts.get_mut(def) { instances.set_all(&FnVerdict::Unchecked("changed".into())); }
         }
     }
     for (def, args) in todo {
@@ -1164,8 +1235,8 @@ pub fn check_now(prog: &Program, tcx: &Tcx, req: &CheckRequest<'_>) -> GateResul
         out.events.extend(events);
         let mut verdicts = VERDICTS.lock().unwrap_or_else(|e| e.into_inner());
         let instances = verdicts.get_mut(&def).expect("completed gate verdict");
-        let value = instances[&(0, def, req.epoch)].clone();
-        for old in instances.values_mut() { *old = value.clone(); }
+        let value = instances.get(&(0, def, req.epoch)).expect("completed gate verdict").clone();
+        instances.set_all(&value);
         if out.refuses() { break; }
     }
     if out.refuses() { return out; }

@@ -25,6 +25,10 @@ pub(crate) fn simd_fast(f: &Func) -> bool {
 // its own policy, including an arithmetic helper exposed by bottom-up inlining.
 fn compatible_float_policy(caller: &Func, callee: &Func) -> bool {
     if simd_fast(caller) == simd_fast(callee) { return true; }
+    // Inline the standard float clamp with its bounds check and panic path intact.
+    // Its two ordered selections introduce no arithmetic or reassociation.
+    if simd_fast(caller) && matches!(callee.name.as_str(),
+        "core::num::float_impls::f32::clamp" | "core::num::float_impls::f64::clamp") { return true; }
     // A wrapper for one numeric min/max has no intermediate rounding or
     // internal reduction. Keep the operation visible to its caller's recurrence.
     if simd_fast(caller) && callee.blocks.len() == 1 {
@@ -74,7 +78,44 @@ pub(crate) fn fast_minmax_selects(f: &mut Func) -> bool {
             b.insts[j].defs(|r| def[r.0 as usize] = (bi,j));
         }
     }
-    if changed { dce(f); }
+    if changed {
+        dce(f);
+        // An inlined clamp often assigns both selections to the same Rust local.
+        // Give the intermediate its own name for the single-def stream planner.
+        for bi in 0..f.blocks.len() {
+            for j in 1..f.blocks[bi].insts.len() {
+                let pair = &f.blocks[bi].insts[j - 1..=j];
+                let [Inst::FBin(first, w, d, a, b), Inst::FBin(second, w2, e, l, r)] = *pair else { continue };
+                if d != e || w != w2 || (d != l && d != r)
+                    || !matches!((first, second), (FOp::MinLt, FOp::MaxGt) | (FOp::MaxGt, FOp::MinLt)) { continue; }
+                let mid = f.vreg(if w { Cls::F64 } else { Cls::F32 });
+                f.blocks[bi].insts[j - 1] = Inst::FBin(first, w, mid, a, b);
+                f.blocks[bi].insts[j] = Inst::FBin(second, w, d, if l == d { mid } else { l }, if r == d { mid } else { r });
+            }
+        }
+    }
+    // The outer test of a returning clamp can still be a diamond. Speculate
+    // only the ordered inner min/max. The original condition keeps the first
+    // arm's priority even for reversed or unordered bounds.
+    for bi in 0..f.blocks.len() {
+        let b = &f.blocks[bi];
+        let Term::Branch(c, t, e) = b.term else { continue };
+        let Some(&Inst::FCmp(cc, w, test, x, bound)) = b.insts.last() else { continue };
+        let (yes, no) = (&f.blocks[t as usize], &f.blocks[e as usize]);
+        let (Term::Jump(join), Term::Jump(other)) = (&yes.term, &no.term) else { continue };
+        let [Inst::Mov(out, selected)] = *yes.insts.as_slice() else { continue };
+        let [Inst::FBin(op, w2, temp, limit, value), Inst::Mov(dest, src)] = *no.insts.as_slice() else { continue };
+        let ret = &f.blocks[*join as usize];
+        if c != test || w != w2 || bound != selected || x != value || out != dest || src != temp || join != other
+            || !matches!((cc, op), (Cond::Lt, FOp::MinLt) | (Cond::Gt, FOp::MaxGt))
+            || !ret.insts.is_empty() || !matches!(&ret.term, Term::Ret(v) if v.as_slice() == [out]) { continue; }
+        let mid = f.vreg(if w { Cls::F64 } else { Cls::F32 });
+        let b = &mut f.blocks[bi];
+        b.insts.extend([Inst::FBin(op, w, mid, limit, x), Inst::Sel(out, c, bound, mid)]);
+        b.pos.resize(b.insts.len(), b.term_pos);
+        b.term = Term::Ret(vec![out]);
+        changed = true;
+    }
     changed
 }
 

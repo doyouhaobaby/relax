@@ -529,3 +529,31 @@ fn a_crates_user_types_decision_is_not_another_programs_same_numbered_crate() {
     assert!(user_types_wanted(&app, 0), "the app's crate 0 keeps its user types");
     assert!(!user_types_wanted(&framework, 0), "and the framework's crate 0 still does not");
 }
+
+/// An owner's lone clean verdict is held without a table of its own (a whole check keeps one for
+/// every body, so none is checked again) and reads, changes and drops as one of several does.
+#[test]
+fn an_owners_lone_clean_verdict_needs_no_table() {
+    let (here, there): (ItemKey, ItemKey) = ((1, DefId(7), 3), (2, DefId(7), 3));
+    let changed = FnVerdict::Unchecked("changed".into());
+    let mut owner = Instances::None;
+    assert!(owner.is_empty() && owner.get(&here).is_none(), "nothing recorded");
+    owner.insert(here, FnVerdict::Clean);
+    assert!(matches!(owner, Instances::Clean(_)), "a lone clean verdict made a table");
+    assert_eq!((owner.get(&here), owner.get(&there), owner.len()), (Some(&FnVerdict::Clean), None, 1), "the clean verdict read");
+    owner.insert(here, changed.clone());
+    assert_eq!(owner.get(&here), Some(&changed), "the verdict replaced");
+    owner.insert(here, FnVerdict::Clean);
+    assert!(matches!(owner, Instances::Clean(_)), "clean again, alone");
+    owner.insert(there, FnVerdict::Clean);
+    assert_eq!((owner.get(&here), owner.get(&there), owner.len()), (Some(&FnVerdict::Clean), Some(&FnVerdict::Clean), 2), "two keys of one owner");
+    owner.retain(|k| *k != there);
+    assert_eq!((owner.keys(), owner.len()), (vec![here], 1), "one key retained");
+    owner.insert(here, FnVerdict::Clean);
+    owner.set_all(&changed);
+    assert_eq!(owner.get(&here), Some(&changed), "every verdict changed");
+    owner.remove(&there);
+    assert_eq!(owner.len(), 1, "removing an absent key");
+    owner.remove(&here);
+    assert!(owner.is_empty(), "the last verdict removed");
+}
