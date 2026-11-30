@@ -537,6 +537,15 @@ pub fn par_each<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
     parts.into_iter().map(|p| p.1).collect()
 }
 
+/// `f` over `items` into one list in item order, in `split` pool tasks' worth of slices
+/// (`split` 1 or few items: on this thread).
+pub(crate) fn par_split<T: Sync, R: Send>(items: &[T], split: usize, f: impl Fn(&T, &mut Vec<R>) + Sync) -> Vec<R> {
+    let run = |slice: &[T]| { let mut out = Vec::new(); for x in slice { f(x, &mut out); } out };
+    if split < 2 || items.len() < 2 * split { return run(items); }
+    let slices: Vec<&[T]> = items.chunks(items.len().div_ceil(split * 4)).collect();
+    par_each(&slices, |s| run(s)).into_iter().flatten().collect()
+}
+
 /// The lints reported since the last take: (errors, warnings).
 pub fn take() -> (Vec<String>, Vec<String>) {
     let mut errors = Vec::new();

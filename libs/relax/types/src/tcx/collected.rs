@@ -290,6 +290,65 @@ impl Tcx {
 mod tests {
     use super::*;
 
+    /// A crate collected as a suffix over its dependencies' declarations, its impl headers and
+    /// ADTs lowered on the pool, holds what a collection of the whole program holds: headers that
+    /// read an earlier impl of the crate (an associated type or constant in a header or a field)
+    /// are lowered again in impl order.
+    #[test]
+    fn a_suffix_collected_on_the_pool_is_the_whole_collection() {
+        let mut source = String::from("#![no_std]
+            pub trait Name { type Is; const LEN: usize; }
+            pub struct Of<T>(pub T);
+            pub trait Mark<T> {}");
+        for i in 0..24 {
+            // (`S{i}`'s header and field name items of the impl before it)
+            let before = if i == 0 { "u8".to_string() } else { format!("<S{} as Name>::Is", i - 1) };
+            let len = if i == 0 { "2".to_string() } else { format!("{{ <S{} as Name>::LEN }}", i - 1) };
+            source.push_str(&format!("
+                pub struct S{i} {{ pub a: {before}, pub b: [u8; {len}] }}
+                impl Name for S{i} {{ type Is = u16; const LEN: usize = {i} + 1; }}
+                impl Mark<{before}> for Of<S{i}> {{}}
+                impl S{i} {{ pub fn get(&self) -> u8 {{ self.b[0] }} }}"));
+        }
+        let (prog, mut tcx, user) = crate::borrowck::mir_source_tests::load_source(&source, 2021, "suffix");
+        let mut whole = Tcx::new();
+        whole.collect(&prog);
+        let first = prog.defs.iter().position(|d| d.krate == user).unwrap();
+        assert!(prog.defs.iter().skip(first).all(|d| d.krate == user), "the crate is the program's suffix");
+        tcx.retain_collected_prefix(first);
+        assert!(!tcx.impl_self.keys().any(|d| d.0 as usize >= first), "the suffix is dropped");
+        tcx.collect_collected_suffix(&prog, first);
+        assert!(tcx.errors.is_empty() && whole.errors.is_empty(), "{:?} {:?}", tcx.errors, whole.errors);
+        tcx.verify_collected(&prog, &prog, &whole);
+    }
+
+    /// The orphan rules over a check's crates, in slices on the pool, give each impl's error once
+    /// and in impl order, as one thread does.
+    #[test]
+    fn orphan_errors_on_the_pool_are_in_impl_order() {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let root = std::env::temp_dir().join(format!("relax-orphan-pool-{}-{}", std::process::id(), crate::unique_test_suffix()));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("lib.rs");
+        // (every third impl is local and fine; the others are on a primitive)
+        let mut text = String::from("#![no_std]\n");
+        for i in 0..60 { text.push_str(&if i % 3 == 0 { format!("pub struct S{i}; impl S{i} {{}}\n") } else { "impl u16 {}\n".to_string() }); }
+        std::fs::write(&source, text).unwrap();
+        let mut prog = Program::new(&session);
+        prog.load_crate("fixture", source.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
+        prog.resolve_imports();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+        let mut tcx = Tcx::new();
+        tcx.collect_declarations(&prog);
+        let pooled = tcx.orphan_errors_pooled(&prog, Some(&[0]));
+        assert_eq!(pooled, tcx.orphan_errors_of(&prog, Some(&[0])), "the pool's errors");
+        let lines: Vec<u32> = pooled.iter().map(|(d, ..)| prog.def(*d).item.0).collect();
+        assert_eq!(pooled.len(), 40, "one error per impl on a primitive: {pooled:?}");
+        assert!(lines.windows(2).all(|w| w[0] < w[1]), "in impl order: {lines:?}");
+        assert!(tcx.orphan_errors_pooled(&prog, Some(&[])).is_empty(), "no crate asked");
+    }
+
     #[test]
     fn collected_tcx_preserves_32bit_ptr_bytes_and_rejects_width_mismatch() {
         let session = std::sync::Arc::new(crate::Session::default());

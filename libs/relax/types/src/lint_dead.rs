@@ -965,17 +965,18 @@ impl Reach {
         loop {
             let mut found: Vec<DefId> = Vec::new();
             let fresh: Vec<DefId> = r.defs.iter().copied().filter(|d| !scanned.contains(d)).collect();
-            for d in fresh {
-                scanned.insert(d);
+            scanned.extend(fresh.iter().copied());
+            let reached = &r.defs;
+            found.extend(crate::lint::par_split(&fresh, c.split, |&d, found| {
                 let k = prog.def(d).kind;
-                if !matches!(k, DefKind::Fn | DefKind::AssocFn | DefKind::Struct | DefKind::Union | DefKind::Enum | DefKind::Trait | DefKind::TypeAlias | DefKind::Const | DefKind::Static | DefKind::AssocConst | DefKind::AssocTy | DefKind::Impl | DefKind::ForeignFn | DefKind::ForeignStatic) { continue; }
+                if !matches!(k, DefKind::Fn | DefKind::AssocFn | DefKind::Struct | DefKind::Union | DefKind::Enum | DefKind::Trait | DefKind::TypeAlias | DefKind::Const | DefKind::Static | DefKind::AssocConst | DefKind::AssocTy | DefKind::Impl | DefKind::ForeignFn | DefKind::ForeignStatic) { return; }
                 for u in item_refs_in(prog, d, true) {
                     if let Ref::Use(t) = u {
                         let tk = prog.def(t).kind;
-                        if own.get(prog.def(t).krate as usize).copied().unwrap_or(false) && matches!(tk, DefKind::Struct | DefKind::Union | DefKind::Enum | DefKind::Trait | DefKind::TypeAlias) && !r.defs.contains(&t) { found.push(t); }
+                        if own.get(prog.def(t).krate as usize).copied().unwrap_or(false) && matches!(tk, DefKind::Struct | DefKind::Union | DefKind::Enum | DefKind::Trait | DefKind::TypeAlias) && !reached.contains(&t) { found.push(t); }
                     }
                 }
-            }
+            }));
             if found.is_empty() { break; }
             for t in found { let td = prog.def(t); r.mark_item(prog, td.file, td.item, t, &mut done2); }
             // the impls of the types just reached expose their items too
@@ -1393,6 +1394,9 @@ pub struct CrateItems<'p> {
     pub imports: Vec<&'p crate::program::Import>,
     /// its imports that never bind and are reported (E0432, E0603): rustc counts them used
     pub unresolved: Vec<&'p crate::program::Import>,
+    /// the pool tasks a pass over this crate may run side by side: more than one when the
+    /// crates alone do not fill the pool
+    pub split: usize,
 }
 
 /// The checked crates are done: run the analysis and report, one crate at a time. `late`: the
@@ -1410,7 +1414,9 @@ pub fn finish(prog: &Program, tcx: &Tcx, own: &[bool], root: u32, late: bool, er
     let refs = BODY_REFS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let mut traits = crate::lint_imports::take_method_traits();
     let mut children: HashMap<DefId, Vec<DefId>> = HashMap::new();
-    let crates = crate_items(prog, own, erroneous, Some(&mut children));
+    let mut crates = crate_items(prog, own, erroneous, Some(&mut children));
+    let split = (crate::preload::jobs() / crates.len().max(1)).max(1);
+    for c in &mut crates { c.split = split; }
     pt.mark("children");
     // the crates on the pool, the biggest first
     let traits: Vec<HashSet<DefId>> = crates.iter().map(|c| traits.remove(&c.krate).unwrap_or_default()).collect();
@@ -1468,23 +1474,25 @@ pub fn finish_imports(prog: &Program, tcx: &Tcx, deferred: Vec<Deferred>, errone
 }
 
 /// The items of each crate `own` names, in crate order, with its imports and the ones still open
-/// (`erroneous` besides); `children`: each definition's, filled when given.
+/// (`erroneous` besides); `children`: each of their definitions', filled when given.
 fn crate_items<'p>(prog: &'p Program, own: &[bool], erroneous: &[usize], mut children: Option<&mut HashMap<DefId, Vec<DefId>>>) -> Vec<CrateItems<'p>> {
     let n = prog.crates.len();
     let is_own = |k: u32| own.get(k as usize).copied().unwrap_or(false);
     let mut crates: Vec<CrateItems> = (0..n as u32).filter(|&k| is_own(k)).map(|k| {
         let mut own = vec![false; n];
         own[k as usize] = true;
-        CrateItems { krate: k, own, defs: Vec::new(), mods: Vec::new(), imports: Vec::new(), unresolved: Vec::new() }
+        CrateItems { krate: k, own, defs: Vec::new(), mods: Vec::new(), imports: Vec::new(), unresolved: Vec::new(), split: 1 }
     }).collect();
     let mut slot = vec![usize::MAX; n];
     for (i, c) in crates.iter().enumerate() { slot[c.krate as usize] = i; }
     for i in 0..prog.defs.len() {
         let def = &prog.defs[i];
+        // (a definition's parent is in its crate: only the checked crates' are asked)
+        if !is_own(def.krate) { continue; }
         if let Some(ch) = children.as_deref_mut() {
             if def.parent != NO_DEF { ch.entry(def.parent).or_default().push(DefId(i as u32)); }
         }
-        if is_own(def.krate) { crates[slot[def.krate as usize]].defs.push(DefId(i as u32)); }
+        crates[slot[def.krate as usize]].defs.push(DefId(i as u32));
     }
     for (m, md) in prog.mods.iter().enumerate() {
         if is_own(md.krate) { crates[slot[md.krate as usize]].mods.push(m as u32); }

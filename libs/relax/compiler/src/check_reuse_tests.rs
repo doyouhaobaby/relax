@@ -1288,3 +1288,25 @@ fn a_first_check_persists_std_and_the_collected_program() {
     assert_eq!((edit.0, std_checked(&edit.1)), (0, Some(0)), "the first edit checks no std body: {}", edit.1);
     assert!(edit.1.contains("relax collected: restored "), "the first edit restores the program: {}", edit.1);
 }
+
+/// The passes a crate's check splits over the pool -- the unused imports' block scopes and
+/// macro names, dead code's reachability -- report what one thread reports, each report once:
+/// a crate of several slices of each, checked with one job and with eight.
+#[test]
+fn the_pooled_passes_of_one_crate_report_what_one_thread_reports() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    // dead items, an unused import in the root and in every third body, a used one in the others
+    let mut lib = String::from("use std::fmt::Debug;\nmod used { pub fn one() -> u32 { 1 } pub fn two() -> u32 { 2 } }\npub struct Held;\n");
+    for i in 0..48 {
+        let body = if i % 3 == 0 { "use crate::used::two; 0" } else { "use crate::used::one; one()" };
+        lib.push_str(&format!("pub fn call{i}() -> u32 {{ {body} }}\nfn dead{i}() {{}}\n"));
+    }
+    let bin = "fn main() { let _ = pkg::call0(); }\n";
+    let dir = package("pooled", &[("lib.rs", &lib), ("bin.rs", bin)]);
+    let one = check_in_child(&dir, false, &[("RELAX_JOBS", "1")]);
+    let many = check_in_child(&dir, false, &[("RELAX_JOBS", "8")]);
+    assert_eq!((&one.diags, one.code), (&many.diags, many.code), "one job {one:?}, eight {many:?}");
+    let count = |what: &str| many.diags.iter().filter(|d| d.contains(what)).count();
+    assert_eq!((count("unused import"), count("is never used"), many.code), (17, 49, 0), "{many:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

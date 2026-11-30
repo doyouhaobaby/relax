@@ -406,13 +406,13 @@ pub fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems, reach:
         scopes.push(Scope { def: md.def, module: m, block: false, file, ranges, items, ast });
     }
     // `use` declarations inside bodies: the block is the scope
-    for &d in &c.defs {
+    scopes.extend(crate::lint::par_split(&c.defs, c.split, |&d, found| {
         let def = *prog.def(d);
-        if !matches!(def.kind, DefKind::Fn | DefKind::AssocFn) { continue; }
+        if !matches!(def.kind, DefKind::Fn | DefKind::AssocFn) { return; }
         let ast = &prog.files[def.file as usize].ast;
-        let Ok(Some(b)) = prog.fn_body(def.file, def.item) else { continue };
-        collect_block_scopes(prog, d, def.file, ast, b, &mut scopes);
-    }
+        let Ok(Some(b)) = prog.fn_body(def.file, def.item) else { return };
+        collect_block_scopes(prog, d, def.file, ast, b, found);
+    }));
     // token sites are call-site positions; so are the ranges (code a macro wrote has its text in the
     // file's expansion area)
     for sc in scopes.iter_mut() {
@@ -420,8 +420,10 @@ pub fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems, reach:
         let mapped: Vec<(u32, u32)> = sc.ranges.iter().map(|&(lo, hi)| (pf.diagnostic_pos(lo), pf.diagnostic_pos(hi.saturating_sub(1)).saturating_add(1))).filter(|&(lo, hi)| hi > lo).collect();
         sc.ranges.extend(mapped);
     }
-    let mut tokens: HashMap<u32, FileTokens> = HashMap::new();
-    for sc in &scopes { tokens.entry(sc.file).or_insert_with(|| scan_tokens(prog, sc.file)); }
+    let mut files: Vec<u32> = scopes.iter().map(|sc| sc.file).collect();
+    files.sort_unstable();
+    files.dedup();
+    let tokens: HashMap<u32, FileTokens> = crate::lint::par_split(&files, c.split, |&f, found| found.push((f, scan_tokens(prog, f)))).into_iter().collect();
     // the macro names written in each scope (`name!(..)`, `#[name]`, `#[derive(name)]`): macro
     // bindings are not resolved through the module maps, so a macro import is judged by them
     let mut written: Vec<HashSet<String>> = Vec::new();

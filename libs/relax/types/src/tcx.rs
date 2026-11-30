@@ -359,6 +359,9 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
     parts.into_iter().flat_map(|p| p.1).collect()
 }
 
+/// The definitions an addition has before its headers and ADTs are lowered on the pool.
+const POOLED_ADDITION: usize = if cfg!(test) { 8 } else { 512 };
+
 /// One impl header's collection (Tcx::impl_head_captured), recorded in impl order.
 struct ImplHead {
     self_ty: TyId,
@@ -507,8 +510,20 @@ impl Tcx {
     }
 
     pub fn orphan_errors_of(&self, prog: &Program, crates: Option<&[u32]>) -> Vec<(DefId, u32, String)> {
+        self.orphan_errors_among(prog, &prog.impls, crates)
+    }
+
+    /// `orphan_errors_of` in slices of the impls on the pool, the errors in impl order (a check
+    /// of one big crate: thousands of impls).
+    fn orphan_errors_pooled(&self, prog: &Program, crates: Option<&[u32]>) -> Vec<(DefId, u32, String)> {
+        let asked: Vec<&crate::program::ImplData> = prog.impls.iter().filter(|im| crates.map_or(true, |c| c.contains(&prog.def(im.def).krate))).collect();
+        let slices: Vec<_> = asked.chunks(POOLED_ADDITION).collect();
+        crate::lint::par_each(&slices, |slice| self.orphan_errors_among(prog, slice.iter().copied(), crates)).into_iter().flatten().collect()
+    }
+
+    fn orphan_errors_among<'p>(&self, prog: &'p Program, impls: impl IntoIterator<Item = &'p crate::program::ImplData>, crates: Option<&[u32]>) -> Vec<(DefId, u32, String)> {
         let mut errors = Vec::new();
-        for im in &prog.impls {
+        for im in impls {
             let krate = prog.def(im.def).krate;
             if crates.is_some_and(|c| !c.contains(&krate)) { continue; }
             let kname = prog.syms.str(prog.crates[krate as usize].name);
@@ -635,7 +650,7 @@ impl Tcx {
     /// `check_coherence` for the impls of `crates` only (None: every crate) -- the app check,
     /// like `cargo check`, checks its own crates; their dependencies were checked as their own.
     pub fn check_coherence_of(&mut self, prog: &Program, crates: Option<&[u32]>) {
-        for (imp, pos, message) in self.orphan_errors_of(prog, crates) {
+        for (imp, pos, message) in self.orphan_errors_pooled(prog, crates) {
             let m = prog.record_error(prog.def(imp).file, pos, "typeck", message);
             self.err_sink.get_mut().unwrap_or_else(|e| e.into_inner()).push(m);
         }
@@ -1056,16 +1071,31 @@ impl Tcx {
         self.declarations.prepare(prog, loaded, own_crate, visible);
         self.declarations.invalidate(defs);
         self.lang_items.collect(prog, defs, &mut self.errors);
+        // a crate added whole (a check's suffix over a collected image) has headers and
+        // definitions by the thousand: lowered on the pool as `collect_all` lowers them
+        let pooled = own_crate && !loaded && defs.len() >= POOLED_ADDITION;
+        let impls: Vec<DefId> = defs.iter().copied().filter(|&d| prog.def(d).kind == DefKind::Impl).collect();
+        let mut heads = if pooled {
+            par_map(&impls, |&d| {
+                let state = crate::tcx::EvalState::new();
+                let cx = &EvalCx::new(prog, self, TypingEnv::fully_monomorphized(&prog), &state);
+                cx.state.par_impls.set(true);
+                let h = self.impl_head_captured(cx, prog, prog.def(d).sub as usize);
+                cx.state.par_impls.set(false);
+                h
+            }).into_iter()
+        } else { Vec::new().into_iter() };
         let mut impls_added = Vec::new();
-        for &d in defs {
-            if prog.def(d).kind != DefKind::Impl {
-                continue;
-            }
+        for d in impls {
             let ii = prog.def(d).sub as usize;
-            let h = match self.impl_head_captured(cx, prog, ii) {
-                Some(h) => h,
-                None => continue,
+            // a header lowered on the pool that read the impl tables is lowered again, with
+            // exactly the impls before it recorded
+            let h = match heads.next() {
+                Some(Some(h)) if !h.reads_impls => Some(h),
+                Some(None) => None,
+                _ => self.impl_head_captured(cx, prog, ii),
             };
+            let Some(h) = h else { continue };
             self.err_sink.get_mut().unwrap_or_else(|e| e.into_inner()).extend(h.errors);
             let st = h.self_ty;
             self.impl_self.insert(d, st);
@@ -1089,9 +1119,14 @@ impl Tcx {
             self.resolve_impl_bounds(cx, d, prog);
         }
         let adts: Vec<DefId> = defs.iter().copied().filter(|d| matches!(prog.def(*d).kind, DefKind::Struct | DefKind::Enum | DefKind::Union)).collect();
-        for d in adts {
-            let p = self.adt_parts_captured(cx, prog, d);
-            self.apply_adt(d, p);
+        if pooled {
+            let parts = par_map(&adts, |&d| self.adt_parts_captured(&EvalCx::new(prog, self, TypingEnv::fully_monomorphized(&prog), &crate::tcx::EvalState::new()), prog, d));
+            for (d, p) in adts.into_iter().zip(parts) { self.apply_adt(d, p); }
+        } else {
+            for d in adts {
+                let p = self.adt_parts_captured(cx, prog, d);
+                self.apply_adt(d, p);
+            }
         }
         for &d in defs {
             match prog.def(d).kind {

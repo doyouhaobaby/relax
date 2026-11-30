@@ -2854,11 +2854,12 @@ unsafe fn compile_all(up: *mut Unit, seeds: &[crate::program::DefId]) -> Vec<(u3
     let jobs = std::env::var("RELAX_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0)
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()).min(8));
     // the run's reclamation (jit::settle_drop: RIR, checked bodies, templates of compiled
-    // slots) once the process grew SETTLE_GROWTH since the last one (looked at every 2,000
+    // slots) once the process grew `settle_growth` (a share of the machine's memory,
+    // jit::compile_settle_growth) since the last one (looked at every 2,000
     // compiled slots), so a whole-program check keeps the working set of a run, not every body
     // it ever built (a large app went past 18 GB without it). Dropped RIR is rebuilt for inlining:
     // settling every 20,000 slots made a large app's compile 4x slower.
-    const SETTLE_GROWTH: u64 = 3 << 30;
+    let settle_growth = jit::compile_settle_growth(crate::stack::physical_memory() as u64);
     let compiled = AtomicUsize::new(0);
     let settled_at = AtomicUsize::new(0);
     let settled_rss = std::sync::atomic::AtomicU64::new(crate::memstat::resident() as u64);
@@ -2911,7 +2912,7 @@ unsafe fn compile_all(up: *mut Unit, seeds: &[crate::program::DefId]) -> Vec<(u3
                     let n = compiled.fetch_add(1, Ordering::Relaxed) + 1;
                     let at = settled_at.load(Ordering::Relaxed);
                     if n >= at + 2_000 && settled_at.compare_exchange(at, n, Ordering::AcqRel, Ordering::Relaxed).is_ok()
-                        && crate::memstat::resident() as u64 > settled_rss.load(Ordering::Relaxed) + SETTLE_GROWTH {
+                        && crate::memstat::resident() as u64 > settled_rss.load(Ordering::Relaxed) + settle_growth {
                         let _job = jit::compile_job();
                         let mut d = crate::owner::call(crate::owner::Class::Program, || jit::settle_drop(up));
                         d.release();
