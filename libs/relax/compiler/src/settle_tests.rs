@@ -2128,9 +2128,9 @@ fn a_preempted_check_gives_way_to_a_pause() {
                 loop {
                     let jit = [sites.try_lock().is_ok(), if released { code.try_write().is_ok() } else { code.try_read().is_ok() },
                         queue::queue().try_lock().is_ok(), queue::AHEAD_INBOX.try_lock().is_ok(),
-                        TIER_ACTIVE.try_lock().is_ok(), O2_SEEN.try_lock().is_ok()];
+                        TIER_ACTIVE.try_lock().is_ok(), O2_SEEN.try_lock().is_ok(), crate::harness::reach::fork_lock_free()];
                     let vfs = crate::vfs::fork_locks_available(released);
-                    if !released || (jit, vfs) == ([true; 6], [true; 7]) || start.elapsed().as_secs() >= 10 {
+                    if !released || (jit, vfs) == ([true; 7], [true; 7]) || start.elapsed().as_secs() >= 10 {
                         break (jit, vfs);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(2));
@@ -2140,8 +2140,8 @@ fn a_preempted_check_gives_way_to_a_pause() {
         fork_prepare();
         let during = probe(false);
         fork_parent();
-        assert_eq!(during, ([false; 6], [false; 7]), "prepare must hold every JIT and VFS lock");
-        assert_eq!(probe(true), ([true; 6], [true; 7]), "parent must release every JIT and VFS lock");
+        assert_eq!(during, ([false; 7], [false; 7]), "prepare must hold every JIT and VFS lock");
+        assert_eq!(probe(true), ([true; 7], [true; 7]), "parent must release every JIT and VFS lock");
 
         let (stage, progress) = std::sync::mpsc::channel();
         let address = up as usize;

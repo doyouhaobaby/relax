@@ -2913,10 +2913,12 @@ pub(crate) fn fork_prepare() {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     os::mem::fork_prepare();
     fork_locks::prepare();
+    crate::harness::reach::fork_prepare();
 }
 
 #[cfg(unix)]
 pub(crate) fn fork_parent() {
+    crate::harness::reach::fork_release();
     crate::vfs::fork_parent();
     fork_locks::release();
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2929,6 +2931,7 @@ pub(crate) fn fork_parent() {
 pub(crate) fn fork_child() {
     relax_session::sync::fork_child();
     crate::zone_alloc::close_for_fork_child();
+    crate::harness::reach::fork_release();
     crate::vfs::fork_child();
     fork_locks::release();
     crate::domain_res::fork_child();
