@@ -1045,3 +1045,166 @@ fn an_app_check_reads_the_globs_of_unchecked_crates_as_rustc_does() {
     assert!(dup.0.is_some_and(|c| c != 0) && lines.len() == 5 && lines.iter().all(|l| l.contains("ambiguous_glob_imports") && !l.contains("E0659")), "{}", dup.1);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A workspace app and a dependency outside it, checked as `makepad check app_pkg` checks them
+/// (`app_check_child`): the app check does not check the dependency, and one cache serves the
+/// checks.
+struct AppAndDep(std::path::PathBuf);
+
+impl AppAndDep {
+    fn new(name: &str, app: &str, dep: &str) -> AppAndDep {
+        let this = AppAndDep(package(name, &[]));
+        this.write("ws/Cargo.toml", "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n");
+        this.write("ws/app/Cargo.toml", "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n[dependencies]\ndep = { path = \"../../dep\" }\n");
+        this.write("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n");
+        this.write("ws/app/lib.rs", app);
+        this.write("dep/lib.rs", dep);
+        this
+    }
+
+    fn write(&self, file: &str, src: &str) {
+        let path = self.0.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, src).unwrap();
+    }
+
+    /// (exit code, stderr)
+    fn check(&self) -> (i32, String) {
+        let out = crate::test_child::output(std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "check_reuse_tests::app_check_child", "--nocapture", "--test-threads=1", "--format=terse"])
+            .env(APP_CHILD, self.0.join("ws")).env("RELAX_CACHE_DIR", self.0.join("cache"))
+            .env_remove("RELAX_LINT_FLAGS").env_remove("RELAX_WORKSPACE").env_remove("RELAX_CACHE").env_remove("RELAX_CHECK_EAGER"));
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
+        let code = stderr.lines().find_map(|l| l.strip_prefix("app child exit ")).map(|c| c.parse().unwrap());
+        (code.expect("the child's exit line"), stderr.into_owned())
+    }
+}
+
+impl Drop for AppAndDep {
+    fn drop(&mut self) {
+        if !std::thread::panicking() { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+}
+
+/// The checked crates whose verdicts a check reused.
+fn unchanged_crates(stderr: &str) -> usize {
+    stderr.lines().find_map(|l| l.strip_prefix("relax check: ")?.split_once(" crates unchanged since a passing check"))
+        .map_or(0, |(n, _)| n.split(' ').next().unwrap().parse().unwrap())
+}
+
+/// The bodies a check replayed from stored verdicts.
+fn replayed_bodies(stderr: &str) -> usize {
+    stderr.lines().find_map(|l| l.strip_prefix("relax check: ")?.split_once(" bodies replayed from stored verdicts"))
+        .map_or(0, |(n, _)| n.split(' ').next().unwrap().parse().unwrap())
+}
+
+/// A dependency the check does not check enters the keys of the crates above it by its interface:
+/// an edit in a plain fn body of it replays their crate verdict, and beside an edit of their own
+/// their other bodies'. An edit of what their checks can read -- a const fn's body, an exported
+/// macro, a signature, the body behind an `impl Trait` return, a static's value -- checks them
+/// again, and the error each brings is reported.
+#[test]
+fn an_unchecked_dependency_is_keyed_by_its_interface() {
+    if std::env::var_os(CHILD).is_some() || std::env::var_os(EARLY_CHILD).is_some() || std::env::var_os(APP_CHILD).is_some() || std::env::var_os(TARGET_CHILD).is_some() { return; }
+    let dep = "pub fn value() -> u32 { 7 }\npub const fn len() -> usize { 3 }\n\
+        #[macro_export]\nmacro_rules! pick { () => { 1u32 } }\npub fn sig() -> u32 { 1 }\n\
+        pub fn shown() -> impl core::fmt::Debug { 1u32 }\n\
+        pub static WIDTH: usize = 2;\npub const COPY: usize = WIDTH;\n";
+    let app = |n: u32| format!("fn needs_send<T: Send>(_: T) {{}}\n\
+        pub fn top() -> u32 {{ dep::value() + dep::pick!() + dep::sig() }}\n\
+        pub fn array() -> usize {{ let a: [u8; dep::len()] = [0; 3]; a.len() }}\n\
+        pub fn copy() -> usize {{ let a: [u8; dep::COPY] = [0; 2]; a.len() }}\n\
+        pub fn send() {{ needs_send(dep::shown()) }}\n\
+        pub fn edited() -> u32 {{ {n} }}\n");
+    let ws = AppAndDep::new("unchecked-iface", &app(1), dep);
+    let cold = ws.check();
+    assert_eq!((cold.0, unchanged_crates(&cold.1)), (0, 0), "cold: {}", cold.1);
+    // a plain body of the dependency: the app's verdict stands
+    let body = dep.replace("pub fn value() -> u32 { 7 }", "pub fn value() -> u32 {\n    let v = 8;\n    v\n}");
+    ws.write("dep/lib.rs", &body);
+    let r = ws.check();
+    assert_eq!((r.0, unchanged_crates(&r.1)), (0, 1), "a body edit in the dependency: {}", r.1);
+    // beside an edit of the app's: its other bodies' verdicts stand
+    ws.write("dep/lib.rs", &body.replace("let v = 8;", "let v = 9;"));
+    ws.write("ws/app/lib.rs", &app(2));
+    let r = ws.check();
+    assert_eq!((r.0, unchanged_crates(&r.1)), (0, 0), "a body edit in both: {}", r.1);
+    assert!(replayed_bodies(&r.1) >= 4, "a body edit in both replays the app's other bodies: {}", r.1);
+    for (what, old, new, code) in [
+        ("a const fn's body", "pub const fn len() -> usize { 3 }", "pub const fn len() -> usize { 4 }", "E0308"),
+        ("an exported macro", "() => { 1u32 }", "() => { 1u64 }", "E0308"),
+        ("a signature", "pub fn sig() -> u32 { 1 }", "pub fn sig() -> u64 { 1 }", "E0308"),
+        ("the body behind an impl Trait return", "-> impl core::fmt::Debug { 1u32 }", "-> impl core::fmt::Debug { std::marker::PhantomData::<*const u8> }", "E0277"),
+        ("a static a constant reads", "pub static WIDTH: usize = 2;", "pub static WIDTH: usize = 5;", "E0308"),
+    ] {
+        assert!(dep.contains(old), "{what}");
+        ws.write("dep/lib.rs", &dep.replace(old, new));
+        let r = ws.check();
+        assert!(r.0 != 0 && r.1.contains(code) && unchanged_crates(&r.1) == 0, "{what}: the app is checked again and {code} reported: {}", r.1);
+        // (with an edit of the app's too: no body verdict of the old interface stands)
+        ws.write("ws/app/lib.rs", &app(3));
+        let r = ws.check();
+        assert!(r.0 != 0 && r.1.contains(code) && replayed_bodies(&r.1) == 0, "{what}, with an app edit: {}", r.1);
+        ws.write("ws/app/lib.rs", &app(2));
+        ws.write("dep/lib.rs", dep);
+        let r = ws.check();
+        assert_eq!(r.0, 0, "{what} undone: {}", r.1);
+    }
+}
+
+/// A check keeps the earlier checks' verdicts when its dependencies are many: each has an
+/// interface table in the store, and an edit undone finds the verdict of before it.
+#[test]
+fn many_unchecked_dependencies_keep_the_earlier_verdicts() {
+    if std::env::var_os(CHILD).is_some() || std::env::var_os(EARLY_CHILD).is_some() || std::env::var_os(APP_CHILD).is_some() || std::env::var_os(TARGET_CHILD).is_some() { return; }
+    const MORE: usize = 90;
+    let app = |n: u32| format!("pub fn edited() -> u32 {{ dep::value() + {n} }}\n");
+    let ws = AppAndDep::new("many-deps", &app(1), "pub fn value() -> u32 { 7 }\n");
+    let mut deps = String::new();
+    for i in 0..MORE {
+        ws.write(&format!("more{i}/Cargo.toml"), &format!("[package]\nname = \"more{i}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n"));
+        ws.write(&format!("more{i}/lib.rs"), "pub fn f() {}\n");
+        deps.push_str(&format!("more{i} = {{ path = \"../../more{i}\" }}\n"));
+    }
+    ws.write("ws/app/Cargo.toml", &format!("[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n[dependencies]\ndep = {{ path = \"../../dep\" }}\n{deps}"));
+    let cold = ws.check();
+    assert_eq!((cold.0, unchanged_crates(&cold.1)), (0, 0), "cold: {}", cold.1);
+    for n in [2, 3] {
+        ws.write("ws/app/lib.rs", &app(n));
+        let r = ws.check();
+        assert_eq!((r.0, unchanged_crates(&r.1)), (0, 0), "edit {n}: {}", r.1);
+    }
+    ws.write("ws/app/lib.rs", &app(1));
+    let r = ws.check();
+    assert_eq!((r.0, unchanged_crates(&r.1)), (0, 1), "the first edit undone finds the first check's verdict: {}", r.1);
+}
+
+/// The first check of a program with a `#[global_allocator]` stores std's verdicts and its
+/// collected image under the keys the next check looks them up by: the check after an edit checks
+/// no std body and restores the crates below the edited one, though a module of the edited crate
+/// that nothing names was loaded with the others.
+#[test]
+fn a_first_check_persists_std_and_the_collected_program() {
+    if std::env::var_os(CHILD).is_some() || std::env::var_os(EARLY_CHILD).is_some() || std::env::var_os(APP_CHILD).is_some() || std::env::var_os(TARGET_CHILD).is_some() { return; }
+    let app = |n: u32| format!("use std::alloc::{{GlobalAlloc, Layout, System}};\nmod idle;\n\
+        struct Counting;\n\
+        unsafe impl GlobalAlloc for Counting {{\n\
+            unsafe fn alloc(&self, l: Layout) -> *mut u8 {{ unsafe {{ System.alloc(l) }} }}\n\
+            unsafe fn dealloc(&self, p: *mut u8, l: Layout) {{ unsafe {{ System.dealloc(p, l) }} }}\n\
+        }}\n\
+        #[global_allocator]\nstatic ALLOCATOR: Counting = Counting;\n\
+        pub fn edited() -> u32 {{ dep::value() + {n} }}\n");
+    let ws = AppAndDep::new("first-persists", &app(1), "pub fn value() -> u32 { 7 }\n");
+    ws.write("ws/app/idle.rs", "#[allow(dead_code)]\nfn nothing_names_this() -> u32 { 1 }\n");
+    // the std bodies a check type-checked
+    let std_checked = |stderr: &str| stderr.lines().find_map(|l| l.split_once("std for the target: "))
+        .and_then(|(_, r)| r.split(", ").nth(1)?.split(' ').next()?.parse::<usize>().ok());
+    let cold = ws.check();
+    assert!(cold.0 == 0 && std_checked(&cold.1).is_some_and(|n| n > 0), "cold: {}", cold.1);
+    assert!(cold.1.contains("relax check: collected program recorded (true)"), "the cold check records the program: {}", cold.1);
+    ws.write("ws/app/lib.rs", &app(2));
+    let edit = ws.check();
+    assert_eq!((edit.0, std_checked(&edit.1)), (0, Some(0)), "the first edit checks no std body: {}", edit.1);
+    assert!(edit.1.contains("relax collected: restored "), "the first edit restores the program: {}", edit.1);
+}

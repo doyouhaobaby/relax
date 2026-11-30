@@ -6,22 +6,23 @@
 //! options, every `RELAX_*` variable (the command line's lint flags among them), the checked
 //! crates and the root, the crate as rustc is invoked on it (name, root, edition, cfg with the
 //! features, binary or not, test harness, its dependencies by alias) and the text of every file of
-//! it; and of each crate of its dependency closure, the text when that crate is not checked (std,
-//! a registry crate), the text of its whole closure when it is a proc-macro crate (its code makes
-//! the expansions), and its identity when it is checked too. The file hashes are the front's
+//! it; and of each crate of its dependency closure, the text of its whole closure when it is a
+//! proc-macro crate (its code makes the expansions), its identity when its interface stands for it
+//! (a checked crate, or another one can edit: `interface_stands_for`), and else its text (std, a
+//! published crate). The file hashes are the front's
 //! (ParsedFile::source_hash: the graph certificate's memo on a warm start).
 //!
 //! Inputs outside the crate key travel with the verdict and are checked before it is used:
-//! the interface of each checked crate of the closure (cache/items.rs: its items outside the fn
+//! the interface of each such crate of the closure (cache/items.rs: its items outside the fn
 //! bodies that are holes; a file the load skipped by its text), and what a type check reads
 //! beyond it (items.rs `check_extra`: the statics with their initializers, and the file's places
 //! where a constant can read a position), as one always node per file; the macro inputs outside
 //! the source that the crate and its closure read (include_str!, include!, env!: session sip.rs
 //! late inputs, which lazily parsed bodies read after the load); and the text of every other crate
-//! a stored diagnostic points into. So a body edit in a dependency checks that dependency again,
-//! not every crate above it.
+//! a stored diagnostic points into. So a body edit in a dependency checks that dependency again
+//! when it is checked, and no crate above it.
 //!
-//! An interface that changed is compared by node (`KIND_TABLE` holds each checked crate's
+//! An interface that changed is compared by node (`KIND_TABLE` holds each such crate's
 //! interface as the nodes of the code cache's item graph, cache/deps.rs check_nodes, those of the
 //! fragments its item macros expanded into among them): what a crate's check takes from another
 //! crate reaches it through a name its text or its macro expansions write (the verdict holds them:
@@ -77,7 +78,7 @@ use crate::sip::Sip128;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 const KIND_CRATE: u32 = 1;
 const KIND_RUN: u32 = 2;
 /// a checked crate's interface by node (`Table`), under its identity and interface hash
@@ -102,7 +103,8 @@ struct Verdict {
     late: Vec<(String, u8, String, u128)>,
     /// (crate identity, its text): the other crates its diagnostics point into
     refs: Vec<(u128, u128)>,
-    /// (crate identity, its interface): the checked crates of its closure, as it was checked
+    /// (crate identity, its interface): the crates of its closure keyed by interface, as it was
+    /// checked
     deps: Vec<(u128, u128)>,
     /// the names the crate's text and its macro expansions write, sorted (cache.rs text_names)
     names: Vec<u64>,
@@ -171,7 +173,8 @@ pub(crate) struct Reuse {
     /// a hit's late input names as stored (a rewrite keeps them, including restored hits)
     late_names: Vec<Option<Vec<u8>>>,
     closures: Vec<Vec<u32>>,
-    /// by crate: checked, non-proc-macro and in some checked crate's closure
+    /// by crate: in some checked crate's closure and keyed there by its interface (checked, or
+    /// `interface_stands_for`; no proc macro crate)
     iface_of: Vec<bool>,
     /// by crate: a constant in it can read a position with no `caller` token (items.rs places_crates)
     places: Vec<bool>,
@@ -181,7 +184,7 @@ pub(crate) struct Reuse {
     /// by crate: identity, text
     idents: Vec<u128>,
     texts: Vec<u128>,
-    /// by crate, of the checked crates some checked crate depends on: head, interface hash, files
+    /// by crate, of the crates `iface_of` marks: head, interface hash, files
     /// (CurFile), whether the store holds that interface's table
     heads: Vec<u128>,
     ifaces: Vec<u128>,
@@ -191,7 +194,8 @@ pub(crate) struct Reuse {
     digests: Vec<Option<std::sync::Arc<crate::cache::FileDigest>>>,
     /// by crate: its interface's table now, once made (`Dirty::of`, `record`)
     tables: Vec<Option<Table>>,
-    /// parallel to `checked`: (identity, interface) of the checked crates of its closure, now
+    /// parallel to `checked`: (identity, interface) of the crates of its closure keyed by
+    /// interface, now
     deps: Vec<Vec<(u128, u128)>>,
     /// parallel to `checked`: a hit whose verdict was checked against interfaces that changed since
     /// (stored again with today's)
@@ -270,6 +274,25 @@ pub(crate) fn env_key(prog: &Program) -> u128 {
         h.str(&v);
     }
     h.finish128()
+}
+
+/// Features under which a fn body no signature marks is read from another crate: a hidden type
+/// defined through a type alias or an associated type (its auto traits leak to the callers), and
+/// the methods of a const trait impl, which a caller's constant evaluates. The interface leaves
+/// such a body out (items.rs holes).
+const BODY_READING_FEATURES: [&str; 3] = ["type_alias_impl_trait", "impl_trait_in_assoc_type", "const_trait_impl"];
+
+/// Whether unchecked crate `c` enters the keys of the crates above it by its interface, as a
+/// checked one does, not by its text: a body edit in it then checks nothing above it. Not for std
+/// and published crates (they do not change: their text costs less to key than their interface),
+/// nor in the check of a build, whose monomorphization reads generic bodies
+/// (Options::post_mono), nor for a crate with a feature under which a caller reads a plain body
+/// (BODY_READING_FEATURES). Proc macro crates are the callers' (their code makes the expansions).
+fn interface_stands_for(prog: &Program, c: u32) -> bool {
+    !prog.session.options.post_mono
+        && !crate::check::std_crate(prog, c)
+        && !crate::check::published_root(prog.crates[c as usize].root_path())
+        && !BODY_READING_FEATURES.iter().any(|f| prog.crates[c as usize].features(prog).has(f))
 }
 
 /// The crate's identity: as rustc is invoked on it.
@@ -556,10 +579,11 @@ impl Reuse {
         let mut is_checked = vec![false; n];
         for &c in &checked { is_checked[c as usize] = true; }
         let closures: Vec<Vec<u32>> = checked.iter().map(|&c| crate::check::dependency_closure(prog, c)).collect();
-        // the checked crates some checked crate depends on: their interfaces
+        // the crates some checked crate depends on whose interface stands for them: the checked
+        // ones, and the other crates one can edit (interface_stands_for)
         let mut iface_of = vec![false; n];
-        for d in closures.iter().flatten() {
-            if is_checked[*d as usize] && !prog.crates[*d as usize].proc_macro { iface_of[*d as usize] = true; }
+        for &d in closures.iter().flatten() {
+            if !prog.crates[d as usize].proc_macro && (is_checked[d as usize] || interface_stands_for(prog, d)) { iface_of[d as usize] = true; }
         }
         let skipped = skipped_files(prog, None);
         let text_files = crate_files(prog, &skipped);
@@ -682,7 +706,7 @@ impl Reuse {
                 };
                 let late_ok = v.late.iter().all(|(c, k, name, h)| *late_memo.entry((c.clone(), *k, name.clone())).or_insert_with(|| late_now(c, *k, name)) == *h);
                 let refs_ok = v.refs.iter().all(|(i, t)| by_ident.get(i).is_some_and(|&c| r.texts[c as usize] == *t));
-                // (the key holds the checked crates of the closure by identity: these are they)
+                // (the key holds the closure's interface-keyed crates by identity: these are they)
                 if !late_ok || !refs_ok || v.deps.len() != r.deps[j].len() {
                     if trace {
                         let late = v.late.iter().find(|(c, k, name, h)| late_memo.get(&(c.clone(), *k, name.clone())).is_some_and(|now| now != h));
@@ -885,8 +909,12 @@ impl Reuse {
         }
         new.extend(self.bodies_new.drain(..).map(|(key, payload)| crate::pack::NewEntry { key, kind: KIND_BODIES, payload }));
         if new.is_empty() { return; }
-        // a store that holds many checks' worth of verdicts starts again from this check's
-        let drop_all = self.store_entries > 8 * self.checked.len() + 64;
+        // a store that holds many checks' worth of verdicts starts again from this check's (each
+        // interface it holds a table of is one entry of a first check: without them in the bound an
+        // app with a hundred dependencies started again at every check, and a reverted edit found
+        // no verdict)
+        let tables = self.iface_of.iter().filter(|&&i| i).count();
+        let drop_all = self.store_entries > 8 * self.checked.len() + 2 * tables + 64;
         if drop_all {
             new.extend(self.bodies_keep.drain(..).map(|(key, payload)| crate::pack::NewEntry { key, kind: KIND_BODIES, payload }));
             for j in 0..self.checked.len() {
@@ -917,11 +945,11 @@ impl Reuse {
     pub(crate) fn complete(&self) -> bool { self.complete }
 
     /// The late inputs (as `late` holds them) checked crate `j`'s check rests on: its own, its
-    /// proc-macro dependencies' and theirs (their code runs in the expansions), an unchecked
-    /// dependency's but those read in a hole body (sip.rs LATE_HOLE: no other crate's check sees
-    /// one; the crate's text is in the key), and a checked, non-proc-macro dependency's only where
-    /// that one's interface reads them by value (a hole body is no caller's, an item expansion is
-    /// interface text already). So a value read only in a dependency's fn bodies (the
+    /// proc-macro dependencies' and theirs (their code runs in the expansions), those of a
+    /// dependency keyed by its text but those read in a hole body (sip.rs LATE_HOLE: no other
+    /// crate's check sees one; the crate's text is in the key), and those of a dependency keyed by
+    /// its interface only where that interface reads them by value (a hole body is no caller's, an
+    /// item expansion is interface text already). So a value read only in a dependency's fn bodies (the
     /// `env!("CARGO_MANIFEST_DIR")` of a resource path) checks no crate above it again.
     fn late_of<'a>(&self, prog: &Program, j: usize, late: &'a [(String, u8, String, u128)]) -> Vec<&'a (String, u8, String, u128)> {
         let name_of = |d: u32| prog.syms.str(prog.crates[d as usize].name);
@@ -980,7 +1008,7 @@ impl Reuse {
     /// The key of checked crate `c`'s body verdicts (check_bodies.rs): what each of its bodies'
     /// checks rests on besides the body's own text -- the crate key's parts without the crate's
     /// text (the environment, the checked set, the crate's head, binary or not, test harness, its
-    /// closure), the crate's own interface and its checked dependencies' interfaces (an interface
+    /// closure), the crate's own interface and its interface-keyed dependencies' interfaces (an interface
     /// change is a new key). The crate's file digests are kept (`digest`).
     pub(crate) fn body_base(&mut self, prog: &Program, c: u32) -> Option<u128> {
         let j = self.checked.binary_search(&c).ok()?;

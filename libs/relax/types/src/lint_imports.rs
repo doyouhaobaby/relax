@@ -19,6 +19,7 @@ use crate::lint::{self, Lint};
 use crate::program::{DefId, DefKind, Program, NO_DEF};
 use crate::tcx::Tcx;
 use crate::lexer::T;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 pub const UNUSED_IMPORTS: Lint = lint::lint("unused_imports");
@@ -88,27 +89,28 @@ pub fn note_scope_traits(prog: &Program, krate: u32, m: u32, item: &str) {
     }
 }
 
-/// An identifier token of a file and where it is written.
-struct Ident {
+/// A name a file writes as a macro (`name!(..)`, or inside an attribute: `#[name]`,
+/// `#[derive(name)]`) and where it is written. The text is the file's.
+struct Ident<'a> {
     /// the call site for tokens of macro expansions
     site: u32,
-    name: String,
-    /// the segment before it when written after `::` (`m1::f`: `m1`)
-    prefix: Option<String>,
-    /// all the segments before it (`crate::kit::f`: `crate`, `kit`); empty without a prefix
-    path: Vec<String>,
-    /// written as a macro: `name!(..)` or inside an attribute (`#[name]`, `#[derive(name)]`)
-    mac: bool,
+    name: Cow<'a, str>,
+    /// written after `::` (`m1::name`)
+    prefixed: bool,
+    /// the segments before it (`crate::kit::name`: `crate`, `kit`); empty without a prefix
+    path: Vec<Cow<'a, str>>,
 }
 
-struct FileTokens {
-    /// identifiers by site position (outside `use` items)
-    idents: Vec<Ident>,
+struct FileTokens<'a> {
+    /// the macro names by site position (outside `use` items)
+    idents: Vec<Ident<'a>>,
 }
 
-fn scan_tokens(prog: &Program, file: u32) -> FileTokens {
+fn scan_tokens(prog: &Program, file: u32) -> FileTokens<'_> {
     let pf = &prog.files[file as usize];
     let mut idents = Vec::new();
+    // (tokens come in position order: their call sites are found walking forward)
+    let mut sites = pf.diagnostic_positions();
     // the file's own tokens, then its macro expansions' (they follow its Eof) and the expansions
     // of its lazily parsed bodies (derive output among them): what an expansion writes is written
     // at its call site, as rustc resolves a derive's output in the item's scope
@@ -116,7 +118,7 @@ fn scan_tokens(prog: &Program, file: u32) -> FileTokens {
     for t in pf.toks.iter().chain(pf.parts().flat_map(|p| p.toks.iter())) {
         if t.kind != T::Eof { kinds.push((t.kind, t.lo, t.hi)); }
     }
-    let text = |k: usize| String::from_utf8_lossy(pf.bytes(kinds[k].1, kinds[k].2)).into_owned();
+    let text = |k: usize| -> Cow<'_, str> { String::from_utf8_lossy(pf.bytes(kinds[k].1, kinds[k].2)) };
     let mut in_use = false;
     // the token index a macro call's arguments end at: names there may be pasted into paths
     let mut mac_end = 0usize;
@@ -159,9 +161,14 @@ fn scan_tokens(prog: &Program, file: u32) -> FileTokens {
                 let prev = if k > 0 { Some(kinds[k - 1].0) } else { None };
                 if prev == Some(T::Dot) && k >= mac_end { continue; }
                 if in_macro_use && k < attr_end { continue; }
-                let name = text(k);
-                let name = name.strip_prefix("r#").map(str::to_string).unwrap_or(name);
-                let prefix = if prev == Some(T::PathSep) && k >= 2 { Some(text(k - 2)) } else { None };
+                let mac = k < attr_end || (k + 2 < kinds.len() && kinds[k + 1].0 == T::Not && matches!(kinds[k + 2].0, T::OpenParen | T::OpenBracket | T::OpenBrace));
+                // (only a macro's name is read: the others are no work)
+                if !mac { continue; }
+                let name = match text(k) {
+                    Cow::Borrowed(n) => Cow::Borrowed(n.strip_prefix("r#").unwrap_or(n)),
+                    Cow::Owned(n) => Cow::Owned(n.strip_prefix("r#").map(str::to_string).unwrap_or(n)),
+                };
+                let prefixed = prev == Some(T::PathSep) && k >= 2;
                 let mut path = Vec::new();
                 let mut j = k;
                 while j >= 2 && kinds[j - 1].0 == T::PathSep && matches!(kinds[j - 2].0, T::Ident | T::RawIdent | T::KwSelfValue | T::KwSuper | T::KwCrate) {
@@ -169,13 +176,12 @@ fn scan_tokens(prog: &Program, file: u32) -> FileTokens {
                     j -= 2;
                 }
                 path.reverse();
-                let mac = k < attr_end || (k + 2 < kinds.len() && kinds[k + 1].0 == T::Not && matches!(kinds[k + 2].0, T::OpenParen | T::OpenBracket | T::OpenBrace));
-                idents.push(Ident { site: pf.diagnostic_pos(lo), name, prefix, path, mac });
+                idents.push(Ident { site: sites.at(lo), name, prefixed, path });
             }
             T::RawBody => {
                 // the unparsed body of a macro: its words are names written at the call
-                let site = pf.diagnostic_pos(lo);
-                let bytes = pf.bytes(kinds[k].1, kinds[k].2).to_vec();
+                let site = sites.at(lo);
+                let bytes: &[u8] = pf.bytes(kinds[k].1, kinds[k].2);
                 let mut i = 0;
                 while i < bytes.len() {
                     if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
@@ -185,18 +191,17 @@ fn scan_tokens(prog: &Program, file: u32) -> FileTokens {
                         while p > 0 && bytes[p - 1].is_ascii_whitespace() { p -= 1; }
                         // a method or field name is no path
                         if p > 0 && bytes[p - 1] == b'.' { continue; }
+                        let mut a = i;
+                        while a < bytes.len() && bytes[a].is_ascii_whitespace() { a += 1; }
+                        if !(a < bytes.len() && bytes[a] == b'!' && bytes.get(a + 1) != Some(&b'=')) { continue; }
                         let prefix = if p >= 2 && &bytes[p - 2..p] == b"::" {
                             let mut e = p - 2;
                             while e > 0 && bytes[e - 1].is_ascii_whitespace() { e -= 1; }
                             let mut b = e;
                             while b > 0 && (bytes[b - 1].is_ascii_alphanumeric() || bytes[b - 1] == b'_') { b -= 1; }
-                            Some(String::from_utf8_lossy(&bytes[b..e]).into_owned())
+                            Some(String::from_utf8_lossy(&bytes[b..e]))
                         } else { None };
-                        let mut a = i;
-                        while a < bytes.len() && bytes[a].is_ascii_whitespace() { a += 1; }
-                        let mac = a < bytes.len() && bytes[a] == b'!' && bytes.get(a + 1) != Some(&b'=');
-                        let path = prefix.iter().cloned().collect();
-                        idents.push(Ident { site, name: String::from_utf8_lossy(&bytes[s..i]).into_owned(), prefix, path, mac });
+                        idents.push(Ident { site, name: String::from_utf8_lossy(&bytes[s..i]), prefixed: prefix.is_some(), path: prefix.into_iter().collect() });
                     } else {
                         i += 1;
                     }
@@ -427,7 +432,7 @@ pub fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems, reach:
             let a = toks.idents.partition_point(|i| i.site < lo);
             for id in &toks.idents[a..] {
                 if id.site >= hi { break; }
-                if id.mac && id.prefix.is_none() { names.insert(id.name.clone()); }
+                if !id.prefixed { names.insert(id.name.to_string()); }
             }
         }
         macro_closure(prog, &mut names);
@@ -565,7 +570,7 @@ fn unused_extern_crates(prog: &Program, sc: &Scope<'_>, out: &mut Reports<'_>) {
 /// `m` (`use super::*`, transitively through glob re-imports), a macro call by path that resolves
 /// to `m` (`crate::kit::name!(..)`), and a `use` whose path goes through `m`
 /// (`use crate::codec::{name, ..}` reaching `pub(crate) use name;`).
-fn macro_reach(prog: &Program, c: &crate::lint_dead::CrateItems, scopes: &[Scope<'_>], tokens: &HashMap<u32, FileTokens>, written: &[HashSet<String>]) -> HashMap<u32, HashSet<String>> {
+fn macro_reach(prog: &Program, c: &crate::lint_dead::CrateItems, scopes: &[Scope<'_>], tokens: &HashMap<u32, FileTokens<'_>>, written: &[HashSet<String>]) -> HashMap<u32, HashSet<String>> {
     use crate::ast::SegKind;
     let seg = |t: &str| -> (SegKind, crate::program::Sym) {
         let kind = match t { "self" => SegKind::SelfValue, "super" => SegKind::Super, "crate" => SegKind::Crate, _ => SegKind::Ident };
@@ -581,10 +586,10 @@ fn macro_reach(prog: &Program, c: &crate::lint_dead::CrateItems, scopes: &[Scope
             let a = toks.idents.partition_point(|i| i.site < lo);
             for id in &toks.idents[a..] {
                 if id.site >= hi { break; }
-                if !id.mac || id.path.is_empty() { continue; }
+                if id.path.is_empty() { continue; }
                 let segs: Vec<_> = id.path.iter().map(|t| seg(t)).collect();
                 if let Some(m) = prog.resolve_mod_path(sc.module, false, &segs, false, false).and_then(module_of) {
-                    reached.entry(m).or_default().insert(id.name.clone());
+                    reached.entry(m).or_default().insert(id.name.to_string());
                 }
             }
         }

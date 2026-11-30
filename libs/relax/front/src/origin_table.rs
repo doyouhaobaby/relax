@@ -514,6 +514,13 @@ impl<'a, K: Kind> OSegRef<'a, K> {
         i.checked_sub(1).map(|i| (nb + i, self.own[i]))
     }
 
+    /// `floor` for keys asked in rising order (FloorCursor).
+    pub fn floor_cursor(self) -> FloorCursor<'a, K> {
+        let mut c = FloorCursor { seg: self, base: self.base.map(|b| b.iter()), i: 0, key: 0, at: None, next: None };
+        c.next = c.read();
+        c
+    }
+
     /// The row `slice::binary_search_by_key(&key, ..)` lands on, as the origin lookups use it:
     /// the matching row, else the one before the insertion point.
     pub fn floor_exact(&self, key: u32) -> Option<(usize, K::Item)> {
@@ -521,6 +528,58 @@ impl<'a, K: Kind> OSegRef<'a, K> {
         let r = binary_search_at(self.len(), |i| K::key(&self.get(i).unwrap()).cmp(&key));
         let i = match r { Ok(i) => i, Err(i) => i.checked_sub(1)? };
         Some((i, self.get(i).unwrap()))
+    }
+}
+
+/// `OSegRef::floor` for a run of lookups whose keys rise (the tokens of a file in order): it walks
+/// on from the last answer, decoding each row once, where each `floor` searches the blocks and
+/// decodes up to a block of rows again. Keys far ahead skip whole blocks. A key behind the last
+/// one, and a table whose keys do not rise, are answered by `floor` itself: the answers are
+/// `floor`'s for any keys.
+pub struct FloorCursor<'a, K: Kind> {
+    seg: OSegRef<'a, K>,
+    /// the base's rows from row `i + 1` on (while `next` is a base row)
+    base: Option<Iter<'a, K>>,
+    /// the index of `next`
+    i: usize,
+    /// the highest key walked to, and the last row at most it
+    key: u32,
+    at: Option<(usize, K::Item)>,
+    next: Option<K::Item>,
+}
+
+impl<K: Kind> FloorCursor<'_, K> {
+    /// Row `i`, the base's read in order.
+    fn read(&mut self) -> Option<K::Item> {
+        match self.i.checked_sub(self.seg.base_len()) {
+            Some(k) => self.seg.own.get(k).copied(),
+            None => self.base.as_mut().and_then(Iterator::next),
+        }
+    }
+
+    /// The last row whose key is at most `key`, and its index (`OSegRef::floor`).
+    pub fn floor(&mut self, key: u32) -> Option<(usize, K::Item)> {
+        if !self.seg.sorted || key < self.key { return self.seg.floor(key); }
+        self.key = key;
+        // a later block starts at or before `key`: walk on from the last such block
+        if let Some(base) = self.seg.base {
+            let (mut lo, mut hi) = (self.i / BLOCK + 1, base.blocks());
+            if lo < hi && base.index(lo).0 <= key {
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if base.index(mid).0 <= key { lo = mid + 1 } else { hi = mid }
+                }
+                self.i = (lo - 1) * BLOCK;
+                self.base = Some(base.iter_from(self.i));
+                self.next = self.read();
+            }
+        }
+        while let Some(row) = self.next.filter(|row| K::key(row) <= key) {
+            self.at = Some((self.i, row));
+            self.i += 1;
+            self.next = self.read();
+        }
+        self.at
     }
 }
 
@@ -644,6 +703,42 @@ mod tests {
                     assert_eq!(v.floor(key), want);
                     let want = match rows.binary_search_by_key(&key, |x| x.0) { Ok(i) => Some(i), Err(i) => i.checked_sub(1) }.map(|i| (i, rows[i]));
                     assert_eq!(v.floor_exact(key), want);
+                }
+            }
+        }
+    }
+
+    /// A cursor's answers are `floor`'s: rising keys step by step and in leaps past whole blocks,
+    /// repeated keys, keys behind the last one, over a table, appended rows and unsorted rows.
+    #[test]
+    fn a_floor_cursor_answers_as_floor_does() {
+        let mut rng = Rng(0x5eed);
+        for (nb, no) in [(0usize, 0usize), (0, 10), (1, 0), (64, 0), (65, 1), (130, 70), (1000, 0), (700, 300)] {
+            for sorted in [true, false] {
+                let mut rows = regions(&mut rng, nb + no, sorted);
+                // (equal keys: the last of them answers)
+                for i in (3..rows.len()).step_by(5) { if sorted { rows[i].0 = rows[i - 1].0; } }
+                if sorted { rows.sort_by_key(|r| r.0); }
+                let base = Table::<Regions>::from_rows(&rows[..nb]);
+                let mut seg = OSeg::on(&base);
+                for r in &rows[nb..] { seg.push(*r); }
+                let v = seg.view();
+                let top = rows.iter().map(|r| r.0).filter(|&k| k < u32::MAX - 10).max().unwrap_or(10) + 5;
+                for step in [1u32, 7, 997, 250_000] {
+                    let mut cursor = v.floor_cursor();
+                    let mut key = 0u32;
+                    let mut asked = 0;
+                    while key <= top && asked < 6000 {
+                        assert_eq!(cursor.floor(key), v.floor(key), "{nb}+{no} sorted {sorted} step {step} key {key}");
+                        assert_eq!(cursor.floor(key), v.floor(key), "asked again: {key}");
+                        if asked % 11 == 10 {
+                            let back = rng.next() % (key + 1);
+                            assert_eq!(cursor.floor(back), v.floor(back), "behind {key}: {back}");
+                        }
+                        key = key.saturating_add(1 + rng.next() % step);
+                        asked += 1;
+                    }
+                    for key in [top, u32::MAX] { assert_eq!(cursor.floor(key), v.floor(key), "the end: {key}"); }
                 }
             }
         }

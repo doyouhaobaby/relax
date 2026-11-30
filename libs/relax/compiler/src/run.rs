@@ -1119,6 +1119,21 @@ pub fn canonical_std_env() {
     }
 }
 
+/// Whether this check loads every file of its crates (Options::source_eager) instead of the demand
+/// plan's selection. A one-shot check does: it reads every body of the crates it checks, and
+/// planning what to leave out of the others costs more than loading it (a large app: a fifth of
+/// the cold wall and several hundred MB at its peak). A watch session (and the check server's)
+/// keeps the selection. `env` is RELAX_CHECK_EAGER: `0` plans a one-shot check as a run does,
+/// `1` loads a watch session eagerly too (a sweep's crate images then do not depend on the
+/// checked crate). A run (`check` false) is not this choice's.
+fn check_loads_eagerly(check: bool, watch: bool, env: Option<&str>) -> bool {
+    check && match env {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !watch,
+    }
+}
+
 fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session: Option<&mut Option<crate::serve::Session>>) -> i32 {
     let boot_start = std::time::SystemTime::now();
     // Restore before resolution so a failed replacement compile is a JIT verdict too.
@@ -1465,10 +1480,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // RELAX_CHECK_BUILD=1 (check only, internal): the check of a build, with rustc's
     // post-monomorphization errors (the UI suite's build-fail cases); `makepad check` is cargo check's
     driver_options.post_mono = check && std::env::var("RELAX_CHECK_BUILD").is_ok_and(|v| v == "1");
-    // RELAX_CHECK_EAGER=1 (check only): load every file of the provided crates instead of the demand
-    // plan's selection, so their front images do not depend on the checked crate (a sweep shares one
-    // read-only image cache)
-    driver_options.source_eager = check && std::env::var("RELAX_CHECK_EAGER").is_ok_and(|v| v == "1");
+    driver_options.source_eager = check_loads_eagerly(check, watch, std::env::var("RELAX_CHECK_EAGER").ok().as_deref());
     // kept: the session is process state (the program's threads hold it)
     let frozen = crate::zone_alloc::kept_with(|| std::sync::Arc::new(crate::Session { options: driver_options.clone(), runtime: sess.runtime.clone() }));
     let sess = &frozen;
@@ -2464,6 +2476,11 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         }
         // the collected image is the program as its load left it, before the bodies make their
         // types (a run's boot snapshot): the record at the end encodes this snapshot
+        // the cache's configuration names the program's #[global_allocator], which the root crate
+        // links (jit global_allocator_static_of): name the root before the first cache opens, as
+        // check_crate does. A cache opened without it keys std's verdicts under another
+        // configuration than the one later checks open, which then check std again.
+        crate::layout::set_root_crate(root);
         let mut boot_cache = if selftest { None } else { check_boot_cache(&mut u, options) };
         let (code, check_foreign) = match reuse.as_mut() {
             Some(r) => crate::check::check_crate_reusing(&mut u, root, &checked, pre, r),
@@ -2473,6 +2490,15 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             match foreign.iter_mut().find(|(old, _)| *old == name) {
                 Some(x) => x.1 += n,
                 None => foreign.push((name, n)),
+            }
+        }
+        // the app's checked bodies and the solver's cache go before std's check makes its own:
+        // nothing after the check reads them (a query would derive one again)
+        if !selftest {
+            // SAFETY: the check's threads are joined, and this thread holds the unit
+            if let Some((values, entries)) = unsafe { crate::jit::retire_type_side(&mut *u) } {
+                crate::memstat::trim();
+                verbose!("relax check: released {values} type-side query values and {entries} solver entries");
             }
         }
         // A check type-checks Relax's std as its target reads it too. No run compiles all of it: a
@@ -5362,6 +5388,8 @@ fn record_check_front(u: &mut Unit, options: &crate::options::Options, boot: Opt
         let t = Instant::now();
         let r = c.record_collected(&u.prog, &u.tcx);
         verbose!("relax check: collected program recorded ({:?}) in {:.0} ms; the program holds {} types", r.is_some(), t.elapsed().as_secs_f64() * 1e3, u.tcx.tys.len());
+    } else if collected {
+        verbose!("relax check: collected program not recorded: its crate records ({:?}) or graph ({:?}) were not written", written.as_ref().err(), graph.as_ref().err());
     }
     // the checks that waited for this first load restore from what it recorded
     crate::store::flight_landed();
@@ -6387,6 +6415,19 @@ fn report_origin(u: &jit::Unit, key: &FnKey) -> (&'static str, String, String) {
 /// The workspace (dirs.rs): RELAX_WORKSPACE, else the current folder.
 pub fn workspace_dir() -> String {
     crate::dirs::workspace_dir()
+}
+
+#[cfg(test)]
+mod check_eager_tests {
+    #[test]
+    fn a_one_shot_check_loads_eagerly_a_watch_session_and_a_run_plan() {
+        let eager = super::check_loads_eagerly;
+        assert!(eager(true, false, None), "a one-shot check");
+        assert!(!eager(true, false, Some("0")), "the opt-out");
+        assert!(!eager(true, true, None) && !eager(true, true, Some("0")), "a watch session plans");
+        assert!(eager(true, true, Some("1")), "a watch session asked to load eagerly");
+        assert!(!eager(false, false, None) && !eager(false, false, Some("1")), "a run plans");
+    }
 }
 
 #[cfg(test)]

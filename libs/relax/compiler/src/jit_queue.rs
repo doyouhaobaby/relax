@@ -52,7 +52,15 @@ impl Job {
 /// when it took its class, its queue time or its latest raise (`since_of`): its wait is reported at
 /// its class from then, so a build that sat in the background and was then waited for reports the
 /// waiter's wait, not its whole queue time, at the waiter's class.
-struct Entry { serial: u64, job: Job, at: u64, since: u64, urgent: bool, class: u8, promoted: bool, key: i64, slot: Option<(usize, u32)> }
+struct Entry { serial: u64, job: Job, at: u64, since: u64, urgent: bool, class: u8, promoted: bool, key: i64, slot: Option<(usize, u32)>,
+    /// a retier waiting for the asks that follow it (`merge_retier`): not started before this
+    /// (wall ns; 0: not held)
+    hold: u64 }
+/// A retier starts this long after the last ask for it: callees that turn hot one after another
+/// are taken in by one rebuild, not one each.
+const RETIER_QUIET_NS: u64 = 300_000_000;
+/// ... and at the latest this long after the first: asks that keep coming never starve it.
+const RETIER_MAX_NS: u64 = 1_200_000_000;
 /// A slot's queued entries (their serials): one almost always, held without an allocation.
 #[derive(Default)]
 struct Serials { first: Option<u64>, more: Vec<u64> }
@@ -179,6 +187,8 @@ pub(super) struct Queue {
     quitting: bool,
     /// the open interval of the hold ledger (`note_hold`)
     hold: Option<Hold>,
+    /// the queued entries (serials) with a `hold`
+    held: Vec<u64>,
 }
 /// An open interval of the hold ledger: since `since` (wall ns) a free worker found the best queued
 /// tier-up held for `HOLD_REASONS[reason]`, `queued` tier-ups in the queue, before or after the
@@ -190,7 +200,7 @@ impl Queue {
         let granted = std::env::var_os("MAKEPAD_CPU_GRANT").is_some_and(|v| v == "1");
         let grant = granted.then(|| Grant::new(wall_ns(), crate::first_frame::process_cpu_ns()));
         Self { entries: Vec::new(), running: Vec::new(), serial: 0, waiters: HashMap::default(), plan: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())), indices: HashMap::default(), by_slot: HashMap::default(), refresh_cursor: 0, ahead_class: budget::BACKGROUND, ahead_since: 0, ahead_len: 0,
-            tick_at: Instant::now(), tick_queued: false, timer: None, inbox: Vec::new(), quitting: false, hold: None, grant }
+            tick_at: Instant::now(), tick_queued: false, timer: None, inbox: Vec::new(), quitting: false, hold: None, held: Vec::new(), grant }
     }
     /// Queues `job` and identifies a drain for it if it can start now.
     pub(super) fn push(&mut self, job: Job, at: u64) -> Option<Kind> {
@@ -203,13 +213,26 @@ impl Queue {
         let wanted = slot.and_then(|slot| self.wanted(slot));
         // the run quits: a compile nobody waits for is speculative (`quit`)
         if wanted.is_none() && self.quitting && quit_drops(&job) { return None; }
+        let mut hold = 0;
+        if let Job::O3((_, super::Q_RETIER, _, _)) = &job {
+            let Job::O3(t) = &job else { unreachable!() };
+            let waits = !super::retier_for_correctness(t.0);
+            if let Some(slot) = slot {
+                if self.merge_retier(slot, waits, at) {
+                    super::RETIERS_MERGED.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+            }
+            if waits { hold = at.saturating_add(RETIER_QUIET_NS); }
+        }
         let promoted = wanted.is_some();
         let class = if job.tier() == 0 { budget::BACKGROUND } else { job_class(&job, &now) };
         let class = wanted.map_or(class, |w| w.min(self.bucket_class(job.tier(), class)));
         self.serial += 1;
         let urgent = at == O2_FRONT_AT && matches!(job, Job::O2(..));
         let at = if urgent { wall_ns() } else { at };
-        let mut entry = Entry { serial: self.serial, job, at, since: at, urgent, class, promoted, key: 0, slot };
+        let mut entry = Entry { serial: self.serial, job, at, since: at, urgent, class, promoted, key: 0, slot, hold };
+        if hold != 0 { self.held.push(self.serial); }
         entry.key = key(&entry, &now);
         self.plan[entry.job.tier()][class as usize].insert(order(entry.key, entry.serial));
         self.indices.insert(entry.serial, self.entries.len());
@@ -222,6 +245,36 @@ impl Queue {
         let policy = self.policy();
         let entry = self.entries.last().unwrap();
         self.blocked(entry, &policy).is_none().then(|| DrainsNow::get().for_job(entry.job.tier(), class))
+    }
+    /// Another ask for `slot`'s rebuild while one is queued: that entry serves both. `waits`: the
+    /// ask can be coalesced (the entry's start moves to RETIER_QUIET_NS after it, within
+    /// RETIER_MAX_NS of the first); else the entry starts at once. False: none is queued.
+    fn merge_retier(&mut self, slot: (usize, u32), waits: bool, now: u64) -> bool {
+        let Some(serials) = self.by_slot.get(&slot) else { return false };
+        let Some(i) = serials.iter().map(|s| self.indices[&s]).find(|&i| matches!(&self.entries[i].job, Job::O3(t) if t.1 == super::Q_RETIER)) else { return false };
+        let e = &mut self.entries[i];
+        if e.hold != 0 {
+            e.hold = if waits { e.at.saturating_add(RETIER_MAX_NS).min(now.saturating_add(RETIER_QUIET_NS)) } else { 0 };
+            if e.hold == 0 {
+                let serial = e.serial;
+                self.held.retain(|&s| s != serial);
+            }
+        }
+        true
+    }
+    /// The held entries not due yet at `now`, and the wait until the first of them is.
+    fn waiting_holds(&self, now: u64) -> (usize, Option<u64>) {
+        let due = self.held.iter().map(|s| self.entries[self.indices[s]].hold).filter(|&h| h > now);
+        due.fold((0, None), |(n, first), h| (n + 1, Some(first.map_or(h - now, |f: u64| f.min(h - now)))))
+    }
+    /// Takes out `slot`'s queued O2 builds of running code that nobody waits for. True: one went.
+    fn cancel_o2(&mut self, slot: (usize, u32)) -> bool {
+        let Some(serials) = self.by_slot.get(&slot) else { return false };
+        let gone: Vec<u64> = serials.iter().filter(|s| { let e = &self.entries[self.indices[s]]; !e.promoted && matches!(e.job, Job::O2(_, _, O2Kind::Normal | O2Kind::Base)) }).collect();
+        for serial in &gone {
+            self.remove(self.indices[serial]);
+        }
+        !gone.is_empty()
     }
     /// The class the waiters of `slot` ask for.
     fn wanted(&self, slot: (usize, u32)) -> Option<u8> {
@@ -333,7 +386,8 @@ impl Queue {
             background_limit: budget::background_limit() as usize,
             grant_width: self.grant.as_ref().map_or(usize::MAX, |g| (budget::cores() as usize).saturating_sub(g.outside)),
             awake: 0,
-            o3_pending: COUNTS[2].load(Ordering::Relaxed) + RUNNING[2].load(Ordering::Relaxed) > 0,
+            // (a retier held for the asks that follow it is no O3 work yet)
+            o3_pending: (COUNTS[2].load(Ordering::Relaxed) + RUNNING[2].load(Ordering::Relaxed)).saturating_sub(if self.held.is_empty() { 0 } else { self.waiting_holds(wall_ns()).0 }) > 0,
             widths: !FIRST_PRESENT.load(Ordering::Acquire) && !HEADLESS.load(Ordering::Acquire),
             o3_stopped: TIER_STOP.load(Ordering::Acquire),
             o3_startup: startup_holds_tier1(),
@@ -377,6 +431,7 @@ impl Queue {
     }
     /// What holds `e` back beside its bucket's class and width.
     fn entry_blocked(&self, e: &Entry) -> Option<&'static str> {
+        if e.hold != 0 && !e.promoted && e.hold > wall_ns() { return Some("retier coalescing"); }
         if let Some(slot) = e.slot {
             if self.running.iter().any(|r| r.tier == e.job.tier() && r.slot == Some(slot)) { return Some("same slot running"); }
         }
@@ -442,6 +497,7 @@ impl Queue {
         let mut e = self.entries.swap_remove(i);
         COUNTS[e.job.tier()].fetch_sub(1, Ordering::Relaxed);
         if matches!(e.job, Job::Reach(..)) { REACH_QUEUED.fetch_sub(1, Ordering::SeqCst); }
+        if e.hold != 0 { self.held.retain(|&s| s != e.serial); }
         self.plan[e.job.tier()][e.class as usize].remove(&order(e.key, e.serial));
         if e.job.tier() == 0 && !e.promoted { self.ahead_len -= 1; }
         e.since = self.since_of(&e);
@@ -523,9 +579,16 @@ fn job_class(job: &Job, _now: &HeatNow) -> u8 {
         _ => budget::BACKGROUND,
     }
 }
-pub(super) fn heat_key(heat: u64, ui: bool, waited_ns: u64) -> u64 {
+pub(super) fn heat_key(heat: u64, ui: bool, waited_ns: u64, insts: u64) -> u64 {
     let lg = if heat == 0 { 0 } else { ((heat as f64).log2() * 1024.0) as u64 };
-    lg.saturating_add(waited_ns.saturating_mul(1024) / 4_000_000_000).saturating_add(if ui { 1024 } else { 0 })
+    lg.saturating_add(waited_ns.saturating_mul(1024) / 4_000_000_000).saturating_add(if ui { 1024 } else { 0 }).saturating_sub(size_cost(insts))
+}
+/// What a build's size takes off its key: a quarter of a heat doubling for each doubling of its
+/// instructions past 32. Among equally hot slots the small ones are built first (a worker busy
+/// with a large body holds back many small ones); a large one is a few seconds of age behind at
+/// most, and age lifts it past any newcomer.
+fn size_cost(insts: u64) -> u64 {
+    (insts.max(32).ilog2() as u64 - 5) * 256
 }
 /// A check that something waits for goes before every build of its class: the first frame and the
 /// run's exit wait for nothing else.
@@ -544,10 +607,10 @@ fn key(e: &Entry, now: &HeatNow) -> i64 {
     // (a check beside the program goes behind every build of its class, until it is waited for)
     if matches!(e.job, Job::Check(..)) { return if crate::check::check_waited() { CHECK_WAITED_KEY } else { i64::MIN }; }
     if let Job::Reach(_, _, waited) = e.job { return if waited { REACH_WAITED_KEY } else { REACH_KEY }; }
-    let (heat, ui) = match &e.job {
-        Job::O2(u, id, _) => now.heat(*u, *id),
-        Job::O3(t) => now.tier_heat(t),
-        _ => (0, false),
+    let ((heat, ui), insts) = match &e.job {
+        Job::O2(u, id, _) => (now.heat(*u, *id), now.insts(*u, *id)),
+        Job::O3(t) => (now.tier_heat(t), now.insts(0, t.0)),
+        _ => ((0, false), 0),
     };
     // log2 heat buckets, with one doubling per four seconds of age. Adding the
     // current epoch to every key would leave their order unchanged. The startup's look-ahead
@@ -559,14 +622,14 @@ fn key(e: &Entry, now: &HeatNow) -> i64 {
         Job::Ahead(_, AheadWork::Body(..)) => BODY_FIRST + 2 * age_key(e.at),
         _ => 0,
     };
-    epoch_key(heat, ui, e.at) + if e.urgent { 64 * 1024 } else { 0 } + ahead
+    epoch_key(heat, ui, e.at, insts) + if e.urgent { 64 * 1024 } else { 0 } + ahead
 }
 const LOOK_BEHIND: i64 = 1 << 40;
 const BODY_FIRST: i64 = 1 << 40;
 fn age_key(at: u64) -> i64 { (at / 3_906_250).min(i64::MAX as u64) as i64 }
-fn epoch_key(heat: u64, ui: bool, at: u64) -> i64 {
+fn epoch_key(heat: u64, ui: bool, at: u64, insts: u64) -> i64 {
     let bucket = if heat == 0 { 0 } else { heat.ilog2() as i64 * 1024 };
-    bucket + if ui { 1024 } else { 0 } - age_key(at)
+    bucket + if ui { 1024 } else { 0 } - size_cost(insts) as i64 - age_key(at)
 }
 static QUEUE: OnceLock<relax_session::sync::Mutex<Queue>> = OnceLock::new();
 /// The queue's tiers: ahead, O2, O3, spec, tick, check beside the program.
@@ -1036,6 +1099,23 @@ pub(super) fn counts() -> [usize; TIERS] {
 pub(super) fn running() -> [usize; TIERS] {
     std::array::from_fn(|i| RUNNING[i].load(Ordering::Relaxed))
 }
+/// `Queue::merge_retier` for the tiering unit's slot `id`, an ask that can wait.
+pub(super) fn retier_merge(id: u32) -> bool {
+    if FORKED.load(Ordering::Relaxed) { return false; }
+    lock().merge_retier((TIER_UNIT.load(Ordering::Acquire) as usize, id), true, wall_ns())
+}
+/// `Queue::cancel_o2`.
+pub(super) fn cancel_o2(unit: usize, id: u32) -> bool {
+    if FORKED.load(Ordering::Relaxed) { return false; }
+    let _kept = crate::zone_alloc::kept();
+    lock().cancel_o2((unit, id))
+}
+/// The queued O3 entry `keep` takes that `score` ranks highest (both run under the queue's lock).
+pub(super) fn tier_best<K: Ord>(mut keep: impl FnMut(&TierEntry) -> bool, mut score: impl FnMut(&TierEntry) -> K) -> Option<TierEntry> {
+    if FORKED.load(Ordering::Relaxed) { return None; }
+    drain_tier_inbox();
+    lock().entries.iter().filter_map(|e| if let Job::O3(t) = e.job { keep(&t).then_some(t) } else { None }).max_by_key(|t| score(t))
+}
 pub(super) fn tiers() -> Vec<TierEntry> {
     tiers_where(|_| true)
 }
@@ -1321,7 +1401,12 @@ fn worker_loop(index: usize) {
                 // Park until a wake or, for the timer worker, until the tick is due.
                 picked.ok_or_else(|| ((!q.tick_queued && q.timer.is_none()).then(|| {
                     q.timer = Some(me);
-                    q.tick_at.saturating_duration_since(instant)
+                    let tick = q.tick_at.saturating_duration_since(instant);
+                    // (a held retier due before the tick: the timer wakes for it)
+                    match q.waiting_holds(wall_ns()).1 {
+                        Some(ns) => tick.min(std::time::Duration::from_nanos(ns)),
+                        None => tick,
+                    }
                 }), other))
             };
             match next {
@@ -1584,19 +1669,19 @@ mod tests {
     fn admission_order_and_waiter_promotion() {
         isolated_test!(admission_order_and_waiter_promotion);
         let mut order = [
-            (budget::BACKGROUND, heat_key(1024, false, 0), 0),
-            (budget::VISIBLE, heat_key(2, false, 0), 1),
-            (budget::INTERACTIVE, heat_key(0, false, 0), 2),
-            (budget::VISIBLE, heat_key(64, false, 0), 3),
+            (budget::BACKGROUND, heat_key(1024, false, 0, 0), 0),
+            (budget::VISIBLE, heat_key(2, false, 0, 0), 1),
+            (budget::INTERACTIVE, heat_key(0, false, 0, 0), 2),
+            (budget::VISIBLE, heat_key(64, false, 0, 0), 3),
         ];
         order.sort_by_key(|&(class, key, serial)| rank(class, key as i64, serial));
         assert_eq!(order.map(|e| e.2), [2, 3, 1, 0], "class before heat; hot first within class");
-        assert_eq!(heat_key(16, true, 0), heat_key(32, false, 0), "UI boost doubles heat");
-        assert_eq!(heat_key(16, false, 4_000_000_000), heat_key(32, false, 0), "age prevents cold work starving");
+        assert_eq!(heat_key(16, true, 0, 0), heat_key(32, false, 0, 0), "UI boost doubles heat");
+        assert_eq!(heat_key(16, false, 4_000_000_000, 0), heat_key(32, false, 0, 0), "age prevents cold work starving");
         assert!(!eligible(budget::VISIBLE, true, 1), "burst admits only one noninteractive job");
         assert!(eligible(budget::INTERACTIVE, true, 1), "UI waiter passes the burst gate");
         assert!(eligible(budget::BACKGROUND, true, 0), "burst permits one background job");
-        assert_eq!(epoch_key(16, false, 0), epoch_key(32, false, 4_000_000_000), "aging is the enqueue epoch, without a refresh");
+        assert_eq!(epoch_key(16, false, 0, 0), epoch_key(32, false, 4_000_000_000, 0), "aging is the enqueue epoch, without a refresh");
         let mut q = Queue::new();
         let mut policy = Policy { noninteractive: 1, background: 1, breadth: 1, limit: 2, background_limit: 1, ..q.policy() };
         assert_eq!(drain_blocked(budget::BACKGROUND, 1, &policy), Some("visible reserve"), "parked Background builds cannot fill the Visible drain");
@@ -1672,6 +1757,71 @@ mod tests {
             assert_eq!((promoted.class, promoted.key), (budget::INTERACTIVE, CHECK_WAITED_KEY), "the wait promotes the queued Visible check");
             assert_eq!(waited_class, budget::INTERACTIVE, "new check slices are Interactive after the wait");
         });
+    }
+
+    /// Asks for one slot's rebuild that come close together make one queued entry, held until
+    /// they stop (RETIER_QUIET_NS after the last, RETIER_MAX_NS after the first at the latest); one
+    /// for correctness starts at once.
+    #[test]
+    fn retier_asks_coalesce_into_one_build() {
+        isolated_test!(retier_asks_coalesce_into_one_build);
+        let ask = |q: &mut Queue, id: u32, at: u64| { q.push(Job::O3((id, super::super::Q_RETIER, at, 0)), at); };
+        let mut q = Queue::new();
+        let start = wall_ns() + 3_600_000_000_000;
+        ask(&mut q, 5, start);
+        assert_eq!(q.entry_blocked(&q.entries[0]), Some("retier coalescing"), "a rebuild waits for the asks that follow");
+        assert_eq!(q.entries[0].hold, start + RETIER_QUIET_NS);
+        ask(&mut q, 5, start + 100_000_000);
+        ask(&mut q, 5, start + 250_000_000);
+        assert_eq!(q.entries.len(), 1, "later asks join the queued one");
+        assert_eq!(q.entries[0].hold, start + 250_000_000 + RETIER_QUIET_NS, "and move its start past the last of them");
+        for k in 3..12u64 {
+            ask(&mut q, 5, start + k * 100_000_000);
+        }
+        assert_eq!((q.entries.len(), q.entries[0].hold), (1, start + RETIER_MAX_NS), "asks that keep coming do not starve it");
+        ask(&mut q, 6, start);
+        assert_eq!(q.entries.len(), 2, "another slot's rebuild is its own");
+        assert_eq!(q.waiting_holds(start), (2, Some(RETIER_QUIET_NS)), "the timer wakes for the first due");
+        assert!(q.merge_retier((0, 5), false, start), "a rebuild for correctness joins it");
+        let i = q.entries.iter().position(|e| e.slot.map(|s| s.1) == Some(5)).unwrap();
+        assert_eq!((q.entries[i].hold, q.entry_blocked(&q.entries[i])), (0, None), "and starts it at once");
+        // a hold that is due blocks nothing: never dropped, only started later
+        ask(&mut q, 7, wall_ns());
+        let i = q.entries.iter().position(|e| e.slot.map(|s| s.1) == Some(7)).unwrap();
+        // (its time passed: the clock is the process's, too young here to ask in the past)
+        q.entries[i].hold = 1;
+        while wall_ns() <= 1 {}
+        assert_eq!(q.entry_blocked(&q.entries[i]), None, "a due rebuild starts");
+        while !q.entries.is_empty() { q.remove(0); }
+        assert!(q.held.is_empty(), "removals balance the held list");
+    }
+
+    /// A slot that goes on to its counted or O3 build loses its queued O2 build of running code,
+    /// not the builds that do something else; among equally hot builds the small ones go first, and
+    /// age still lifts a large one past newcomers.
+    #[test]
+    fn superseded_o2_builds_leave_and_size_orders_equal_heat() {
+        isolated_test!(superseded_o2_builds_leave_and_size_orders_equal_heat);
+        let mut q = Queue::new();
+        q.push(Job::O2(1, 7, O2Kind::Normal), 1);
+        q.push(Job::O2(1, 7, O2Kind::Verified), 2);
+        q.push(Job::O2(1, 8, O2Kind::Normal), 3);
+        q.push(Job::O2(1, 9, O2Kind::Base), 4);
+        q.waiters.insert((1, 9), [1, 0]);
+        q.promote(1, 9);
+        assert!(q.cancel_o2((1, 7)), "the slot's O2 build goes");
+        assert!(!q.cancel_o2((1, 7)), "once");
+        assert!(!q.cancel_o2((1, 9)), "a build a thread waits for stays");
+        let mut left: Vec<(u32, bool)> = q.entries.iter().map(|e| (e.slot.unwrap().1, matches!(e.job, Job::O2(_, _, O2Kind::Verified)))).collect();
+        left.sort_unstable();
+        assert_eq!(left, [(7, true), (8, false), (9, false)]);
+        while !q.entries.is_empty() { q.remove(0); }
+
+        assert!(epoch_key(1024, false, 0, 40) > epoch_key(1024, false, 0, 4000), "equal heat: the small build first");
+        assert!(heat_key(1024, false, 0, 40) > heat_key(1024, false, 0, 4000));
+        assert_eq!(epoch_key(1024, false, 0, 0), epoch_key(1024, false, 0, 32), "no size below 32 instructions");
+        assert!(epoch_key(2048, false, 0, 100) < epoch_key(1 << 20, false, 0, 4000), "heat still counts for more than size");
+        assert!(epoch_key(1024, false, 0, 4000) > epoch_key(1024, false, 8_000_000_000, 40), "a large build 8 s older goes first: it never starves");
     }
 
     /// A drain the OS refuses a thread (a memory limit on the process: a tests/ui check under the

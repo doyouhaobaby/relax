@@ -23,6 +23,13 @@ use crate::tcx::Tcx;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+/// Why a check stores no body verdict: the reasons of `met` that hold, in order. None: it
+/// stores them.
+fn bodies_refusal(met: &[(bool, &str)]) -> Option<String> {
+    let why: Vec<&str> = met.iter().filter(|m| m.0).map(|m| m.1).collect();
+    (!why.is_empty()).then(|| why.join(", "))
+}
+
 /// RELAX_CHECK_TIMES: one line per serial step of a check that took 50 ms or more.
 struct StepTimes { on: bool, t: std::time::Instant, label: &'static str }
 impl StepTimes {
@@ -81,9 +88,14 @@ pub fn foreign_errors<'e>(prog: &crate::program::Program, checked: &[u32], errs:
 /// `registry/`): a published crate, which builds under rustc -- its error is most likely a
 /// makepad run divergence, and the check asks for a report (run.rs).
 pub fn published_crate(prog: &crate::program::Program, name: &str) -> bool {
+    prog.crates.iter().any(|c| prog.syms.str(c.name) == name && published_root(c.root_path()))
+}
+
+/// Whether the crate whose root file is `root` is a registry crate's.
+pub(crate) fn published_root(root: &str) -> bool {
     use crate::vfs::canonical as canon;
-    let dirs = crate::dirs::registry_dirs().map(|d| format!("{}/", canon(&d.to_string_lossy()).trim_end_matches('/')));
-    prog.crates.iter().any(|c| prog.syms.str(c.name) == name && dirs.iter().any(|d| canon(c.root_path()).starts_with(d.as_str())))
+    let root = canon(root);
+    crate::dirs::registry_dirs().iter().any(|d| root.starts_with(&format!("{}/", canon(&d.to_string_lossy()).trim_end_matches('/'))))
 }
 
 /// The crates a one-shot `makepad check` covers: the root and every loaded crate whose root file
@@ -2650,8 +2662,13 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
         let delayed = (*up).query_errors.take_delayed();
         // no body verdict is stored by a check that met a failure no body is charged with: a
         // constant's evaluation, a query's error, a delayed bug, a site accepted only in relaxed Rust
-        bodies_blocked = !delayed.is_empty() || !(*up).errors.is_empty() || (*up).query_errors.has_errors()
-            || relax_types::borrowck::relaxed_pending() || crate::relaxed::pending();
+        bodies_blocked = bodies_refusal(&[
+            (!delayed.is_empty(), "a delayed bug"),
+            (!(*up).errors.is_empty(), "a build or constant evaluation error"),
+            // (the flag is sticky: set also by an error a query built and no diagnostic shows)
+            ((*up).query_errors.has_errors(), "a query reported an error"),
+            (relax_types::borrowck::relaxed_pending() || crate::relaxed::pending(), "sites accepted only in relaxed Rust"),
+        ]);
         for bug in delayed {
             if !explained { errors.push((Stage::new(Phase::Post, 0), format!("internal: delayed bug at the end of the check: {}", bug))); }
         }
@@ -2708,7 +2725,11 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
     // stored ones join this check's, as this check would have reported them
     if let Some(r) = reuse.as_deref_mut() {
         if let Some(b) = bodies.take() {
-            let stats = b.store(r, unsafe { &(*up).prog }, unsafe { &(*up).tcx }, bodies_blocked);
+            // never silent: a check that stores no body verdict makes every later edit check them all
+            if let Some(why) = bodies_blocked.as_deref().filter(|_| options.verbose) {
+                eprintln!("relax check: body verdicts not stored: {why}");
+            }
+            let stats = b.store(r, unsafe { &(*up).prog }, unsafe { &(*up).tcx }, bodies_blocked.is_some());
             if std::env::var_os("RELAX_CHECK_TIMES").is_some() {
                 eprintln!("relax check: body verdicts: {} owners, {} replayed, {} stored anew; keys and decoding {:.1} ms, encoding {:.1} ms",
                     stats.owners, stats.replayed, stats.stored, stats.open.as_secs_f64() * 1e3, stats.store.as_secs_f64() * 1e3);

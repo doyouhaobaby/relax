@@ -6783,7 +6783,8 @@ fn prune(root: &std::path::Path, live: &HashSet<PathBuf>, open: &HashSet<PathBuf
     // the front stores demand parts take images from (each graph store lists them); a graph
     // store that cannot be read right now (being written) may name any of them
     let mine = |f: &(std::time::SystemTime, PathBuf, u64)| builds.get(&f.1).copied().flatten() == Some(me);
-    let parts_known = files.iter().filter(|f| mine(f) && family(&name(&f.1)) == "front_graph").all(|f| match crate::store::peek(&f.1, KIND_DEMAND_STORES) {
+    // (and the stores a collected image's files are in: each collected store lists them)
+    let parts_known = files.iter().filter(|f| mine(f) && matches!(family(&name(&f.1)), "front_graph" | "collected_graph")).all(|f| match crate::store::peek(&f.1, KIND_DEMAND_STORES) {
         Some(lists) => {
             part_named.extend(lists.iter().flat_map(|b| String::from_utf8_lossy(b).lines().map(str::to_string).collect::<Vec<_>>()));
             true

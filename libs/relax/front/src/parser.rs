@@ -6315,6 +6315,32 @@ fn edition_of<'a>(edition: u16, src_len: u32, mut pos: u32,
     edition
 }
 
+/// `ParsedFile::diagnostic_pos` for positions asked mostly in rising order: the first lookup in
+/// a position's expansion table walks forward from the last one (origin_table.rs FloorCursor).
+pub struct DiagnosticPositions<'a> {
+    file: &'a ParsedFile,
+    /// the table walked (the file's, or a lazily parsed part's) and its cursor
+    regions: Option<(&'a Table<Regions>, crate::origin_table::FloorCursor<'a, Regions>)>,
+}
+
+impl DiagnosticPositions<'_> {
+    /// `diagnostic_pos(pos)`.
+    pub fn at(&mut self, pos: u32) -> u32 {
+        let file = self.file;
+        if file.token_input || pos < file.src_len { return file.diagnostic_pos(pos); }
+        let table = file.tables(pos).1;
+        if self.regions.as_ref().is_none_or(|(t, _)| !std::ptr::eq(*t, table)) {
+            self.regions = Some((table, OSegRef::from(table).floor_cursor()));
+        }
+        let (_, cursor) = self.regions.as_mut().expect("the cursor just set");
+        match cursor.floor(pos) {
+            // (the rest of the chain is call sites: no rising run)
+            Some((_, r)) if pos <= r.1 && r.2 != pos => file.diagnostic_pos(r.2),
+            _ => file.src_len,
+        }
+    }
+}
+
 /// The call site of the expansion whose text contains `pos` (regions ascending, disjoint).
 fn region_of<'t>(exp_map: impl Into<OSegRef<'t, Regions>>, pos: u32) -> Option<u32> {
     let (_, r) = exp_map.into().floor(pos)?;
@@ -7136,6 +7162,9 @@ impl ParsedFile {
         pos.min(self.src_len)
     }
 
+    /// `diagnostic_pos` for many positions asked in rising order (a file's tokens in order).
+    pub fn diagnostic_positions(&self) -> DiagnosticPositions<'_> { DiagnosticPositions { file: self, regions: None } }
+
     pub fn diagnostic_span(&self, pos: u32) -> (u32, u32) {
         let span = self.source_span(pos);
         (span.lo, span.hi)
@@ -7537,6 +7566,29 @@ mod diagnostic_tests {
         let src = "macro_rules! name { () => { \".data.relax\" } }\n#[cfg(any())]\nmod gone {\n    #[link_section = concat!(name!())]\n    static S: u32 = 0;\n}\n#[link_section = concat!(name!())]\nstatic LIVE: u32 = 0;\n";
         let r = parse_owned_ctx(sess, src.as_bytes().to_vec(), None, 2021, Some(scope), "test", Some(ctx), false).map(|_| ()).map_err(|(_, msg)| msg);
         assert_eq!(r, Ok(()), "a value macro in a configured-out module");
+    }
+
+    /// `diagnostic_positions` answers as `diagnostic_pos` for every token of a file with nested
+    /// expansions and substituted fragments, the positions asked in the file's order, backwards
+    /// and out of order.
+    #[test]
+    fn rising_diagnostic_positions_are_diagnostic_pos() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let scope = crate::macros::MacroScope::new(std::sync::Arc::new(crate::macros::MacroTable::default()));
+        let mut src = String::from("macro_rules! leaf { ($n:ident, $e:expr) => { fn $n() -> u32 { 1 + $e } } }\n\
+            macro_rules! pair { ($a:ident, $b:ident) => { leaf!($a, 1); leaf!($b, { let x = 2; x }); } }\n");
+        for i in 0..60 { src.push_str(&format!("pair!(a{i}, b{i});\nfn plain{i}() -> u32 {{ a{i}() }}\n")); }
+        let (file, _) = parse_owned_ctx(sess, src.into_bytes(), None, 2021, Some(scope), "test", None, false).map_err(|(_, m)| m).expect("parses");
+        let positions: Vec<u32> = file.toks.iter().filter(|t| t.kind != T::Eof).map(|t| t.lo).collect();
+        assert!(positions.iter().filter(|&&p| p >= file.src_len && file.diagnostic_pos(p) < file.src_len).count() > 1000, "the file has expansions");
+        let n = positions.len();
+        let orders: [Vec<usize>; 3] = [(0..n).collect(), (0..n).rev().collect(), (0..n).map(|i| i * 7919 % n).collect()];
+        for order in orders {
+            let mut rising = file.diagnostic_positions();
+            for i in order {
+                assert_eq!(rising.at(positions[i]), file.diagnostic_pos(positions[i]), "token {i} at {}", positions[i]);
+            }
+        }
     }
 
     fn parse_error_with_macros(source: &str) -> (usize, usize, String) {

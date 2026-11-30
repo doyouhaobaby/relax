@@ -352,6 +352,22 @@ fn another_crates_macro_call_leaves_a_macro_import_unused() {
     assert_eq!(warnings, ["unused import: `m::mm` [unused_imports]"]);
 }
 
+/// A macro import is judged by the macro names the file writes, each at its call site: one a
+/// macro_rules expansion invokes (after other expansions of the same file), one a path call
+/// reaches from an expansion or from the source, one only an attribute names. The imports no
+/// written name reaches are unused, `r#` or not.
+#[test]
+fn macro_imports_are_used_by_the_names_written_at_their_call_sites() {
+    let Some(warnings) = warnings_in_child("check_lint_tests::macro_imports_are_used_by_the_names_written_at_their_call_sites") else {
+        return check_package("mod kit {\n    macro_rules! stamp { () => { 1u32 } }\n    pub(crate) use stamp;\n    macro_rules! seal { () => { 2u32 } }\n    pub(crate) use seal;\n    macro_rules! wax { () => { 3u32 } }\n    pub(crate) use wax;\n    macro_rules! idle { () => {} }\n    pub(crate) use idle;\n}\n\
+            mod by_expansion {\n    use crate::kit::stamp;\n    macro_rules! wrap { ($e:expr) => { stamp!() + $e } }\n    pub fn a() -> u32 { wrap!(wrap!(1)) }\n}\n\
+            mod by_path {\n    macro_rules! via { () => { crate::kit::seal!() } }\n    pub fn b() -> u32 { via!() + crate::kit::r#wax!() }\n}\n\
+            use kit::idle;\n\
+            pub fn f() -> u32 { by_expansion::a() + by_path::b() }\n", &[]);
+    };
+    assert_eq!(warnings, ["unused import: `kit::idle` [unused_imports]", "unused macro definition: `idle` [unused_macros]"]);
+}
+
 /// rustc's analysis stops before misc_checking_3 once a required analysis failed: a check with an
 /// error reports no late lint (the private fn no one calls is no dead_code warning), while the
 /// lints of the passes before it still come with the error -- the unused import, and the liveness

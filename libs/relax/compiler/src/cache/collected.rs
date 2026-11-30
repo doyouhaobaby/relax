@@ -71,6 +71,16 @@ fn with_dependents(pre: &[crate::preload::PreCrate], dirty: &mut [bool]) {
     }
 }
 
+/// Why an image of `fps` (the crates of `recipe`) does not match the stored graph: the crates
+/// whose fingerprint differs (a file loaded after the graph was written, an input that moved).
+fn fingerprint_refusal(graph: &crate::crate_image::GraphImage, recipe: &[crate::preload::CrateKey], fps: &[u128]) -> String {
+    if graph.crates.len() != recipe.len() || graph.crates.len() != fps.len() || graph.crates.iter().map(|(key, _)| key).ne(recipe.iter()) {
+        return format!("fingerprints: the stored graph holds {} crates, this program {} of another set", graph.crates.len(), fps.len());
+    }
+    let differ: Vec<&str> = graph.crates.iter().zip(fps).filter(|((_, was), now)| was != *now).map(|((key, _), _)| key.0.as_str()).collect();
+    format!("fingerprints: {} of {} crates differ from the stored graph's ({})", differ.len(), fps.len(), differ.join(", "))
+}
+
 /// The collected program's key, scoped to the build, target, recipe and worktree.
 fn key(identity: u128) -> u128 {
     let mut h = Sip128::new();
@@ -925,7 +935,12 @@ impl Encoder<'_> {
         let graph = read_front_graph(self.dir, recipe.identity)?;
         why = "fingerprints";
         if graph.crates.iter().map(|(key, _)| key).ne(recipe.crates.iter())
-            || graph.crates.iter().map(|(_, fp)| fp).ne(self.fps.iter()) { return None; }
+            || graph.crates.iter().map(|(_, fp)| fp).ne(self.fps.iter()) {
+            if prog.session.options.verbose {
+                eprintln!("relax collected: {}", fingerprint_refusal(&graph, &recipe.crates, self.fps));
+            }
+            return None;
+        }
         let mut check = || { yielded = yielded || stop(); (!yielded).then_some(()) };
         let captured;
         let boot: &CollectedBoot<'b> = match frozen {
@@ -954,13 +969,16 @@ impl Encoder<'_> {
         check()?;
         let payload = image;
         let dest = path(self.dir, recipe.identity);
-        Some(CollectedRecord::Ready(CollectedDest { dest, key: key(recipe.identity), recipe: recipe.clone() }, payload))
+        let options = crate::crate_image::parse_options(&prog.session.options);
+        let stores = graph.crates.iter().map(|(key, fp)| format!("{}\n", front_store_name_with(options, &key.0, *fp))).collect();
+        Some(CollectedRecord::Ready(CollectedDest { dest, key: key(recipe.identity), recipe: recipe.clone(), stores }, payload))
         })();
         match recorded {
             Some(r) => r,
             None if yielded || stop() => CollectedRecord::Yielded,
             None => {
-                if crate::preload::trace() {
+                // never silent: without the image every later start collects the program again
+                if prog.session.options.verbose || crate::preload::trace() {
                     eprintln!("relax collected: not recorded: {} (errors {})", why, prog.errors.len());
                 }
                 CollectedRecord::Failed
@@ -973,7 +991,7 @@ impl Cache {
     /// `report`: the crate count to print (verbose). `stop` is asked every few MB of the image
     /// (its write holds the caller's locks when it borrows the program): yes drops the write
     /// and None comes back. The entry as the store now holds it.
-    pub fn commit_collected(report: Option<usize>, CollectedDest { dest, key, recipe }: CollectedDest, payload: crate::image::Writer<'_>, stop: &dyn Fn() -> bool) -> Option<CollectedWritten> {
+    pub fn commit_collected(report: Option<usize>, CollectedDest { dest, key, recipe, stores }: CollectedDest, payload: crate::image::Writer<'_>, stop: &dyn Fn() -> bool) -> Option<CollectedWritten> {
         front_run::commit_marks(&front_run::run_marks()).ok()?;
         // The image streams from its sections twice, for the sum and into the store: neither
         // pass assembles it.
@@ -983,8 +1001,13 @@ impl Cache {
         let order = |written| { if let Some(dir) = dest.parent() { write_front_order(dir, &recipe); } Some(written) };
         if Store::open(&dest).is_some_and(|s| s.matches_sum(key, KIND_COLLECTED, len, sum)) { return order(written); }
         if crate::store::append(&dest, vec![CollectedEntry { key, payload: &payload, stop }], true).is_err() {
-            if crate::preload::trace() { eprintln!("relax collected: not recorded: write"); }
+            if report.is_some() || crate::preload::trace() { eprintln!("relax collected: not recorded: write"); }
             return None;
+        }
+        // the image restores only while these stores are on disk: pruning keeps them (cache.rs)
+        let named = NewEntry { key: demand_stores_key(recipe.identity), kind: KIND_DEMAND_STORES, payload: stores.into_bytes() };
+        if let Err(e) = crate::store::append(&dest, vec![named], false) {
+            if report.is_some() { eprintln!("relax collected: its crate stores were not named: {e}"); }
         }
         if let Some(n) = report { eprintln!("relax collected: recorded {} crates", n); }
         order(written)
@@ -1029,6 +1052,8 @@ pub struct CollectedDest {
     dest: PathBuf,
     key: u128,
     recipe: GraphRecipe,
+    /// the crate stores the image's files are in, one name per line
+    stores: String,
 }
 
 /// `'p`: what the image borrows (`'static`: nothing; else commit it under the program's locks).

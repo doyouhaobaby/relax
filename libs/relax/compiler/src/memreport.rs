@@ -89,8 +89,14 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
     let mut n_fns = 0u64;
     let (mut rir_by, mut rir_n) = ([0u64; 3], [0u64; 3]);
     let mut parts = [0u64; 4];
+    let (mut n_extra, mut extra) = (0u64, 0u64);
     for f in u.fns.iter() {
         n_fns += 1;
+        // the bodies a slot keeps beside its RIR (an O2 build's normal body, a baseline lowering)
+        for r in [&f.normal_rir, &f.lowering].into_iter().flatten() {
+            n_extra += 1;
+            extra += rir_bytes(r);
+        }
         names += f.name.len() as u64;
         pcm += f.pc_map.bytes() as u64;
         if let Some(h) = &f.history {
@@ -201,6 +207,9 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
         out.push(("compiled: the code entries' pc-map bytes".to_string(), g(4)));
     }
     out.push((format!("slot RIR kept ({} fns; inst {} B, block {} B, func {} B)", n_rir, std::mem::size_of::<relax_backend::rir::Inst>(), std::mem::size_of::<relax_backend::rir::Block>(), std::mem::size_of::<relax_backend::rir::Func>()), rir));
+    out.push((format!("slot RIR kept beside it ({} normal bodies and baseline lowerings)", n_extra), extra));
+    let (entries, bodies, body_bytes, key_bytes) = crate::jit::prep_shared_mem();
+    out.push((format!("O3 shared preparations ({entries} entries, {bodies} bodies)"), body_bytes + key_bytes));
     out.push((format!("  RIR insts used (of {:.1} MB capacity)", parts[1] as f64 / 1048576.0), parts[0]));
     out.push((format!("  RIR positions used (of {:.1} MB capacity)", parts[3] as f64 / 1048576.0), parts[2]));
     out.push((format!("  RIR of fns <= 120 insts ({})", rir_n[0]), rir_by[0]));
@@ -296,9 +305,51 @@ pub fn rir_parts(f: &relax_backend::rir::Func) -> [u64; 4] {
 }
 
 pub fn rir_bytes(f: &relax_backend::rir::Func) -> u64 {
-    let mut b = vbytes(&f.blocks) + vbytes(&f.vregs) + vbytes(&f.slots) + vbytes(&f.params) + f.name.capacity() as u64;
+    use relax_backend::rir::{Callee, DbgLoc, Inst, Term};
+    // a callee's own boxes (a foreign signature, an assembly block)
+    fn callee(c: &Callee) -> u64 {
+        match c {
+            Callee::CHost(_, s) | Callee::CIndirect(_, s) | Callee::CFn(_, s) => std::mem::size_of_val(&**s) as u64 + vbytes(&s.args),
+            Callee::Asm(a) => std::mem::size_of_val(&**a) as u64 + vbytes(&a.code) + vbytes(&a.fixups) + vbytes(&a.ins) + vbytes(&a.outs),
+            _ => 0,
+        }
+    }
+    // the struct itself (the Arc's payload) and every array it owns
+    let mut b = std::mem::size_of::<relax_backend::rir::Func>() as u64 + f.name.capacity() as u64;
+    b += vbytes(&f.blocks) + vbytes(&f.vregs) + vbytes(&f.slots) + vbytes(&f.params) + vbytes(&f.rets);
+    b += vbytes(&f.noalias) + vbytes(&f.withheld_noalias) + vbytes(&f.deref) + vbytes(&f.sret_callees) + vbytes(&f.notes);
+    b += vbytes(&f.nocapture) + vbytes(&f.nounwind_inputs) + vbytes(&f.pending) + vbytes(&f.owned) + vbytes(&f.nonnull);
+    b += vbytes(&f.param_ints) + vbytes(&f.ranged) + vbytes(&f.inl) + vbytes(&f.inl_slots) + vbytes(&f.dbg) + vbytes(&f.halves);
+    b += vbytes(&f.guard_calls) + vbytes(&f.unguarded_flags) + vbytes(&f.inl_digest) + vbytes(&f.inl_waits);
+    if let Some(s) = &f.cabi {
+        b += std::mem::size_of_val(&**s) as u64 + vbytes(&s.args);
+    }
+    for (c, ..) in &f.nocapture {
+        b += callee(c);
+    }
+    for d in &f.dbg {
+        b += vbytes(&d.k);
+        if let DbgLoc::Regs(v) = &d.loc {
+            b += vbytes(v);
+        }
+    }
+    // a digest is shared by every body that took its body in: counted where only one holds it
+    if let Some(d) = f.digest.as_ref().filter(|d| std::sync::Arc::strong_count(d) == 1) {
+        b += std::mem::size_of_val(&**d) as u64 + vbytes(&d.slots) + vbytes(&d.syms);
+    }
     for blk in &f.blocks {
         b += vbytes(&blk.insts) + vbytes(&blk.pos);
+        for i in &blk.insts {
+            if let Inst::Call(c, args, rets) = i {
+                b += vbytes(args) + vbytes(rets) + callee(c);
+            }
+        }
+        if let Term::Ret(v) = &blk.term {
+            b += vbytes(v);
+        }
+    }
+    if let Some(l) = &f.lowering {
+        b += rir_bytes(l);
     }
     b
 }
@@ -356,4 +407,35 @@ pub fn ast_nested(p: &crate::program::Program) -> Vec<(String, u64)> {
         }
     }
     k.into_iter().map(|(n, (b, c))| (format!("nested {} ({} nodes)", n, c), b)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relax_backend::rir::{Callee, Cls, Func, Inst, Term};
+
+    #[test]
+    fn a_bodys_bytes_count_its_struct_and_nested_arrays() {
+        let mut f = Func::new(String::new(), 0);
+        let empty = rir_bytes(&f);
+        assert!(empty >= std::mem::size_of::<Func>() as u64, "the struct itself");
+        let b = f.block() as usize;
+        let v = f.vreg(Cls::I);
+        f.blocks[b].insts = vec![Inst::Call(Callee::Fn(1), Vec::new(), Vec::new())];
+        f.blocks[b].pos = vec![0];
+        f.blocks[b].term = Term::Ret(Vec::new());
+        let bare = rir_bytes(&f);
+        f.blocks[b].insts[0] = Inst::Call(Callee::Fn(1), vec![v; 8], vec![v; 4]);
+        f.blocks[b].term = Term::Ret(vec![v; 2]);
+        let operands = 14 * std::mem::size_of_val(&v) as u64;
+        assert_eq!(rir_bytes(&f) - bare, operands, "call and return operands");
+        let before = rir_bytes(&f);
+        f.inl = vec![(0, 0); 3];
+        f.nonnull = vec![v; 5];
+        f.param_ints = vec![(v, 4, false); 2];
+        assert!(rir_bytes(&f) >= before + 3 * 16 + 5 * 4 + 2 * 8, "the side arrays");
+        let before = rir_bytes(&f);
+        f.lowering = Some(std::sync::Arc::new(Func::new(String::new(), 0)));
+        assert_eq!(rir_bytes(&f) - before, empty, "a carried lowering");
+    }
 }
