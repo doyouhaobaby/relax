@@ -240,7 +240,7 @@ latency, and memory (all 36/36 unannotated checksums bit-exact against native `r
   - `ui_draw_batch` **−5.6% on arm64** / **−3.2% on x64** (overlap-safe 64B copy widening + tiny constant-trip unrolling); `glyph_cache` **−5.5%**, `shape` **−3.5%**, `sort_by_key` **−3.4%**
 - **JIT compile speed and memory (`selftest makepad-widgets-core`):**
   - Content-keyed `PrepShared`: prep CPU **−47%** (hit rate 3% → 52%), gone-cold bounces **−82%**
-  - Backend codegen CPU **−13% combined** (zero-diff pre-alloc/early-outs −8.0% / emit −16.1%; flow-order `dbgloc` −33% and `frame` −16% for another −5.5% codegen CPU, verified bit-identical across >112k functions per platform)
+  - Backend codegen CPU **−15% combined** (zero-diff pre-alloc/early-outs −8.0% / emit −16.1%; flow-order `dbgloc` −33% and `frame` −16% for another −5.5% codegen CPU; `passes.rs` exact preconditions & lazy loop/slot scans cutting `opt` CPU **−9.5%** / `passes.rs` **−18%** with identical 56,608 KB code size, verified across >3.0M pass calls and >112k functions per platform)
   - Retained RIR memory **−17%** (634.5 → 524.4 MB, −110 MB)
 - **`relax check` incremental latency (16-thread Linux x64, median of 3):**
   - `relax-compiler` dep edit: **4.30 s → 0.71 s** (**6.1× faster**, 36× less CPU, −64% RSS); leaf edit **2.71 s → 2.50 s**
