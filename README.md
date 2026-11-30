@@ -24,7 +24,7 @@ called, optimises the hot ones while the program runs, and patches your edits in
 | **Small app → first frame** | build it first | **3.7 s** cold, **0.41 s** warm (M4 MacBook) |
 | **Change one function in a running program** | rebuild, relink, restart: state lost | **patched in**: state kept |
 | **Save a file → 92 tests re-run** | rebuild the test binary first | **2.2 s** after the save |
-| **Type and borrow check** | `cargo check`; a build checks everything first | `relax check` (**1.16 s** vs `cargo check` **1.59 s** on `makepad-widgets-core` leaf edits; **0.71 s** on `relax-compiler` dep edits); a run type-checks each function before it runs and borrow-checks in the background |
+| **Type and borrow check** | `cargo check`; a build checks everything first | `relax check` (**1.08 s** vs `cargo check` **1.59 s** on `makepad-widgets-core` leaf edits; **0.71 s** on `relax-compiler` dep edits); a run type-checks each function before it runs and borrow-checks in the background |
 | **Speed of optimised code** | 1.00× (`--release`) | **1.12× x64 / 1.24× arm64** (21-workload geomean, 2026-11-12; latest stacked 36-kernel suite hit **1.059× x64 / 1.040× arm64**, with **arm64 legacy-30 at 0.997× — ahead of `rustc -O`**); up to **4.7×–14.1× faster than `rustc -O`** on opt-in `#[relax_api::simd(fast)]` safe Rust |
 | **Needs** | rustc, LLVM, a linker | **one Rust library**: 438k lines, 0 crates.io dependencies |
 
@@ -40,8 +40,8 @@ builds and its tests pass on Linux x86-64 and macOS arm64. Windows isn't tested.
   process, and JIT code is append-only. `relax inspect <pid> memory` shows the split, `code` the growth.
   The code cache in a package's `target/relax` takes 120 to 190 MB for `hello`.
 - **`relax check` cold runs still trail `cargo check`.** Incremental edits now beat `cargo check` on
-  `makepad-widgets-core` (**1.16 s** vs **1.59 s** on leaf edits — 1.37× faster, with 10,629/11,901 body
-  verdicts replayed; **0.91 s** on dep edits; **0.71 s**, 6.1× faster, on `relax-compiler` dep edits),
+  `makepad-widgets-core` (**1.08 s** vs **1.59 s** on leaf edits — 1.47× faster, with 10,629/11,901 body
+  verdicts replayed; **0.85 s** on dep edits; **0.71 s**, 6.1× faster, on `relax-compiler` dep edits),
   while cold checks still take longer and use more memory than `cargo check`. We're continuing to cut
   cold check latency and RSS.
 - **Not every crate runs yet.** [libs/relax/KNOWN_GAPS.md](libs/relax/KNOWN_GAPS.md) lists the open
@@ -247,8 +247,8 @@ latency, and memory (all 36/36 unannotated checksums bit-exact against native `r
 - **`relax check` incremental latency (16-thread Linux x64, median of 3):**
   - `relax-compiler` dep edit: **4.30 s → 0.71 s** (**6.1× faster**, 36× less CPU, −64% RSS); leaf edit **2.71 s → 2.39 s**
   - `makepad-widgets-core` dep edit: **3.04 s → 0.85 s** (**3.6× faster**); leaf edit: **1.79 s → 1.08 s** (**1.47× faster than `cargo check`'s 1.59 s**, −64% CPU, 10,629/11,901 body verdicts replayed, parallel verdict codec 3.0×–4.4× faster, `feature_gates` 3.6×–7.8× faster, parallel suffix collection `65→23 ms` also speeding up `makepad run` startup, parallel `lint_dead` `110→70 ms`)
-  - `makepad-app-wm` leaf edit: **1.25 s → 1.03 s**; workspace cold **14.29 s → 13.53 s** (`widgets-core` workspace cold **10.60 s → 9.67 s**)
-  - Cold check RSS **−32–40%**; workspace cold peak RSS −80 to −180 MB from per-crate body release and compact clean borrowck entries
+  - `makepad-app-wm` leaf edit: **1.25 s → 1.03 s**; workspace cold **14.29 s → 13.28 s** (`widgets-core` workspace cold **10.60 s → 9.59 s**; `relax-compiler` workspace cold **10.47 s → 9.99 s**)
+  - Cold check RSS **−32–40%**; workspace cold peak RSS cut another **−66 to −135 MB** (`makepad-app-wm` `2,564 → 2,429 MB`, `relax-compiler` `1,955 → 1,864 MB`, `widgets-core` `2,027 → 1,961 MB`, `selftest` `3,816 → 3,742 MB`) via flat-arena region lists and OS page reclamation (`MADV_DONTNEED` / `MADV_FREE_REUSABLE`) of replaced interner hash tables (on top of −80 to −180 MB from per-crate body release and compact clean borrowck entries)
 
 x64: an 8-core desktop CPU, Linux; arm64: an Apple M4 laptop, macOS. rustc 1.99.1, LLVM 23.1.1. Each figure in the 21-workload table is the median of 3 rounds, measured 2026-11-12. Stock is `cargo build --release` for a generic CPU; native is `--release` with `-C target-cpu=native`. Relax is timed in its default mode, in steady state after tier-up. On x64 the stock and native columns come from separate runs on the same machine and binaries. On arm64 the generic CPU is already the M-series baseline, so the two columns differ only by noise.
 
