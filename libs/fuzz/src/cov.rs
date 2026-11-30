@@ -56,6 +56,7 @@ pub fn dropped() -> usize {
     DROPPED.load(Ordering::Relaxed)
 }
 
+#[cfg(any(unix, test))] // used by the campaign (unix) and the tests
 fn each_region(mut body: impl FnMut(*mut u8, usize)) {
     for index in 0..regions() {
         body(STARTS[index].load(Ordering::Relaxed) as *mut u8, LENS[index].load(Ordering::Relaxed));
@@ -63,6 +64,7 @@ fn each_region(mut body: impl FnMut(*mut u8, usize)) {
 }
 
 /// Zeroes every counter, before a run.
+#[cfg(any(unix, test))] // used by the campaign (unix) and the tests
 pub(crate) fn reset() {
     // SAFETY: each region is a counter section the instrumented code owns for the life of the
     // process, `len` bytes from `start`.
@@ -70,6 +72,7 @@ pub(crate) fn reset() {
 }
 
 /// The bucket bit of a hit count: 1, 2, 3, 4-7, 8-15, 16-31, 32-127, 128 and more.
+#[cfg(any(unix, test))] // used by the campaign (unix) and the tests
 fn bucket(count: u8) -> u8 {
     match count {
         0 => 0,
@@ -86,6 +89,7 @@ fn bucket(count: u8) -> u8 {
 
 /// Folds the counters of the last run into `virgin`, one byte of bucket bits per counter, and says
 /// whether any bit was new. `virgin` grows to the sum of the region lengths.
+#[cfg(any(unix, test))] // used by the campaign (unix) and the tests
 pub(crate) fn merge_new(virgin: &mut Vec<u8>) -> bool {
     let mut total = 0;
     each_region(|_, len| total += len);
@@ -120,6 +124,7 @@ pub(crate) fn merge_new(virgin: &mut Vec<u8>) -> bool {
 }
 
 /// How many counters have been hit at all.
+#[cfg(any(unix, test))] // used by the campaign (unix) and the tests
 pub(crate) fn edges(virgin: &[u8]) -> usize {
     virgin.iter().filter(|&&bits| bits != 0).count()
 }
