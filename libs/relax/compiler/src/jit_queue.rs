@@ -880,6 +880,7 @@ const TIER_LABELS: [&str; TIERS] = ["JIT ahead", "JIT O2", "JIT O3", "JIT spec",
 /// worker: the work stays on the few workers it needs (a startup's checks ahead on as many as its
 /// width), each on its core with its caches warm, not spread over every worker in turn.
 pub(super) fn wake() {
+    if FORKED.load(Ordering::Relaxed) { return; }
     if let Some(threads) = THREADS.get() {
         for worker in threads {
             if worker.waiting.load(Ordering::SeqCst) && worker.waiting.swap(false, Ordering::SeqCst) {
@@ -890,6 +891,7 @@ pub(super) fn wake() {
 }
 /// Wake a parked drain that can start the entry.
 fn wake_kind(kind: Kind) {
+    if FORKED.load(Ordering::Relaxed) { return; }
     if let Some(threads) = THREADS.get() {
         let (back, fore) = threads.split_at(budget::cores() as usize);
         for worker in if kind == Kind::Fore { fore } else { back } {
@@ -900,6 +902,7 @@ fn wake_kind(kind: Kind) {
     }
 }
 pub(super) fn wake_all() {
+    if FORKED.load(Ordering::Relaxed) { return; }
     if let Some(threads) = THREADS.get() {
         for worker in threads {
             worker.waiting.store(false, Ordering::SeqCst);
@@ -909,6 +912,10 @@ pub(super) fn wake_all() {
 }
 /// This process is a plain fork's child (jit::fork_child): it has no workers, and a parent's worker
 /// may have held the queue's lock or inbox at the fork, held for good there: nothing is queued.
+/// Nothing is woken either: a worker parked at the fork left its handle and its waiting flag, and
+/// no thread is behind them. The child's first tier-up (rt_hot, queue_counting, tier_wake)
+/// unparked one, and on macOS, where std parks on a dispatch semaphore, libdispatch ends a forked
+/// child that uses one by SIGTRAP (sync's held_mutex_sites on a Mac, 11-30).
 static FORKED: AtomicBool = AtomicBool::new(false);
 /// The run quits (`quit`): ahead work found from now on is not queued (Queue::quitting decides,
 /// under the lock; this spares the inbox and the workers' wake).
