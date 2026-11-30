@@ -228,6 +228,14 @@ impl Budget {
     fn first(&self, s: &State) -> Option<usize> {
         s.waiters.iter().enumerate().filter(|(_, w)| self.room(s, w.class)).min_by_key(|(_, w)| (w.class, w.ticket)).map(|(i, _)| i)
     }
+    fn raise_waiter(&self, ticket: u64, class: u8) -> bool {
+        let mut s = self.lock();
+        let Some(w) = s.waiters.iter_mut().find(|w| w.ticket == ticket) else { return false };
+        if class >= w.class { return false; }
+        w.class = class;
+        self.refresh(&mut s);
+        true
+    }
     fn refresh(&self, s: &mut State) {
         s.waiting = s.waiters.iter().fold(0, |bits, w| bits | (1 << w.class));
         let mut bits = 0;
@@ -840,6 +848,8 @@ impl BudgetHandle {
     pub fn report(&self, out: &mut [u8]) -> usize { write_report(self.0.get(), out) }
     /// A request for a permit from this budget.
     pub fn admission(&self) -> Admission { Admission { budget: self.0.clone(), ticket: None } }
+    /// Raises the waiter with this ticket to a more urgent class. Returns true if it rose.
+    pub fn raise_waiter(&self, ticket: u64, class: u8) -> bool { self.0.get().raise_waiter(ticket, class) }
 }
 
 impl BudgetHandle {
@@ -894,6 +904,9 @@ impl Default for Admission {
 }
 #[relax_api]
 impl Admission {
+    /// The ticket this admission waits with, while it waits.
+    pub fn ticket(&self) -> Option<u64> { self.ticket }
+
     pub fn poll(&mut self, class: u8, client: u8, label: &str) -> Option<u32> {
         valid(class, client);
         let b = self.budget.get();

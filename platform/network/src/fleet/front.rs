@@ -40,6 +40,9 @@ const WAKE: Duration = Duration::from_millis(250);
 const MAX_FAILURES: usize = 5;
 const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
 const BAN: Duration = Duration::from_secs(15 * 60);
+/// At this many tracked addresses, a new failure first drops the expired ones
+/// (live failures and bans always stay).
+const MAX_TRACKED_FAILURES: usize = 4096;
 
 /// Who may reach which route of the service behind a front:
 /// `(peer, method, path)`; the path may carry a query. Admin routes check
@@ -97,8 +100,16 @@ impl Limits {
     }
 
     fn fail(&self, ip: IpAddr) -> bool {
-        let now = Instant::now();
+        self.fail_at(ip, Instant::now())
+    }
+
+    fn fail_at(&self, ip: IpAddr, now: Instant) -> bool {
         let mut f = self.failures.lock().unwrap();
+        if f.len() >= MAX_TRACKED_FAILURES {
+            f.retain(|_, (fails, ban)| {
+                ban.is_some_and(|until| until > now) || fails.iter().any(|t| now.duration_since(*t) < FAILURE_WINDOW)
+            });
+        }
         let (fails, ban) = f.entry(ip).or_default();
         fails.retain(|t| now.duration_since(*t) < FAILURE_WINDOW);
         fails.push(now);
@@ -294,6 +305,11 @@ pub struct ParsedHead {
 
 pub fn parse_head(head: &[u8]) -> Option<ParsedHead> {
     let text = std::str::from_utf8(head).ok()?;
+    // A bare CR or LF would end a line for a laxer inner parser, letting a
+    // header past the filter below.
+    if text.split("\r\n").any(|line| line.contains(['\r', '\n'])) {
+        return None;
+    }
     let mut lines = text.split("\r\n").filter(|l| !l.is_empty());
     let request_line = lines.next()?;
     let mut parts = request_line.split(' ');
@@ -376,7 +392,9 @@ fn serve(config: &FrontConfig, tcp: TcpStream, peer: SocketAddr, count: &dyn Fn(
         Ok(1) => {}
         _ => return Err(Refusal::Quiet),
     }
-    let mut tls = config.tls.accept(tcp).map_err(|e| Refusal::Auth(format!("tls: {e}")))?;
+    // One deadline for the whole handshake: a client trickling bytes cannot
+    // renew it (Android bounds each read only; see `tls.rs`).
+    let mut tls = config.tls.accept_until(tcp, Instant::now() + TLS_TIMEOUT).map_err(|e| Refusal::Auth(format!("tls: {e}")))?;
     let _ = tls.set_read_timeout(Some(Duration::from_millis(500)));
     let (head, rest) = read_head(&mut tls)?;
     let Some(parsed) = parse_head(&head) else {
@@ -612,6 +630,47 @@ mod tests {
         assert!(bound.ip().is_unspecified());
         front.stop();
         assert_eq!(crate::utils::dial_addr("[::]:7".parse().unwrap()), "[::1]:7".parse().unwrap());
+    }
+
+    #[test]
+    fn bare_lf_in_header_rejected() {
+        assert!(parse_head(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").is_some());
+        for head in [
+            &b"GET / HTTP/1.1\r\nHost: x\nX-Makepad-Admin: 1\r\n\r\n"[..],
+            b"GET / HTTP/1.1\r\nHost: x\rX-Makepad-Admin: 1\r\n\r\n",
+            b"GET / HTTP/1.1\nX-Makepad-Admin: 1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: x\r\n\n\r\n\r\n",
+        ] {
+            assert!(parse_head(head).is_none(), "{:?}", String::from_utf8_lossy(head));
+        }
+    }
+
+    #[test]
+    fn failures_map_evicts_expired() {
+        let limits = Limits {
+            per_ip: Mutex::new(HashMap::new()),
+            failures: Mutex::new(HashMap::new()),
+            total: AtomicUsize::new(0),
+            max_total: 1,
+            max_per_ip: 1,
+        };
+        let ip = |n: usize| IpAddr::from((n as u32).to_be_bytes());
+        let start = Instant::now();
+        for _ in 0..MAX_FAILURES {
+            limits.fail_at(ip(0), start);
+        }
+        for n in 1..MAX_TRACKED_FAILURES {
+            limits.fail_at(ip(n), start);
+        }
+        // Full of live entries: none is dropped for a new one.
+        limits.fail_at(ip(MAX_TRACKED_FAILURES), start);
+        assert_eq!(limits.failures.lock().unwrap().len(), MAX_TRACKED_FAILURES + 1);
+        // Past the window the single failures are expired; the longer ban is not.
+        let later = start + FAILURE_WINDOW + Duration::from_secs(1);
+        limits.fail_at(ip(MAX_TRACKED_FAILURES + 1), later);
+        let failures = limits.failures.lock().unwrap();
+        assert_eq!(failures.len(), 2);
+        assert!(failures[&ip(0)].1.is_some(), "the live ban stays");
     }
 
     #[test]

@@ -34,7 +34,8 @@
 //!
 //! (the HTTP `Authorization` value; the remote desktop link's hello carries the same text).
 //! No secret crosses the wire: a proof is useless against any other server
-//! (another certificate) and goes stale after [`PROOF_WINDOW`].
+//! (another certificate), is taken once by a server's [`Verifier`] and goes
+//! stale after [`PROOF_WINDOW`].
 //!
 //! **Rights** come from the peer: [`Peer::admin`] needs role `device` AND a
 //! connection from the address bound into that credential (the user's Mac
@@ -44,7 +45,7 @@
 //! key with its credential attached ([`Me::announce`], [`Fleet::check_announcement`]).
 
 use crate::tls::{self, from_hex, to_hex, X963_KEY_LEN};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::net::IpAddr;
@@ -60,6 +61,9 @@ pub const REVOKED: &str = "revoked";
 const TAG: &str = "mkid1";
 /// How far a proof's or announcement's time may be from ours.
 pub const PROOF_WINDOW: u64 = 300;
+/// Accepted proofs a [`Verifier`] expects to remember at most; more are all
+/// kept (and said in the log), so no live client is refused or replayable.
+const REPLAY_CACHE_EXPECTED: usize = 8192;
 
 /// What a credential is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -311,6 +315,8 @@ pub enum Rejection {
     Revoked,
     /// A server certificate whose key is not the credential's.
     WrongKey,
+    /// A proof this server already accepted.
+    Replayed,
 }
 
 impl std::fmt::Display for Rejection {
@@ -323,6 +329,7 @@ impl std::fmt::Display for Rejection {
             Rejection::Expired => "expired",
             Rejection::Revoked => "revoked",
             Rejection::WrongKey => "certificate key is not the credential's",
+            Rejection::Replayed => "proof already used",
         })
     }
 }
@@ -503,7 +510,12 @@ impl Fleet {
 
     /// Checks a client's proof (`MKID ...`) made by [`Me::authorization`] for
     /// the server certificate `bound` (its sha256), arriving from `addr`.
+    /// Stateless: a server uses [`Verifier::check`], which takes a proof once.
     pub fn check_proof(&self, authorization: &str, bound: &[u8; 32], addr: IpAddr, now: u64) -> Result<Peer, Rejection> {
+        self.verify_proof(authorization, bound, addr, now).map(|(peer, _)| peer)
+    }
+
+    fn verify_proof(&self, authorization: &str, bound: &[u8; 32], addr: IpAddr, now: u64) -> Result<(Peer, ProofId), Rejection> {
         let value = authorization.trim().strip_prefix("MKID ").ok_or(Rejection::Malformed)?.trim();
         let (rest, sig) = value.rsplit_once('.').ok_or(Rejection::Malformed)?;
         let (cred, time) = rest.rsplit_once('.').ok_or(Rejection::Malformed)?;
@@ -517,7 +529,10 @@ impl Fleet {
         if time.abs_diff(now) > PROOF_WINDOW {
             return Err(Rejection::Stale);
         }
-        Ok(Peer { name: cred.name, role: cred.role, addr: normalize(addr), from: cred.from, point: cred.point, this_machine: false })
+        let mut r = [0; 32];
+        r.copy_from_slice(&sig[..32]);
+        let id = (time, cred.point, r);
+        Ok((Peer { name: cred.name, role: cred.role, addr: normalize(addr), from: cred.from, point: cred.point, this_machine: false }, id))
     }
 
     /// A server's leaf certificate (DER), seen by a client connecting to
@@ -756,6 +771,35 @@ pub fn is_fleet_endpoint(host_port: &str) -> bool {
     tls::is_fleet_endpoint(host_port)
 }
 
+/// What makes a proof one proof: its time, the signer's key and the
+/// signature's `r`, all decoded. The text has many accepted spellings, and
+/// `(r, n-s)` verifies wherever `(r, s)` does. Time first: oldest in front.
+type ProofId = (u64, [u8; 65], [u8; 32]);
+
+#[derive(Default)]
+struct Accepted {
+    proofs: BTreeSet<ProofId>,
+    /// The cache is over [`REPLAY_CACHE_EXPECTED`] and that was logged.
+    over: bool,
+}
+
+impl Accepted {
+    /// Records a proof that passed its checks at `now`; false when it was
+    /// already accepted. Entries too old to pass again are dropped.
+    fn take(&mut self, id: ProofId, now: u64) -> bool {
+        while self.proofs.first().is_some_and(|(time, ..)| time.saturating_add(PROOF_WINDOW) < now) {
+            self.proofs.pop_first();
+        }
+        let new = self.proofs.insert(id);
+        let over = self.proofs.len() > REPLAY_CACHE_EXPECTED;
+        if over && !self.over {
+            eprintln!("fleet: more than {REPLAY_CACHE_EXPECTED} proofs within {PROOF_WINDOW} s; keeping them all");
+        }
+        self.over = over;
+        new
+    }
+}
+
 /// A server's check of client proofs: its fleet and its own certificate.
 pub struct Verifier {
     fleet: Fleet,
@@ -763,17 +807,24 @@ pub struct Verifier {
     /// The server's own credential name and key: a client proving the same
     /// is this machine.
     own: (String, [u8; 65]),
+    /// The proofs accepted within the window.
+    accepted: Mutex<Accepted>,
 }
 
 impl Verifier {
     /// Checks clients of a server whose certificate has `fingerprint` and
     /// whose own credential is `own`.
     pub fn new(fleet: Fleet, fingerprint: [u8; 32], own: &Credential) -> Verifier {
-        Verifier { fleet, fingerprint, own: (own.name.clone(), own.point) }
+        Verifier { fleet, fingerprint, own: (own.name.clone(), own.point), accepted: Default::default() }
     }
 
+    /// Checks a client's proof and takes it: the same proof is refused from
+    /// then on, however it is spelled.
     pub fn check(&self, authorization: &str, addr: IpAddr, now: u64) -> Result<Peer, Rejection> {
-        let mut peer = self.fleet.check_proof(authorization, &self.fingerprint, addr, now)?;
+        let (mut peer, id) = self.fleet.verify_proof(authorization, &self.fingerprint, addr, now)?;
+        if !self.accepted.lock().unwrap_or_else(|p| p.into_inner()).take(id, now) {
+            return Err(Rejection::Replayed);
+        }
         peer.this_machine = peer.name == self.own.0 && peer.point == self.own.1;
         Ok(peer)
     }
@@ -882,6 +933,56 @@ mod tests {
         assert!(admin.admin() && !admin.this_machine());
         // Fleet-level checks never claim it.
         assert!(!fleet.check_proof(&n3.authorization(&fp), &fp, ip, now).unwrap().this_machine());
+    }
+
+    #[test]
+    fn a_server_takes_each_proof_once() {
+        let root = Root::generate().unwrap();
+        let fleet = Fleet::new(root.point(), Default::default());
+        let fp = [5u8; 32];
+        let now = now_secs();
+        let node = machine(&root, "n1", Role::Node, None);
+        let verifier = Verifier::new(fleet.clone(), fp, &node.cred);
+        let ip: IpAddr = "10.77.0.38".parse().unwrap();
+        let proof = node.authorization(&fp);
+        let (rest, sig) = proof.rsplit_once('.').unwrap();
+        let (cred, time) = rest.rsplit_once('.').unwrap();
+        // A refused proof is not taken: here it arrives far too early.
+        assert_eq!(verifier.check(&proof, ip, now - PROOF_WINDOW - 5), Err(Rejection::Stale));
+        assert!(verifier.check(&proof, ip, now).is_ok(), "first use");
+        // The group order n minus s signs the same message with the same r.
+        let order = tls::from_hex::<32>("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551").unwrap();
+        let mut flipped = tls::from_hex::<64>(sig).unwrap();
+        let mut borrow = 0;
+        for i in (0..32).rev() {
+            let d = i16::from(order[i]) - i16::from(flipped[32 + i]) - borrow;
+            borrow = i16::from(d < 0);
+            flipped[32 + i] = d.rem_euclid(256) as u8;
+        }
+        for (case, again) in [
+            ("the same text", proof.clone()),
+            ("upper case signature", format!("{rest}.{}", sig.to_ascii_uppercase())),
+            ("a colon in the signature", format!("{rest}.{}:{}", &sig[..2], &sig[2..])),
+            ("a signed time", format!("{cred}.+{time}.{sig}")),
+            ("a padded time", format!("  {cred}.0{time}.{sig} ")),
+            ("n - s", format!("{rest}.{}", to_hex(&flipped))),
+        ] {
+            assert!(fleet.check_proof(&again, &fp, ip, now).is_ok(), "{case} verifies");
+            assert_eq!(verifier.check(&again, ip, now), Err(Rejection::Replayed), "{case}");
+        }
+        assert!(verifier.check(&node.authorization(&fp), ip, now).is_ok(), "a new proof of the same second");
+        // Past the window the old entries go.
+        let later = now + 2 * PROOF_WINDOW + 5;
+        assert_eq!(verifier.check(&proof, ip, later), Err(Rejection::Stale));
+        let mut accepted = Accepted::default();
+        for n in 0..=REPLAY_CACHE_EXPECTED as u64 {
+            let mut r = [0; 32];
+            r[..8].copy_from_slice(&n.to_be_bytes());
+            assert!(accepted.take((now, [4; 65], r), now), "no live proof is refused");
+        }
+        assert_eq!(accepted.proofs.len(), REPLAY_CACHE_EXPECTED + 1, "no live proof is dropped");
+        assert!(accepted.take((later, [4; 65], [0; 32]), later));
+        assert_eq!(accepted.proofs.len(), 1, "expired proofs are pruned");
     }
 
     #[test]

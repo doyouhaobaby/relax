@@ -480,6 +480,8 @@ pub fn start_http_server_with(http_server: HttpServer, options: HttpListenerOpti
                     last_summary = Instant::now();
                 }
                 let peer = tcp_stream.peer_addr();
+                // Admission judges the peer's full address; the connection
+                // caps below count IPv6 peers per /64 (`normalize_client_ip`).
                 if let (Some(admit), Ok(address)) = (options.admit_peer, &peer) {
                     let ip = address.ip().to_canonical();
                     if !admit(ip) {
@@ -491,7 +493,7 @@ pub fn start_http_server_with(http_server: HttpServer, options: HttpListenerOpti
                 connection_counter += 1;
                 // Shed inline. Sending a TLS client a 503 would require a handshake.
                 let mut shed = |tcp| {
-                    if encrypted { over_cap += 1; } else { http_error_out(tcp, 503); }
+                    if encrypted { over_cap += 1; } else { refuse_without_waiting(tcp, 503); }
                 };
                 let Some(guard) = ConnGuard::try_acquire() else {
                     shed(tcp_stream);
@@ -500,7 +502,7 @@ pub fn start_http_server_with(http_server: HttpServer, options: HttpListenerOpti
                 let peer_ip = match peer {
                     Ok(address) => address.ip(),
                     Err(_) => {
-                        if !encrypted { http_error_out(tcp_stream, 400); }
+                        if !encrypted { refuse_without_waiting(tcp_stream, 400); }
                         continue;
                     }
                 };
@@ -549,6 +551,14 @@ pub fn start_http_server_with(http_server: HttpServer, options: HttpListenerOpti
         })
     };
     Some(HttpServerThread { thread: listen_thread, stop, bound })
+}
+
+/// An error answer from the accept thread, which never waits on a peer: the
+/// socket takes the short reply at once or it is dropped.
+fn refuse_without_waiting(tcp_stream: TcpStream, code: u16) {
+    if tcp_stream.set_nonblocking(true).is_ok() {
+        http_error_out(tcp_stream, code);
+    }
 }
 
 struct HttpConnection {
@@ -751,42 +761,14 @@ fn handle_post<S: HttpStream>(
         }
         return http_error_out_until(tcp_stream, 503, None, deadline);
     };
-    let mut body = Vec::new();
-    body.resize(bytes_total, 0u8);
-
     // Body bytes that came in with the headers are already read; reading them
     // from the socket again would block until the peer or the timeout gives up.
-    let prefix_len = body_prefix.len().min(bytes_total);
-    body[..prefix_len].copy_from_slice(&body_prefix[..prefix_len]);
-
-    let mut bytes_left = bytes_total - prefix_len;
-    while bytes_left > 0 {
-        let Some(remaining) = remaining(deadline) else {
-            if let Some(sender) = pending_body_sender {
-                let _ = sender.send(Err(()));
-            }
-            return http_error_out_until(tcp_stream, 408, None, deadline);
-        };
-        if tcp_stream.set_read_timeout(Some(remaining)).is_err() {
-            return http_error_out_until(tcp_stream, 400, None, deadline);
+    let mut body = body_prefix;
+    if let Err(code) = read_post_body(&mut tcp_stream, &mut body, bytes_total, deadline) {
+        if let Some(sender) = pending_body_sender {
+            let _ = sender.send(Err(()));
         }
-        let buf = &mut body[(bytes_total - bytes_left)..bytes_total];
-        let bytes_read = match tcp_stream.read(buf) {
-            Ok(bytes_read) => bytes_read,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) =>
-            {
-                return http_error_out_until(tcp_stream, 408, None, deadline)
-            }
-            Err(_) => return http_error_out_until(tcp_stream, 400, None, deadline),
-        };
-        if bytes_read == 0 {
-            return http_error_out_until(tcp_stream, 400, None, deadline);
-        }
-        bytes_left -= bytes_read;
+        return http_error_out_until(tcp_stream, code, None, deadline);
     }
 
     drop(body_ip_guard);
@@ -813,6 +795,46 @@ fn handle_post<S: HttpStream>(
         Err(_) => return http_error_out_until(tcp_stream, 504, None, deadline),
     }
     tcp_stream.close();
+}
+
+/// The first size of a POST body buffer; it doubles from there.
+const FIRST_BODY_BUFFER: usize = 64 * 1024;
+
+/// Reads the rest of a body of `total` bytes onto `body`, which holds what
+/// arrived with the headers (no more than `total`). The buffer grows with the
+/// bytes received, so a declared length alone allocates nothing large. On
+/// failure, the HTTP status to answer with.
+fn read_post_body<S: HttpStream>(
+    tcp_stream: &mut S,
+    body: &mut Vec<u8>,
+    total: usize,
+    deadline: Instant,
+) -> Result<(), u16> {
+    let mut filled = body.len();
+    while filled < total {
+        if filled == body.len() {
+            let len = filled.saturating_mul(2).max(FIRST_BODY_BUFFER).min(total);
+            body.reserve_exact(len - filled);
+            body.resize(len, 0);
+        }
+        let Some(remaining) = remaining(deadline) else {
+            return Err(408);
+        };
+        if tcp_stream.set_read_timeout(Some(remaining)).is_err() {
+            return Err(400);
+        }
+        match tcp_stream.read(&mut body[filled..]) {
+            Ok(0) => return Err(400),
+            Ok(bytes_read) => filled += bytes_read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) => return Err(408),
+            Err(_) => return Err(400),
+        }
+    }
+    Ok(())
 }
 
 fn handle_web_socket(
@@ -1288,6 +1310,31 @@ mod tests {
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         assert_eq!(response, format!("{header}ok"));
+    }
+
+    #[test]
+    fn incremental_post_does_not_preallocate_unreceived_bytes() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let sent: Vec<u8> = (0..200_000u32).map(|n| n as u8).collect();
+        // (declared length, whether the whole body arrives)
+        for (total, whole) in [(1usize << 30, false), (sent.len(), true)] {
+            let mut client = TcpStream::connect(address).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let payload = sent.clone();
+            let writer = std::thread::spawn(move || client.write_all(&payload[10..]).unwrap());
+            let mut body = sent[..10].to_vec();
+            let result = read_post_body(&mut stream, &mut body, total, Instant::now() + Duration::from_secs(5));
+            writer.join().unwrap();
+            if whole {
+                assert_eq!(result, Ok(()));
+                assert_eq!(body, sent, "prefix and the rest, exactly once");
+            } else {
+                assert_eq!(result, Err(400), "the peer left early");
+                assert!(body.capacity() <= 4 * sent.len(), "allocated {} of a declared {total}", body.capacity());
+                assert_eq!(body[..sent.len()], sent[..]);
+            }
+        }
     }
 
     #[test]

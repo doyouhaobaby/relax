@@ -298,6 +298,13 @@ pub(crate) fn append_fingerprint(packet: &mut Vec<u8>) {
     packet[offset + 4..offset + 8].copy_from_slice(&fingerprint.to_be_bytes());
 }
 
+/// A binding indication asks for no response and carries only a FINGERPRINT.
+pub fn binding_indication(transaction: &[u8; 12]) -> Vec<u8> {
+    let mut packet = new_binding(transaction, Class::Indication, 28);
+    append_fingerprint(&mut packet);
+    packet
+}
+
 /// Builds a binding success with XOR-MAPPED-ADDRESS, MESSAGE-INTEGRITY,
 /// and FINGERPRINT in that order. The integrity key is `key`.
 pub fn binding_success(transaction: &[u8; 12], from: SocketAddr, key: &[u8]) -> Vec<u8> {

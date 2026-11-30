@@ -11,6 +11,29 @@ use core::arch::x86_64 as real;
 #[path = "arch/intel.rs"]
 mod intel;
 
+macro_rules! arch_test {
+    ($test:ident, $op:ident, $feature:tt; $($p:ident: $ty:ty => $index:literal),*) => {
+        #[test]
+        fn $test() {
+            let mut d = Digest::new();
+            let mut rng = Rng(0x9e3779b97f4a7c15);
+            unsafe {
+                intel::$op();
+                if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!($feature) {
+                    eprintln!(concat!(stringify!($op), ": ", $feature, " unavailable; 3 Intel fixtures passed"));
+                    return;
+                }
+                for case in 0..RANDOM_CASES + 17 {
+                    $(let $p: $ty = sample(&mut rng, case, $index);)*
+                    let expected = real::$op($($p),*);
+                    d.add(bytes(&expected));
+                }
+            }
+            d.line(stringify!($op), "none");
+        }
+    };
+}
+
 /// AVX-512 as this CPU and its OS give it (CPUID and XCR0, as std's detection reads them; `bw`
 /// asks for AVX512BW too), for the tests that run real AVX-512 code. Not is_x86_feature_detected:
 /// Relax's std reports no AVX-512 while its asm! assembler encodes no EVEX, though the intrinsics
@@ -24,45 +47,8 @@ unsafe fn cpu_avx512(bw: bool) -> bool {
     real::_xgetbv(0) & 0xe6 == 0xe6 && ebx & (1 << 16) != 0 && (!bw || ebx & (1 << 30) != 0)
 }
 
-#[test]
-fn a001__mm256_add_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_add_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_add_epi16: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_add_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_add_epi16", "none");
-}
-
-#[test]
-fn a002__mm256_add_epi32() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_add_epi32();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_add_epi32: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_add_epi32(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_add_epi32", "none");
-}
+arch_test!(a001__mm256_add_epi16, _mm256_add_epi16, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a002__mm256_add_epi32, _mm256_add_epi32, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
 
 #[test]
 fn a003__mm256_blend_epi32() {
@@ -109,45 +95,8 @@ fn a003__mm256_blend_epi32() {
     d.line("_mm256_blend_epi32", "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255");
 }
 
-#[test]
-fn a004__mm256_blendv_epi8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_blendv_epi8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_blendv_epi8: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let p2: real::__m256i = sample(&mut rng, case, 2);
-            let expected = real::_mm256_blendv_epi8(p0, p1, p2);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_blendv_epi8", "none");
-}
-
-#[test]
-fn a005__mm256_castsi256_si128() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_castsi256_si128();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_castsi256_si128: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let expected = real::_mm256_castsi256_si128(p0);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_castsi256_si128", "none");
-}
+arch_test!(a004__mm256_blendv_epi8, _mm256_blendv_epi8, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1, p2: real::__m256i => 2);
+arch_test!(a005__mm256_castsi256_si128, _mm256_castsi256_si128, "avx2"; p0: real::__m256i => 0);
 
 #[test]
 fn a006__mm256_extractf128_si256() {
@@ -216,205 +165,16 @@ fn a008__mm256_loadu_si256() {
     d.line("_mm256_loadu_si256", "none");
 }
 
-#[test]
-fn a009__mm256_madd_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_madd_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_madd_epi16: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_madd_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_madd_epi16", "none");
-}
-
-#[test]
-fn a010__mm256_maddubs_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_maddubs_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_maddubs_epi16: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_maddubs_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_maddubs_epi16", "none");
-}
-
-#[test]
-fn a011__mm256_max_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_max_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_max_epi16: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_max_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_max_epi16", "none");
-}
-
-#[test]
-fn a012__mm256_min_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_min_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_min_epi16: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_min_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_min_epi16", "none");
-}
-
-#[test]
-fn a013__mm256_mullo_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_mullo_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_mullo_epi16: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_mullo_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_mullo_epi16", "none");
-}
-
-#[test]
-fn a014__mm256_mullo_epi32() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_mullo_epi32();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_mullo_epi32: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_mullo_epi32(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_mullo_epi32", "none");
-}
-
-#[test]
-fn a015__mm256_or_si256() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_or_si256();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_or_si256: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_or_si256(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_or_si256", "none");
-}
-
-#[test]
-fn a016__mm256_packs_epi32() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_packs_epi32();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_packs_epi32: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_packs_epi32(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_packs_epi32", "none");
-}
-
-#[test]
-fn a017__mm256_packus_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_packus_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_packus_epi16: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_packus_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_packus_epi16", "none");
-}
-
-#[test]
-fn a018__mm256_packus_epi32() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_packus_epi32();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_packus_epi32: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_packus_epi32(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_packus_epi32", "none");
-}
+arch_test!(a009__mm256_madd_epi16, _mm256_madd_epi16, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a010__mm256_maddubs_epi16, _mm256_maddubs_epi16, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a011__mm256_max_epi16, _mm256_max_epi16, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a012__mm256_min_epi16, _mm256_min_epi16, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a013__mm256_mullo_epi16, _mm256_mullo_epi16, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a014__mm256_mullo_epi32, _mm256_mullo_epi32, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a015__mm256_or_si256, _mm256_or_si256, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a016__mm256_packs_epi32, _mm256_packs_epi32, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a017__mm256_packus_epi16, _mm256_packus_epi16, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a018__mm256_packus_epi32, _mm256_packus_epi32, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
 
 #[test]
 fn a019__mm256_permute2x128_si256() {
@@ -505,89 +265,10 @@ fn a020__mm256_permute4x64_epi64() {
     d.line("_mm256_permute4x64_epi64", "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255");
 }
 
-#[test]
-fn a021__mm256_sad_epu8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_sad_epu8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_sad_epu8: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_sad_epu8(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_sad_epu8", "none");
-}
-
-#[test]
-fn a022__mm256_set1_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_set1_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_set1_epi16: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: i16 = sample(&mut rng, case, 0);
-            let expected = real::_mm256_set1_epi16(p0);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_set1_epi16", "none");
-}
-
-#[test]
-fn a023__mm256_set1_epi32() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_set1_epi32();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_set1_epi32: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: i32 = sample(&mut rng, case, 0);
-            let expected = real::_mm256_set1_epi32(p0);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_set1_epi32", "none");
-}
-
-#[test]
-fn a024__mm256_set_epi32() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_set_epi32();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_set_epi32: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: i32 = sample(&mut rng, case, 0);
-            let p1: i32 = sample(&mut rng, case, 1);
-            let p2: i32 = sample(&mut rng, case, 2);
-            let p3: i32 = sample(&mut rng, case, 3);
-            let p4: i32 = sample(&mut rng, case, 4);
-            let p5: i32 = sample(&mut rng, case, 5);
-            let p6: i32 = sample(&mut rng, case, 6);
-            let p7: i32 = sample(&mut rng, case, 7);
-            let expected = real::_mm256_set_epi32(p0, p1, p2, p3, p4, p5, p6, p7);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_set_epi32", "none");
-}
+arch_test!(a021__mm256_sad_epu8, _mm256_sad_epu8, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a022__mm256_set1_epi16, _mm256_set1_epi16, "avx2"; p0: i16 => 0);
+arch_test!(a023__mm256_set1_epi32, _mm256_set1_epi32, "avx2"; p0: i32 => 0);
+arch_test!(a024__mm256_set_epi32, _mm256_set_epi32, "avx2"; p0: i32 => 0, p1: i32 => 1, p2: i32 => 2, p3: i32 => 3, p4: i32 => 4, p5: i32 => 5, p6: i32 => 6, p7: i32 => 7);
 
 #[test]
 fn a025__mm256_set_epi8() {
@@ -712,25 +393,7 @@ fn a027__mm256_setzero_si256() {
     d.line("_mm256_setzero_si256", "none");
 }
 
-#[test]
-fn a028__mm256_shuffle_epi8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_shuffle_epi8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_shuffle_epi8: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_shuffle_epi8(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_shuffle_epi8", "none");
-}
+arch_test!(a028__mm256_shuffle_epi8, _mm256_shuffle_epi8, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
 
 #[test]
 fn a029__mm256_slli_epi16() {
@@ -864,225 +527,17 @@ fn a033__mm256_storeu_si256() {
     d.line("_mm256_storeu_si256", "none");
 }
 
-#[test]
-fn a034__mm256_sub_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_sub_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_sub_epi16: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_sub_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_sub_epi16", "none");
-}
-
-#[test]
-fn a035__mm256_sub_epi32() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_sub_epi32();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_sub_epi32: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_sub_epi32(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_sub_epi32", "none");
-}
-
-#[test]
-fn a036__mm256_testz_si256() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_testz_si256();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_testz_si256: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_testz_si256(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_testz_si256", "none");
-}
-
-#[test]
-fn a037__mm256_unpackhi_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_unpackhi_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_unpackhi_epi16: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_unpackhi_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_unpackhi_epi16", "none");
-}
-
-#[test]
-fn a038__mm256_unpackhi_epi32() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_unpackhi_epi32();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_unpackhi_epi32: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_unpackhi_epi32(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_unpackhi_epi32", "none");
-}
-
-#[test]
-fn a039__mm256_unpackhi_epi64() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_unpackhi_epi64();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_unpackhi_epi64: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_unpackhi_epi64(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_unpackhi_epi64", "none");
-}
-
-#[test]
-fn a040__mm256_unpackhi_epi8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_unpackhi_epi8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_unpackhi_epi8: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_unpackhi_epi8(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_unpackhi_epi8", "none");
-}
-
-#[test]
-fn a041__mm256_unpacklo_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_unpacklo_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_unpacklo_epi16: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_unpacklo_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_unpacklo_epi16", "none");
-}
-
-#[test]
-fn a042__mm256_unpacklo_epi32() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_unpacklo_epi32();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_unpacklo_epi32: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_unpacklo_epi32(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_unpacklo_epi32", "none");
-}
-
-#[test]
-fn a043__mm256_unpacklo_epi64() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_unpacklo_epi64();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_unpacklo_epi64: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_unpacklo_epi64(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_unpacklo_epi64", "none");
-}
-
-#[test]
-fn a044__mm256_unpacklo_epi8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm256_unpacklo_epi8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("avx2") {
-            eprintln!("_mm256_unpacklo_epi8: avx2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m256i = sample(&mut rng, case, 0);
-            let p1: real::__m256i = sample(&mut rng, case, 1);
-            let expected = real::_mm256_unpacklo_epi8(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm256_unpacklo_epi8", "none");
-}
+arch_test!(a034__mm256_sub_epi16, _mm256_sub_epi16, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a035__mm256_sub_epi32, _mm256_sub_epi32, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a036__mm256_testz_si256, _mm256_testz_si256, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a037__mm256_unpackhi_epi16, _mm256_unpackhi_epi16, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a038__mm256_unpackhi_epi32, _mm256_unpackhi_epi32, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a039__mm256_unpackhi_epi64, _mm256_unpackhi_epi64, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a040__mm256_unpackhi_epi8, _mm256_unpackhi_epi8, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a041__mm256_unpacklo_epi16, _mm256_unpacklo_epi16, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a042__mm256_unpacklo_epi32, _mm256_unpacklo_epi32, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a043__mm256_unpacklo_epi64, _mm256_unpacklo_epi64, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
+arch_test!(a044__mm256_unpacklo_epi8, _mm256_unpacklo_epi8, "avx2"; p0: real::__m256i => 0, p1: real::__m256i => 1);
 
 #[test]
 fn a045__mm512_add_epi32() {
@@ -1370,165 +825,14 @@ fn a054__mm512_slli_epi32() {
     d.line("_mm512_slli_epi32", "0,1,2,7,8,15,16,17,31,32,33,63,64,127,128,255");
 }
 
-#[test]
-fn a055__mm_abs_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_abs_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("ssse3") {
-            eprintln!("_mm_abs_epi16: ssse3 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let expected = real::_mm_abs_epi16(p0);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_abs_epi16", "none");
-}
-
-#[test]
-fn a056__mm_add_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_add_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_add_epi16: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_add_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_add_epi16", "none");
-}
-
-#[test]
-fn a057__mm_add_epi32() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_add_epi32();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_add_epi32: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_add_epi32(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_add_epi32", "none");
-}
-
-#[test]
-fn a058__mm_add_epi8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_add_epi8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_add_epi8: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_add_epi8(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_add_epi8", "none");
-}
-
-#[test]
-fn a059__mm_and_si128() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_and_si128();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_and_si128: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_and_si128(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_and_si128", "none");
-}
-
-#[test]
-fn a060__mm_andnot_si128() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_andnot_si128();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_andnot_si128: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_andnot_si128(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_andnot_si128", "none");
-}
-
-#[test]
-fn a061__mm_avg_epu8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_avg_epu8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_avg_epu8: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_avg_epu8(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_avg_epu8", "none");
-}
-
-#[test]
-fn a062__mm_blendv_epi8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_blendv_epi8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse4.1") {
-            eprintln!("_mm_blendv_epi8: sse4.1 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let p2: real::__m128i = sample(&mut rng, case, 2);
-            let expected = real::_mm_blendv_epi8(p0, p1, p2);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_blendv_epi8", "none");
-}
+arch_test!(a055__mm_abs_epi16, _mm_abs_epi16, "ssse3"; p0: real::__m128i => 0);
+arch_test!(a056__mm_add_epi16, _mm_add_epi16, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a057__mm_add_epi32, _mm_add_epi32, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a058__mm_add_epi8, _mm_add_epi8, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a059__mm_and_si128, _mm_and_si128, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a060__mm_andnot_si128, _mm_andnot_si128, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a061__mm_avg_epu8, _mm_avg_epu8, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a062__mm_blendv_epi8, _mm_blendv_epi8, "sse4.1"; p0: real::__m128i => 0, p1: real::__m128i => 1, p2: real::__m128i => 2);
 
 #[test]
 fn a063__mm_clmulepi64_si128() {
@@ -1555,63 +859,9 @@ fn a063__mm_clmulepi64_si128() {
     d.line("_mm_clmulepi64_si128", "0,1,16,17,255");
 }
 
-#[test]
-fn a064__mm_cmpeq_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_cmpeq_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_cmpeq_epi16: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_cmpeq_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_cmpeq_epi16", "none");
-}
-
-#[test]
-fn a065__mm_cvtsi128_si32() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_cvtsi128_si32();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_cvtsi128_si32: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let expected = real::_mm_cvtsi128_si32(p0);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_cvtsi128_si32", "none");
-}
-
-#[test]
-fn a066__mm_cvtsi32_si128() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_cvtsi32_si128();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_cvtsi32_si128: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: i32 = sample(&mut rng, case, 0);
-            let expected = real::_mm_cvtsi32_si128(p0);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_cvtsi32_si128", "none");
-}
+arch_test!(a064__mm_cmpeq_epi16, _mm_cmpeq_epi16, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a065__mm_cvtsi128_si32, _mm_cvtsi128_si32, "sse2"; p0: real::__m128i => 0);
+arch_test!(a066__mm_cvtsi32_si128, _mm_cvtsi32_si128, "sse2"; p0: i32 => 0);
 
 #[test]
 fn a067__mm_extract_epi32() {
@@ -1675,205 +925,16 @@ fn a069__mm_loadu_si128() {
     d.line("_mm_loadu_si128", "none");
 }
 
-#[test]
-fn a070__mm_madd_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_madd_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_madd_epi16: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_madd_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_madd_epi16", "none");
-}
-
-#[test]
-fn a071__mm_maddubs_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_maddubs_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("ssse3") {
-            eprintln!("_mm_maddubs_epi16: ssse3 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_maddubs_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_maddubs_epi16", "none");
-}
-
-#[test]
-fn a072__mm_min_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_min_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_min_epi16: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_min_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_min_epi16", "none");
-}
-
-#[test]
-fn a073__mm_or_si128() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_or_si128();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_or_si128: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_or_si128(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_or_si128", "none");
-}
-
-#[test]
-fn a074__mm_packus_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_packus_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_packus_epi16: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_packus_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_packus_epi16", "none");
-}
-
-#[test]
-fn a075__mm_sad_epu8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_sad_epu8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_sad_epu8: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_sad_epu8(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_sad_epu8", "none");
-}
-
-#[test]
-fn a076__mm_set1_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_set1_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_set1_epi16: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: i16 = sample(&mut rng, case, 0);
-            let expected = real::_mm_set1_epi16(p0);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_set1_epi16", "none");
-}
-
-#[test]
-fn a077__mm_set1_epi8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_set1_epi8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_set1_epi8: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: i8 = sample(&mut rng, case, 0);
-            let expected = real::_mm_set1_epi8(p0);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_set1_epi8", "none");
-}
-
-#[test]
-fn a078__mm_set_epi32() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_set_epi32();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_set_epi32: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: i32 = sample(&mut rng, case, 0);
-            let p1: i32 = sample(&mut rng, case, 1);
-            let p2: i32 = sample(&mut rng, case, 2);
-            let p3: i32 = sample(&mut rng, case, 3);
-            let expected = real::_mm_set_epi32(p0, p1, p2, p3);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_set_epi32", "none");
-}
-
-#[test]
-fn a079__mm_set_epi64x() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_set_epi64x();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_set_epi64x: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: i64 = sample(&mut rng, case, 0);
-            let p1: i64 = sample(&mut rng, case, 1);
-            let expected = real::_mm_set_epi64x(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_set_epi64x", "none");
-}
+arch_test!(a070__mm_madd_epi16, _mm_madd_epi16, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a071__mm_maddubs_epi16, _mm_maddubs_epi16, "ssse3"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a072__mm_min_epi16, _mm_min_epi16, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a073__mm_or_si128, _mm_or_si128, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a074__mm_packus_epi16, _mm_packus_epi16, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a075__mm_sad_epu8, _mm_sad_epu8, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a076__mm_set1_epi16, _mm_set1_epi16, "sse2"; p0: i16 => 0);
+arch_test!(a077__mm_set1_epi8, _mm_set1_epi8, "sse2"; p0: i8 => 0);
+arch_test!(a078__mm_set_epi32, _mm_set_epi32, "sse2"; p0: i32 => 0, p1: i32 => 1, p2: i32 => 2, p3: i32 => 3);
+arch_test!(a079__mm_set_epi64x, _mm_set_epi64x, "sse2"; p0: i64 => 0, p1: i64 => 1);
 
 #[test]
 fn a080__mm_set_epi8() {
@@ -2057,25 +1118,7 @@ fn a086__mm_shuffle_epi32() {
     d.line("_mm_shuffle_epi32", "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255");
 }
 
-#[test]
-fn a087__mm_shuffle_epi8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_shuffle_epi8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("ssse3") {
-            eprintln!("_mm_shuffle_epi8: ssse3 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_shuffle_epi8(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_shuffle_epi8", "none");
-}
+arch_test!(a087__mm_shuffle_epi8, _mm_shuffle_epi8, "ssse3"; p0: real::__m128i => 0, p1: real::__m128i => 1);
 
 #[test]
 fn a088__mm_slli_epi32() {
@@ -2153,125 +1196,12 @@ fn a090__mm_storeu_si128() {
     d.line("_mm_storeu_si128", "none");
 }
 
-#[test]
-fn a091__mm_sub_epi16() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_sub_epi16();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_sub_epi16: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_sub_epi16(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_sub_epi16", "none");
-}
-
-#[test]
-fn a092__mm_sub_epi8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_sub_epi8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_sub_epi8: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_sub_epi8(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_sub_epi8", "none");
-}
-
-#[test]
-fn a093__mm_unpackhi_epi64() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_unpackhi_epi64();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_unpackhi_epi64: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_unpackhi_epi64(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_unpackhi_epi64", "none");
-}
-
-#[test]
-fn a094__mm_unpackhi_epi8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_unpackhi_epi8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_unpackhi_epi8: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_unpackhi_epi8(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_unpackhi_epi8", "none");
-}
-
-#[test]
-fn a095__mm_unpacklo_epi8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_unpacklo_epi8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_unpacklo_epi8: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_unpacklo_epi8(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_unpacklo_epi8", "none");
-}
-
-#[test]
-fn a096__mm_xor_si128() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_xor_si128();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_xor_si128: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_xor_si128(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_xor_si128", "none");
-}
+arch_test!(a091__mm_sub_epi16, _mm_sub_epi16, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a092__mm_sub_epi8, _mm_sub_epi8, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a093__mm_unpackhi_epi64, _mm_unpackhi_epi64, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a094__mm_unpackhi_epi8, _mm_unpackhi_epi8, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a095__mm_unpacklo_epi8, _mm_unpacklo_epi8, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a096__mm_xor_si128, _mm_xor_si128, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
 
 #[test]
 fn a097_float_vector_types_layout() {
@@ -2298,64 +1228,9 @@ fn a097_float_vector_types_layout() {
     d.line("float_vector_types_layout", "none");
 }
 
-#[test]
-fn a098__mm_cmpeq_epi8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_cmpeq_epi8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_cmpeq_epi8: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_cmpeq_epi8(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_cmpeq_epi8", "none");
-}
-
-#[test]
-fn a099__mm_cmpgt_epi8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_cmpgt_epi8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_cmpgt_epi8: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let p1: real::__m128i = sample(&mut rng, case, 1);
-            let expected = real::_mm_cmpgt_epi8(p0, p1);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_cmpgt_epi8", "none");
-}
-
-#[test]
-fn a100__mm_movemask_epi8() {
-    let mut d = Digest::new();
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    unsafe {
-        intel::_mm_movemask_epi8();
-        if cfg!(target_arch = "x86_64") && !std::is_x86_feature_detected!("sse2") {
-            eprintln!("_mm_movemask_epi8: sse2 unavailable; 3 Intel fixtures passed");
-            return;
-        }
-        for case in 0..RANDOM_CASES + 17 {
-            let p0: real::__m128i = sample(&mut rng, case, 0);
-            let expected = real::_mm_movemask_epi8(p0);
-            d.add(bytes(&expected));
-        }
-    }
-    d.line("_mm_movemask_epi8", "none");
-}
+arch_test!(a098__mm_cmpeq_epi8, _mm_cmpeq_epi8, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a099__mm_cmpgt_epi8, _mm_cmpgt_epi8, "sse2"; p0: real::__m128i => 0, p1: real::__m128i => 1);
+arch_test!(a100__mm_movemask_epi8, _mm_movemask_epi8, "sse2"; p0: real::__m128i => 0);
 
 #[test]
 fn a101__mm_store_si128() {

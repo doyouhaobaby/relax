@@ -286,167 +286,49 @@ macro_rules! bit_tests {
     };
 }
 
+macro_rules! arch_test {
+    ($test:ident, $fixture:ident!($($args:tt)*)) => {
+        #[test]
+        fn $test() {
+            $fixture!($($args)*);
+        }
+    };
+}
+
 // SSE
 
-#[test]
-fn b001__mm_cmpeq_ss() {
-    sampled!(_mm_cmpeq_ss, "sse", 1, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b002__mm_cmpge_ss() {
-    sampled!(_mm_cmpge_ss, "sse", 2, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b003__mm_cmpgt_ss() {
-    sampled!(_mm_cmpgt_ss, "sse", 3, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b004__mm_cmple_ss() {
-    sampled!(_mm_cmple_ss, "sse", 4, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b005__mm_cmplt_ss() {
-    sampled!(_mm_cmplt_ss, "sse", 5, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b006__mm_cmpneq_ss() {
-    sampled!(_mm_cmpneq_ss, "sse", 6, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b007__mm_cmpnge_ps() {
-    sampled!(_mm_cmpnge_ps, "sse", 7, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b008__mm_cmpnge_ss() {
-    sampled!(_mm_cmpnge_ss, "sse", 8, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b009__mm_cmpngt_ps() {
-    sampled!(_mm_cmpngt_ps, "sse", 9, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b010__mm_cmpngt_ss() {
-    sampled!(_mm_cmpngt_ss, "sse", 10, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b011__mm_cmpnle_ps() {
-    sampled!(_mm_cmpnle_ps, "sse", 11, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b012__mm_cmpnle_ss() {
-    sampled!(_mm_cmpnle_ss, "sse", 12, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b013__mm_cmpnlt_ps() {
-    sampled!(_mm_cmpnlt_ps, "sse", 13, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b014__mm_cmpnlt_ss() {
-    sampled!(_mm_cmpnlt_ss, "sse", 14, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b015__mm_cmpord_ss() {
-    sampled!(_mm_cmpord_ss, "sse", 15, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b016__mm_cmpunord_ss() {
-    sampled!(_mm_cmpunord_ss, "sse", 16, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b017__mm_comieq_ss() {
-    sampled!(_mm_comieq_ss, "sse", 17, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b018__mm_comige_ss() {
-    sampled!(_mm_comige_ss, "sse", 18, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b019__mm_comigt_ss() {
-    sampled!(_mm_comigt_ss, "sse", 19, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b020__mm_comile_ss() {
-    sampled!(_mm_comile_ss, "sse", 20, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b021__mm_comilt_ss() {
-    sampled!(_mm_comilt_ss, "sse", 21, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b022__mm_comineq_ss() {
-    sampled!(_mm_comineq_ss, "sse", 22, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b023__mm_cvt_si2ss() {
-    sampled!(_mm_cvt_si2ss, "sse", 23, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b024__mm_cvt_ss2si() {
-    sampled!(_mm_cvt_ss2si, "sse", 24, FLOAT_CASES, floats4, [0]);
-}
-
-#[test]
-fn b025__mm_cvtsi32_ss() {
-    sampled!(_mm_cvtsi32_ss, "sse", 25, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b026__mm_cvtsi64_ss() {
-    sampled!(_mm_cvtsi64_ss, "sse", 26, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b027__mm_cvtss_si32() {
-    sampled!(_mm_cvtss_si32, "sse", 27, FLOAT_CASES, floats4, [0]);
-}
-
-#[test]
-fn b028__mm_cvtss_si64() {
-    sampled!(_mm_cvtss_si64, "sse", 28, FLOAT_CASES, floats4, [0]);
-}
-
-#[test]
-fn b029__mm_cvtt_ss2si() {
-    sampled!(_mm_cvtt_ss2si, "sse", 29, FLOAT_CASES, floats4, [0]);
-}
-
-#[test]
-fn b030__mm_cvttss_si32() {
-    sampled!(_mm_cvttss_si32, "sse", 30, FLOAT_CASES, floats4, [0]);
-}
-
-#[test]
-fn b031__mm_cvttss_si64() {
-    sampled!(_mm_cvttss_si64, "sse", 31, FLOAT_CASES, floats4, [0]);
-}
-
-#[test]
-fn b032__mm_div_ss() {
-    sampled!(_mm_div_ss, "sse", 32, CASES, sample, [0, 1]);
-}
+arch_test!(b001__mm_cmpeq_ss, sampled!(_mm_cmpeq_ss, "sse", 1, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b002__mm_cmpge_ss, sampled!(_mm_cmpge_ss, "sse", 2, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b003__mm_cmpgt_ss, sampled!(_mm_cmpgt_ss, "sse", 3, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b004__mm_cmple_ss, sampled!(_mm_cmple_ss, "sse", 4, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b005__mm_cmplt_ss, sampled!(_mm_cmplt_ss, "sse", 5, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b006__mm_cmpneq_ss, sampled!(_mm_cmpneq_ss, "sse", 6, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b007__mm_cmpnge_ps, sampled!(_mm_cmpnge_ps, "sse", 7, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b008__mm_cmpnge_ss, sampled!(_mm_cmpnge_ss, "sse", 8, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b009__mm_cmpngt_ps, sampled!(_mm_cmpngt_ps, "sse", 9, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b010__mm_cmpngt_ss, sampled!(_mm_cmpngt_ss, "sse", 10, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b011__mm_cmpnle_ps, sampled!(_mm_cmpnle_ps, "sse", 11, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b012__mm_cmpnle_ss, sampled!(_mm_cmpnle_ss, "sse", 12, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b013__mm_cmpnlt_ps, sampled!(_mm_cmpnlt_ps, "sse", 13, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b014__mm_cmpnlt_ss, sampled!(_mm_cmpnlt_ss, "sse", 14, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b015__mm_cmpord_ss, sampled!(_mm_cmpord_ss, "sse", 15, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b016__mm_cmpunord_ss, sampled!(_mm_cmpunord_ss, "sse", 16, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b017__mm_comieq_ss, sampled!(_mm_comieq_ss, "sse", 17, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b018__mm_comige_ss, sampled!(_mm_comige_ss, "sse", 18, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b019__mm_comigt_ss, sampled!(_mm_comigt_ss, "sse", 19, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b020__mm_comile_ss, sampled!(_mm_comile_ss, "sse", 20, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b021__mm_comilt_ss, sampled!(_mm_comilt_ss, "sse", 21, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b022__mm_comineq_ss, sampled!(_mm_comineq_ss, "sse", 22, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b023__mm_cvt_si2ss, sampled!(_mm_cvt_si2ss, "sse", 23, CASES, sample, [0, 1]));
+arch_test!(b024__mm_cvt_ss2si, sampled!(_mm_cvt_ss2si, "sse", 24, FLOAT_CASES, floats4, [0]));
+arch_test!(b025__mm_cvtsi32_ss, sampled!(_mm_cvtsi32_ss, "sse", 25, CASES, sample, [0, 1]));
+arch_test!(b026__mm_cvtsi64_ss, sampled!(_mm_cvtsi64_ss, "sse", 26, CASES, sample, [0, 1]));
+arch_test!(b027__mm_cvtss_si32, sampled!(_mm_cvtss_si32, "sse", 27, FLOAT_CASES, floats4, [0]));
+arch_test!(b028__mm_cvtss_si64, sampled!(_mm_cvtss_si64, "sse", 28, FLOAT_CASES, floats4, [0]));
+arch_test!(b029__mm_cvtt_ss2si, sampled!(_mm_cvtt_ss2si, "sse", 29, FLOAT_CASES, floats4, [0]));
+arch_test!(b030__mm_cvttss_si32, sampled!(_mm_cvttss_si32, "sse", 30, FLOAT_CASES, floats4, [0]));
+arch_test!(b031__mm_cvttss_si64, sampled!(_mm_cvttss_si64, "sse", 31, FLOAT_CASES, floats4, [0]));
+arch_test!(b032__mm_div_ss, sampled!(_mm_div_ss, "sse", 32, CASES, sample, [0, 1]));
 
 #[test]
 fn b033__mm_load_ps1() {
@@ -484,30 +366,11 @@ fn b036__mm_loadr_ps() {
     });
 }
 
-#[test]
-fn b037__mm_max_ss() {
-    sampled!(_mm_max_ss, "sse", 37, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b038__mm_min_ss() {
-    sampled!(_mm_min_ss, "sse", 38, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b039__mm_move_ss() {
-    sampled!(_mm_move_ss, "sse", 39, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b040__mm_movelh_ps() {
-    sampled!(_mm_movelh_ps, "sse", 40, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b041__mm_mul_ss() {
-    sampled!(_mm_mul_ss, "sse", 41, CASES, sample, [0, 1]);
-}
+arch_test!(b037__mm_max_ss, sampled!(_mm_max_ss, "sse", 37, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b038__mm_min_ss, sampled!(_mm_min_ss, "sse", 38, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b039__mm_move_ss, sampled!(_mm_move_ss, "sse", 39, CASES, sample, [0, 1]));
+arch_test!(b040__mm_movelh_ps, sampled!(_mm_movelh_ps, "sse", 40, CASES, sample, [0, 1]));
+arch_test!(b041__mm_mul_ss, sampled!(_mm_mul_ss, "sse", 41, CASES, sample, [0, 1]));
 
 #[test]
 fn b042__mm_rcp_ss() {
@@ -538,10 +401,7 @@ fn b044__mm_sfence() {
     d.line("_mm_sfence", "none");
 }
 
-#[test]
-fn b045__mm_sqrt_ss() {
-    sampled!(_mm_sqrt_ss, "sse", 45, CASES, sample, [0]);
-}
+arch_test!(b045__mm_sqrt_ss, sampled!(_mm_sqrt_ss, "sse", 45, CASES, sample, [0]));
 
 #[test]
 fn b046__mm_store_ps1() {
@@ -599,54 +459,20 @@ fn b050__mm_stream_ps() {
     });
 }
 
-#[test]
-fn b051__mm_sub_ss() {
-    sampled!(_mm_sub_ss, "sse", 51, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b052__mm_ucomieq_ss() {
-    sampled!(_mm_ucomieq_ss, "sse", 52, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b053__mm_ucomige_ss() {
-    sampled!(_mm_ucomige_ss, "sse", 53, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b054__mm_ucomigt_ss() {
-    sampled!(_mm_ucomigt_ss, "sse", 54, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b055__mm_ucomile_ss() {
-    sampled!(_mm_ucomile_ss, "sse", 55, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b056__mm_ucomilt_ss() {
-    sampled!(_mm_ucomilt_ss, "sse", 56, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b057__mm_ucomineq_ss() {
-    sampled!(_mm_ucomineq_ss, "sse", 57, FLOAT_CASES, floats4, [0, 1]);
-}
+arch_test!(b051__mm_sub_ss, sampled!(_mm_sub_ss, "sse", 51, CASES, sample, [0, 1]));
+arch_test!(b052__mm_ucomieq_ss, sampled!(_mm_ucomieq_ss, "sse", 52, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b053__mm_ucomige_ss, sampled!(_mm_ucomige_ss, "sse", 53, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b054__mm_ucomigt_ss, sampled!(_mm_ucomigt_ss, "sse", 54, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b055__mm_ucomile_ss, sampled!(_mm_ucomile_ss, "sse", 55, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b056__mm_ucomilt_ss, sampled!(_mm_ucomilt_ss, "sse", 56, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b057__mm_ucomineq_ss, sampled!(_mm_ucomineq_ss, "sse", 57, FLOAT_CASES, floats4, [0, 1]));
 
 // SSE2
 
-#[test]
-fn b058__mm_bslli_si128() {
-    immediates!(8, _mm_bslli_si128, "sse2", 58, CASES, sample,
-        [a: real::__m128i = 0]);
-}
-
-#[test]
-fn b059__mm_bsrli_si128() {
-    immediates!(8, _mm_bsrli_si128, "sse2", 59, CASES, sample,
-        [a: real::__m128i = 0]);
-}
+arch_test!(b058__mm_bslli_si128, immediates!(8, _mm_bslli_si128, "sse2", 58, CASES, sample,
+        [a: real::__m128i = 0]));
+arch_test!(b059__mm_bsrli_si128, immediates!(8, _mm_bsrli_si128, "sse2", 59, CASES, sample,
+        [a: real::__m128i = 0]));
 
 #[test]
 fn b060__mm_clflush() {
@@ -658,11 +484,8 @@ fn b060__mm_clflush() {
     d.line("_mm_clflush", "none");
 }
 
-#[test]
-fn b061__mm_insert_epi16() {
-    immediates!(3, _mm_insert_epi16, "sse2", 61, CASES, sample,
-        [a: real::__m128i = 0, i: i32 = 1]);
-}
+arch_test!(b061__mm_insert_epi16, immediates!(3, _mm_insert_epi16, "sse2", 61, CASES, sample,
+        [a: real::__m128i = 0, i: i32 = 1]));
 
 #[test]
 fn b062__mm_lfence() {
@@ -722,10 +545,7 @@ fn b067__mm_mfence() {
     d.line("_mm_mfence", "none");
 }
 
-#[test]
-fn b068__mm_mulhi_epi16() {
-    sampled!(_mm_mulhi_epi16, "sse2", 68, CASES, sample, [0, 1]);
-}
+arch_test!(b068__mm_mulhi_epi16, sampled!(_mm_mulhi_epi16, "sse2", 68, CASES, sample, [0, 1]));
 
 #[test]
 fn b069__mm_pause() {
@@ -736,35 +556,12 @@ fn b069__mm_pause() {
     d.line("_mm_pause", "none");
 }
 
-#[test]
-fn b070__mm_setr_epi16() {
-    sampled!(_mm_setr_epi16, "sse2", 70, CASES, sample, [0, 1, 2, 3, 4, 5, 6, 7]);
-}
-
-#[test]
-fn b071__mm_sll_epi16() {
-    shifts!(_mm_sll_epi16, 71);
-}
-
-#[test]
-fn b072__mm_sll_epi64() {
-    shifts!(_mm_sll_epi64, 72);
-}
-
-#[test]
-fn b073__mm_sra_epi16() {
-    shifts!(_mm_sra_epi16, 73);
-}
-
-#[test]
-fn b074__mm_sra_epi32() {
-    shifts!(_mm_sra_epi32, 74);
-}
-
-#[test]
-fn b075__mm_srl_epi64() {
-    shifts!(_mm_srl_epi64, 75);
-}
+arch_test!(b070__mm_setr_epi16, sampled!(_mm_setr_epi16, "sse2", 70, CASES, sample, [0, 1, 2, 3, 4, 5, 6, 7]));
+arch_test!(b071__mm_sll_epi16, shifts!(_mm_sll_epi16, 71));
+arch_test!(b072__mm_sll_epi64, shifts!(_mm_sll_epi64, 72));
+arch_test!(b073__mm_sra_epi16, shifts!(_mm_sra_epi16, 73));
+arch_test!(b074__mm_sra_epi32, shifts!(_mm_sra_epi32, 74));
+arch_test!(b075__mm_srl_epi64, shifts!(_mm_srl_epi64, 75));
 
 #[test]
 fn b076__mm_storeu_si16() {
@@ -837,202 +634,57 @@ fn b081__mm_stream_si64() {
 
 // SSE3
 
-#[test]
-fn b082__mm_addsub_ps() {
-    sampled!(_mm_addsub_ps, "sse3", 82, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b083__mm_hadd_ps() {
-    sampled!(_mm_hadd_ps, "sse3", 83, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b084__mm_hsub_ps() {
-    sampled!(_mm_hsub_ps, "sse3", 84, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b085__mm_moveldup_ps() {
-    sampled!(_mm_moveldup_ps, "sse3", 85, CASES, sample, [0]);
-}
+arch_test!(b082__mm_addsub_ps, sampled!(_mm_addsub_ps, "sse3", 82, CASES, sample, [0, 1]));
+arch_test!(b083__mm_hadd_ps, sampled!(_mm_hadd_ps, "sse3", 83, CASES, sample, [0, 1]));
+arch_test!(b084__mm_hsub_ps, sampled!(_mm_hsub_ps, "sse3", 84, CASES, sample, [0, 1]));
+arch_test!(b085__mm_moveldup_ps, sampled!(_mm_moveldup_ps, "sse3", 85, CASES, sample, [0]));
 
 // SSSE3
 
-#[test]
-fn b086__mm_hadd_epi16() {
-    sampled!(_mm_hadd_epi16, "ssse3", 86, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b087__mm_hadd_epi32() {
-    sampled!(_mm_hadd_epi32, "ssse3", 87, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b088__mm_hadds_epi16() {
-    sampled!(_mm_hadds_epi16, "ssse3", 88, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b089__mm_hsub_epi16() {
-    sampled!(_mm_hsub_epi16, "ssse3", 89, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b090__mm_hsub_epi32() {
-    sampled!(_mm_hsub_epi32, "ssse3", 90, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b091__mm_hsubs_epi16() {
-    sampled!(_mm_hsubs_epi16, "ssse3", 91, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b092__mm_mulhrs_epi16() {
-    sampled!(_mm_mulhrs_epi16, "ssse3", 92, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b093__mm_sign_epi16() {
-    sampled!(_mm_sign_epi16, "ssse3", 93, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b094__mm_sign_epi32() {
-    sampled!(_mm_sign_epi32, "ssse3", 94, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b095__mm_sign_epi8() {
-    sampled!(_mm_sign_epi8, "ssse3", 95, CASES, sample, [0, 1]);
-}
+arch_test!(b086__mm_hadd_epi16, sampled!(_mm_hadd_epi16, "ssse3", 86, CASES, sample, [0, 1]));
+arch_test!(b087__mm_hadd_epi32, sampled!(_mm_hadd_epi32, "ssse3", 87, CASES, sample, [0, 1]));
+arch_test!(b088__mm_hadds_epi16, sampled!(_mm_hadds_epi16, "ssse3", 88, CASES, sample, [0, 1]));
+arch_test!(b089__mm_hsub_epi16, sampled!(_mm_hsub_epi16, "ssse3", 89, CASES, sample, [0, 1]));
+arch_test!(b090__mm_hsub_epi32, sampled!(_mm_hsub_epi32, "ssse3", 90, CASES, sample, [0, 1]));
+arch_test!(b091__mm_hsubs_epi16, sampled!(_mm_hsubs_epi16, "ssse3", 91, CASES, sample, [0, 1]));
+arch_test!(b092__mm_mulhrs_epi16, sampled!(_mm_mulhrs_epi16, "ssse3", 92, CASES, sample, [0, 1]));
+arch_test!(b093__mm_sign_epi16, sampled!(_mm_sign_epi16, "ssse3", 93, CASES, sample, [0, 1]));
+arch_test!(b094__mm_sign_epi32, sampled!(_mm_sign_epi32, "ssse3", 94, CASES, sample, [0, 1]));
+arch_test!(b095__mm_sign_epi8, sampled!(_mm_sign_epi8, "ssse3", 95, CASES, sample, [0, 1]));
 
 // SSE4.1
 
-#[test]
-fn b096__mm_blend_ps() {
-    immediates!(4, _mm_blend_ps, "sse4.1", 96, CASES, sample,
-        [a: real::__m128 = 0, b: real::__m128 = 1]);
-}
-
-#[test]
-fn b097__mm_ceil_ss() {
-    sampled!(_mm_ceil_ss, "sse4.1", 97, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b098__mm_cvtepi16_epi32() {
-    sampled!(_mm_cvtepi16_epi32, "sse4.1", 98, CASES, sample, [0]);
-}
-
-#[test]
-fn b099__mm_cvtepi16_epi64() {
-    sampled!(_mm_cvtepi16_epi64, "sse4.1", 99, CASES, sample, [0]);
-}
-
-#[test]
-fn b100__mm_cvtepi32_epi64() {
-    sampled!(_mm_cvtepi32_epi64, "sse4.1", 100, CASES, sample, [0]);
-}
-
-#[test]
-fn b101__mm_cvtepi8_epi16() {
-    sampled!(_mm_cvtepi8_epi16, "sse4.1", 101, CASES, sample, [0]);
-}
-
-#[test]
-fn b102__mm_cvtepi8_epi32() {
-    sampled!(_mm_cvtepi8_epi32, "sse4.1", 102, CASES, sample, [0]);
-}
-
-#[test]
-fn b103__mm_cvtepi8_epi64() {
-    sampled!(_mm_cvtepi8_epi64, "sse4.1", 103, CASES, sample, [0]);
-}
-
-#[test]
-fn b104__mm_cvtepu16_epi32() {
-    sampled!(_mm_cvtepu16_epi32, "sse4.1", 104, CASES, sample, [0]);
-}
-
-#[test]
-fn b105__mm_cvtepu16_epi64() {
-    sampled!(_mm_cvtepu16_epi64, "sse4.1", 105, CASES, sample, [0]);
-}
-
-#[test]
-fn b106__mm_cvtepu32_epi64() {
-    sampled!(_mm_cvtepu32_epi64, "sse4.1", 106, CASES, sample, [0]);
-}
-
-#[test]
-fn b107__mm_cvtepu8_epi32() {
-    sampled!(_mm_cvtepu8_epi32, "sse4.1", 107, CASES, sample, [0]);
-}
-
-#[test]
-fn b108__mm_cvtepu8_epi64() {
-    sampled!(_mm_cvtepu8_epi64, "sse4.1", 108, CASES, sample, [0]);
-}
-
-#[test]
-fn b109__mm_dp_ps() {
-    immediates!(8, _mm_dp_ps, "sse4.1", 109, CASES, sample,
-        [a: real::__m128 = 0, b: real::__m128 = 1]);
-}
-
-#[test]
-fn b110__mm_extract_epi8() {
-    immediates!(4, _mm_extract_epi8, "sse4.1", 110, CASES, sample,
-        [a: real::__m128i = 0]);
-}
-
-#[test]
-fn b111__mm_extract_ps() {
-    immediates!(2, _mm_extract_ps, "sse4.1", 111, CASES, sample,
-        [a: real::__m128 = 0]);
-}
-
-#[test]
-fn b112__mm_floor_ss() {
-    sampled!(_mm_floor_ss, "sse4.1", 112, FLOAT_CASES, floats4, [0, 1]);
-}
-
-#[test]
-fn b113__mm_insert_epi8() {
-    immediates!(4, _mm_insert_epi8, "sse4.1", 113, CASES, sample,
-        [a: real::__m128i = 0, i: i32 = 1]);
-}
-
-#[test]
-fn b114__mm_insert_ps() {
-    immediates!(8, _mm_insert_ps, "sse4.1", 114, CASES, sample,
-        [a: real::__m128 = 0, b: real::__m128 = 1]);
-}
-
-#[test]
-fn b115__mm_minpos_epu16() {
-    sampled!(_mm_minpos_epu16, "sse4.1", 115, CASES, sample, [0]);
-}
-
-#[test]
-fn b116__mm_mpsadbw_epu8() {
-    immediates!(3, _mm_mpsadbw_epu8, "sse4.1", 116, CASES, sample,
-        [a: real::__m128i = 0, b: real::__m128i = 1]);
-}
-
-#[test]
-fn b117__mm_mul_epi32() {
-    sampled!(_mm_mul_epi32, "sse4.1", 117, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b118__mm_round_ss() {
-    immediates!(4, _mm_round_ss, "sse4.1", 118, FLOAT_CASES, floats4,
-        [a: real::__m128 = 0, b: real::__m128 = 1]);
-}
+arch_test!(b096__mm_blend_ps, immediates!(4, _mm_blend_ps, "sse4.1", 96, CASES, sample,
+        [a: real::__m128 = 0, b: real::__m128 = 1]));
+arch_test!(b097__mm_ceil_ss, sampled!(_mm_ceil_ss, "sse4.1", 97, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b098__mm_cvtepi16_epi32, sampled!(_mm_cvtepi16_epi32, "sse4.1", 98, CASES, sample, [0]));
+arch_test!(b099__mm_cvtepi16_epi64, sampled!(_mm_cvtepi16_epi64, "sse4.1", 99, CASES, sample, [0]));
+arch_test!(b100__mm_cvtepi32_epi64, sampled!(_mm_cvtepi32_epi64, "sse4.1", 100, CASES, sample, [0]));
+arch_test!(b101__mm_cvtepi8_epi16, sampled!(_mm_cvtepi8_epi16, "sse4.1", 101, CASES, sample, [0]));
+arch_test!(b102__mm_cvtepi8_epi32, sampled!(_mm_cvtepi8_epi32, "sse4.1", 102, CASES, sample, [0]));
+arch_test!(b103__mm_cvtepi8_epi64, sampled!(_mm_cvtepi8_epi64, "sse4.1", 103, CASES, sample, [0]));
+arch_test!(b104__mm_cvtepu16_epi32, sampled!(_mm_cvtepu16_epi32, "sse4.1", 104, CASES, sample, [0]));
+arch_test!(b105__mm_cvtepu16_epi64, sampled!(_mm_cvtepu16_epi64, "sse4.1", 105, CASES, sample, [0]));
+arch_test!(b106__mm_cvtepu32_epi64, sampled!(_mm_cvtepu32_epi64, "sse4.1", 106, CASES, sample, [0]));
+arch_test!(b107__mm_cvtepu8_epi32, sampled!(_mm_cvtepu8_epi32, "sse4.1", 107, CASES, sample, [0]));
+arch_test!(b108__mm_cvtepu8_epi64, sampled!(_mm_cvtepu8_epi64, "sse4.1", 108, CASES, sample, [0]));
+arch_test!(b109__mm_dp_ps, immediates!(8, _mm_dp_ps, "sse4.1", 109, CASES, sample,
+        [a: real::__m128 = 0, b: real::__m128 = 1]));
+arch_test!(b110__mm_extract_epi8, immediates!(4, _mm_extract_epi8, "sse4.1", 110, CASES, sample,
+        [a: real::__m128i = 0]));
+arch_test!(b111__mm_extract_ps, immediates!(2, _mm_extract_ps, "sse4.1", 111, CASES, sample,
+        [a: real::__m128 = 0]));
+arch_test!(b112__mm_floor_ss, sampled!(_mm_floor_ss, "sse4.1", 112, FLOAT_CASES, floats4, [0, 1]));
+arch_test!(b113__mm_insert_epi8, immediates!(4, _mm_insert_epi8, "sse4.1", 113, CASES, sample,
+        [a: real::__m128i = 0, i: i32 = 1]));
+arch_test!(b114__mm_insert_ps, immediates!(8, _mm_insert_ps, "sse4.1", 114, CASES, sample,
+        [a: real::__m128 = 0, b: real::__m128 = 1]));
+arch_test!(b115__mm_minpos_epu16, sampled!(_mm_minpos_epu16, "sse4.1", 115, CASES, sample, [0]));
+arch_test!(b116__mm_mpsadbw_epu8, immediates!(3, _mm_mpsadbw_epu8, "sse4.1", 116, CASES, sample,
+        [a: real::__m128i = 0, b: real::__m128i = 1]));
+arch_test!(b117__mm_mul_epi32, sampled!(_mm_mul_epi32, "sse4.1", 117, CASES, sample, [0, 1]));
+arch_test!(b118__mm_round_ss, immediates!(4, _mm_round_ss, "sse4.1", 118, FLOAT_CASES, floats4,
+        [a: real::__m128 = 0, b: real::__m128 = 1]));
 
 #[test]
 fn b119__mm_stream_load_si128() {
@@ -1043,72 +695,22 @@ fn b119__mm_stream_load_si128() {
     });
 }
 
-#[test]
-fn b120__mm_test_all_ones() {
-    sampled!(_mm_test_all_ones, "sse4.1", 120, CASES, sample, [0]);
-}
-
-#[test]
-fn b121__mm_test_all_zeros() {
-    bit_tests!(_mm_test_all_zeros, "sse4.1", 121, 4);
-}
-
-#[test]
-fn b122__mm_test_mix_ones_zeros() {
-    bit_tests!(_mm_test_mix_ones_zeros, "sse4.1", 122, 4);
-}
-
-#[test]
-fn b123__mm_testc_si128() {
-    bit_tests!(_mm_testc_si128, "sse4.1", 123, 4);
-}
-
-#[test]
-fn b124__mm_testnzc_si128() {
-    bit_tests!(_mm_testnzc_si128, "sse4.1", 124, 4);
-}
+arch_test!(b120__mm_test_all_ones, sampled!(_mm_test_all_ones, "sse4.1", 120, CASES, sample, [0]));
+arch_test!(b121__mm_test_all_zeros, bit_tests!(_mm_test_all_zeros, "sse4.1", 121, 4));
+arch_test!(b122__mm_test_mix_ones_zeros, bit_tests!(_mm_test_mix_ones_zeros, "sse4.1", 122, 4));
+arch_test!(b123__mm_testc_si128, bit_tests!(_mm_testc_si128, "sse4.1", 123, 4));
+arch_test!(b124__mm_testnzc_si128, bit_tests!(_mm_testnzc_si128, "sse4.1", 124, 4));
 
 // FMA
 
-#[test]
-fn b125__mm_fmadd_ss() {
-    sampled!(_mm_fmadd_ss, "fma", 125, FMA_CASES, fma_args, [0, 1, 2]);
-}
-
-#[test]
-fn b126__mm_fmaddsub_ps() {
-    sampled!(_mm_fmaddsub_ps, "fma", 126, FMA_CASES, fma_args, [0, 1, 2]);
-}
-
-#[test]
-fn b127__mm_fmsub_ss() {
-    sampled!(_mm_fmsub_ss, "fma", 127, FMA_CASES, fma_args, [0, 1, 2]);
-}
-
-#[test]
-fn b128__mm_fmsubadd_ps() {
-    sampled!(_mm_fmsubadd_ps, "fma", 128, FMA_CASES, fma_args, [0, 1, 2]);
-}
-
-#[test]
-fn b129__mm_fnmadd_ss() {
-    sampled!(_mm_fnmadd_ss, "fma", 129, FMA_CASES, fma_args, [0, 1, 2]);
-}
-
-#[test]
-fn b130__mm_fnmsub_ss() {
-    sampled!(_mm_fnmsub_ss, "fma", 130, FMA_CASES, fma_args, [0, 1, 2]);
-}
-
-#[test]
-fn b131__mm256_fmaddsub_ps() {
-    sampled!(_mm256_fmaddsub_ps, "fma", 131, FMA_CASES, fma_args, [0, 1, 2]);
-}
-
-#[test]
-fn b132__mm256_fmsubadd_ps() {
-    sampled!(_mm256_fmsubadd_ps, "fma", 132, FMA_CASES, fma_args, [0, 1, 2]);
-}
+arch_test!(b125__mm_fmadd_ss, sampled!(_mm_fmadd_ss, "fma", 125, FMA_CASES, fma_args, [0, 1, 2]));
+arch_test!(b126__mm_fmaddsub_ps, sampled!(_mm_fmaddsub_ps, "fma", 126, FMA_CASES, fma_args, [0, 1, 2]));
+arch_test!(b127__mm_fmsub_ss, sampled!(_mm_fmsub_ss, "fma", 127, FMA_CASES, fma_args, [0, 1, 2]));
+arch_test!(b128__mm_fmsubadd_ps, sampled!(_mm_fmsubadd_ps, "fma", 128, FMA_CASES, fma_args, [0, 1, 2]));
+arch_test!(b129__mm_fnmadd_ss, sampled!(_mm_fnmadd_ss, "fma", 129, FMA_CASES, fma_args, [0, 1, 2]));
+arch_test!(b130__mm_fnmsub_ss, sampled!(_mm_fnmsub_ss, "fma", 130, FMA_CASES, fma_args, [0, 1, 2]));
+arch_test!(b131__mm256_fmaddsub_ps, sampled!(_mm256_fmaddsub_ps, "fma", 131, FMA_CASES, fma_args, [0, 1, 2]));
+arch_test!(b132__mm256_fmsubadd_ps, sampled!(_mm256_fmsubadd_ps, "fma", 132, FMA_CASES, fma_args, [0, 1, 2]));
 
 // AVX
 
@@ -1121,11 +723,8 @@ fn b133__mm_broadcast_ss() {
     });
 }
 
-#[test]
-fn b134__mm_cmp_ss() {
-    immediates!(5, _mm_cmp_ss, "avx", 134, FLOAT_CASES, floats4,
-        [a: real::__m128 = 0, b: real::__m128 = 1]);
-}
+arch_test!(b134__mm_cmp_ss, immediates!(5, _mm_cmp_ss, "avx", 134, FLOAT_CASES, floats4,
+        [a: real::__m128 = 0, b: real::__m128 = 1]));
 
 #[test]
 fn b135__mm_maskload_ps() {
@@ -1149,42 +748,15 @@ fn b136__mm_maskstore_ps() {
     });
 }
 
-#[test]
-fn b137__mm_permute_ps() {
-    immediates!(8, _mm_permute_ps, "avx", 137, CASES, sample,
-        [a: real::__m128 = 0]);
-}
-
-#[test]
-fn b138__mm_permutevar_ps() {
-    sampled!(_mm_permutevar_ps, "avx", 138, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b139__mm_testc_ps() {
-    bit_tests!(_mm_testc_ps, "avx", 139, 4);
-}
-
-#[test]
-fn b140__mm_testnzc_ps() {
-    bit_tests!(_mm_testnzc_ps, "avx", 140, 4);
-}
-
-#[test]
-fn b141__mm_testz_ps() {
-    bit_tests!(_mm_testz_ps, "avx", 141, 4);
-}
-
-#[test]
-fn b142__mm256_addsub_ps() {
-    sampled!(_mm256_addsub_ps, "avx", 142, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b143__mm256_blend_ps() {
-    immediates!(8, _mm256_blend_ps, "avx", 143, CASES, sample,
-        [a: real::__m256 = 0, b: real::__m256 = 1]);
-}
+arch_test!(b137__mm_permute_ps, immediates!(8, _mm_permute_ps, "avx", 137, CASES, sample,
+        [a: real::__m128 = 0]));
+arch_test!(b138__mm_permutevar_ps, sampled!(_mm_permutevar_ps, "avx", 138, CASES, sample, [0, 1]));
+arch_test!(b139__mm_testc_ps, bit_tests!(_mm_testc_ps, "avx", 139, 4));
+arch_test!(b140__mm_testnzc_ps, bit_tests!(_mm_testnzc_ps, "avx", 140, 4));
+arch_test!(b141__mm_testz_ps, bit_tests!(_mm_testz_ps, "avx", 141, 4));
+arch_test!(b142__mm256_addsub_ps, sampled!(_mm256_addsub_ps, "avx", 142, CASES, sample, [0, 1]));
+arch_test!(b143__mm256_blend_ps, immediates!(8, _mm256_blend_ps, "avx", 143, CASES, sample,
+        [a: real::__m256 = 0, b: real::__m256 = 1]));
 
 #[test]
 fn b144__mm256_broadcast_ps() {
@@ -1214,71 +786,24 @@ fn b146__mm256_castps128_ps256() {
     });
 }
 
-#[test]
-fn b147__mm256_cvtps_epi32() {
-    sampled!(_mm256_cvtps_epi32, "avx", 147, FLOAT_CASES, floats8, [0]);
-}
-
-#[test]
-fn b148__mm256_cvtsd_f64() {
-    sampled!(_mm256_cvtsd_f64, "avx", 148, CASES, sample, [0]);
-}
-
-#[test]
-fn b149__mm256_cvtsi256_si32() {
-    sampled!(_mm256_cvtsi256_si32, "avx", 149, CASES, sample, [0]);
-}
-
-#[test]
-fn b150__mm256_cvtss_f32() {
-    sampled!(_mm256_cvtss_f32, "avx", 150, CASES, sample, [0]);
-}
-
-#[test]
-fn b151__mm256_dp_ps() {
-    immediates!(8, _mm256_dp_ps, "avx", 151, CASES, sample,
-        [a: real::__m256 = 0, b: real::__m256 = 1]);
-}
-
-#[test]
-fn b152__mm256_hadd_ps() {
-    sampled!(_mm256_hadd_ps, "avx", 152, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b153__mm256_hsub_ps() {
-    sampled!(_mm256_hsub_ps, "avx", 153, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b154__mm256_insert_epi16() {
-    immediates!(4, _mm256_insert_epi16, "avx", 154, CASES, sample,
-        [a: real::__m256i = 0, i: i16 = 1]);
-}
-
-#[test]
-fn b155__mm256_insert_epi32() {
-    immediates!(3, _mm256_insert_epi32, "avx", 155, CASES, sample,
-        [a: real::__m256i = 0, i: i32 = 1]);
-}
-
-#[test]
-fn b156__mm256_insert_epi64() {
-    immediates!(2, _mm256_insert_epi64, "avx", 156, CASES, sample,
-        [a: real::__m256i = 0, i: i64 = 1]);
-}
-
-#[test]
-fn b157__mm256_insert_epi8() {
-    immediates!(5, _mm256_insert_epi8, "avx", 157, CASES, sample,
-        [a: real::__m256i = 0, i: i8 = 1]);
-}
-
-#[test]
-fn b158__mm256_insertf128_ps() {
-    immediates!(1, _mm256_insertf128_ps, "avx", 158, CASES, sample,
-        [a: real::__m256 = 0, b: real::__m128 = 1]);
-}
+arch_test!(b147__mm256_cvtps_epi32, sampled!(_mm256_cvtps_epi32, "avx", 147, FLOAT_CASES, floats8, [0]));
+arch_test!(b148__mm256_cvtsd_f64, sampled!(_mm256_cvtsd_f64, "avx", 148, CASES, sample, [0]));
+arch_test!(b149__mm256_cvtsi256_si32, sampled!(_mm256_cvtsi256_si32, "avx", 149, CASES, sample, [0]));
+arch_test!(b150__mm256_cvtss_f32, sampled!(_mm256_cvtss_f32, "avx", 150, CASES, sample, [0]));
+arch_test!(b151__mm256_dp_ps, immediates!(8, _mm256_dp_ps, "avx", 151, CASES, sample,
+        [a: real::__m256 = 0, b: real::__m256 = 1]));
+arch_test!(b152__mm256_hadd_ps, sampled!(_mm256_hadd_ps, "avx", 152, CASES, sample, [0, 1]));
+arch_test!(b153__mm256_hsub_ps, sampled!(_mm256_hsub_ps, "avx", 153, CASES, sample, [0, 1]));
+arch_test!(b154__mm256_insert_epi16, immediates!(4, _mm256_insert_epi16, "avx", 154, CASES, sample,
+        [a: real::__m256i = 0, i: i16 = 1]));
+arch_test!(b155__mm256_insert_epi32, immediates!(3, _mm256_insert_epi32, "avx", 155, CASES, sample,
+        [a: real::__m256i = 0, i: i32 = 1]));
+arch_test!(b156__mm256_insert_epi64, immediates!(2, _mm256_insert_epi64, "avx", 156, CASES, sample,
+        [a: real::__m256i = 0, i: i64 = 1]));
+arch_test!(b157__mm256_insert_epi8, immediates!(5, _mm256_insert_epi8, "avx", 157, CASES, sample,
+        [a: real::__m256i = 0, i: i8 = 1]));
+arch_test!(b158__mm256_insertf128_ps, immediates!(1, _mm256_insertf128_ps, "avx", 158, CASES, sample,
+        [a: real::__m256 = 0, b: real::__m128 = 1]));
 
 #[test]
 fn b159__mm256_loadu2_m128() {
@@ -1335,32 +860,13 @@ fn b163__mm256_maskstore_ps() {
     });
 }
 
-#[test]
-fn b164__mm256_movehdup_ps() {
-    sampled!(_mm256_movehdup_ps, "avx", 164, CASES, sample, [0]);
-}
-
-#[test]
-fn b165__mm256_moveldup_ps() {
-    sampled!(_mm256_moveldup_ps, "avx", 165, CASES, sample, [0]);
-}
-
-#[test]
-fn b166__mm256_permute_ps() {
-    immediates!(8, _mm256_permute_ps, "avx", 166, CASES, sample,
-        [a: real::__m256 = 0]);
-}
-
-#[test]
-fn b167__mm256_permute2f128_si256() {
-    immediates!(8, _mm256_permute2f128_si256, "avx", 167, CASES, sample,
-        [a: real::__m256i = 0, b: real::__m256i = 1]);
-}
-
-#[test]
-fn b168__mm256_permutevar_ps() {
-    sampled!(_mm256_permutevar_ps, "avx", 168, CASES, sample, [0, 1]);
-}
+arch_test!(b164__mm256_movehdup_ps, sampled!(_mm256_movehdup_ps, "avx", 164, CASES, sample, [0]));
+arch_test!(b165__mm256_moveldup_ps, sampled!(_mm256_moveldup_ps, "avx", 165, CASES, sample, [0]));
+arch_test!(b166__mm256_permute_ps, immediates!(8, _mm256_permute_ps, "avx", 166, CASES, sample,
+        [a: real::__m256 = 0]));
+arch_test!(b167__mm256_permute2f128_si256, immediates!(8, _mm256_permute2f128_si256, "avx", 167, CASES, sample,
+        [a: real::__m256i = 0, b: real::__m256i = 1]));
+arch_test!(b168__mm256_permutevar_ps, sampled!(_mm256_permutevar_ps, "avx", 168, CASES, sample, [0, 1]));
 
 #[test]
 fn b169__mm256_rcp_ps() {
@@ -1384,26 +890,11 @@ fn b170__mm256_rsqrt_ps() {
     });
 }
 
-#[test]
-fn b171__mm256_set_m128() {
-    sampled!(_mm256_set_m128, "avx", 171, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b172__mm256_set_m128d() {
-    sampled!(_mm256_set_m128d, "avx", 172, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b173__mm256_setr_epi16() {
-    sampled!(_mm256_setr_epi16, "avx", 173, CASES, sample,
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
-}
-
-#[test]
-fn b174__mm256_setr_m128d() {
-    sampled!(_mm256_setr_m128d, "avx", 174, CASES, sample, [0, 1]);
-}
+arch_test!(b171__mm256_set_m128, sampled!(_mm256_set_m128, "avx", 171, CASES, sample, [0, 1]));
+arch_test!(b172__mm256_set_m128d, sampled!(_mm256_set_m128d, "avx", 172, CASES, sample, [0, 1]));
+arch_test!(b173__mm256_setr_epi16, sampled!(_mm256_setr_epi16, "avx", 173, CASES, sample,
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
+arch_test!(b174__mm256_setr_m128d, sampled!(_mm256_setr_m128d, "avx", 174, CASES, sample, [0, 1]));
 
 #[test]
 fn b175__mm256_store_si256() {
@@ -1479,30 +970,11 @@ fn b180__mm256_stream_si256() {
     });
 }
 
-#[test]
-fn b181__mm256_testc_ps() {
-    bit_tests!(_mm256_testc_ps, "avx", 181, 8);
-}
-
-#[test]
-fn b182__mm256_testc_si256() {
-    bit_tests!(_mm256_testc_si256, "avx", 182, 8);
-}
-
-#[test]
-fn b183__mm256_testnzc_ps() {
-    bit_tests!(_mm256_testnzc_ps, "avx", 183, 8);
-}
-
-#[test]
-fn b184__mm256_testnzc_si256() {
-    bit_tests!(_mm256_testnzc_si256, "avx", 184, 8);
-}
-
-#[test]
-fn b185__mm256_testz_ps() {
-    bit_tests!(_mm256_testz_ps, "avx", 185, 8);
-}
+arch_test!(b181__mm256_testc_ps, bit_tests!(_mm256_testc_ps, "avx", 181, 8));
+arch_test!(b182__mm256_testc_si256, bit_tests!(_mm256_testc_si256, "avx", 182, 8));
+arch_test!(b183__mm256_testnzc_ps, bit_tests!(_mm256_testnzc_ps, "avx", 183, 8));
+arch_test!(b184__mm256_testnzc_si256, bit_tests!(_mm256_testnzc_si256, "avx", 184, 8));
+arch_test!(b185__mm256_testz_ps, bit_tests!(_mm256_testz_ps, "avx", 185, 8));
 
 #[test]
 fn b186__mm256_undefined_ps() {
@@ -1518,10 +990,7 @@ fn b187__mm256_undefined_si256() {
     Digest::new().line("_mm256_undefined_si256", "none");
 }
 
-#[test]
-fn b188__mm256_zextps128_ps256() {
-    sampled!(_mm256_zextps128_ps256, "avx", 188, CASES, sample, [0]);
-}
+arch_test!(b188__mm256_zextps128_ps256, sampled!(_mm256_zextps128_ps256, "avx", 188, CASES, sample, [0]));
 
 #[test]
 fn b189__mm_rcp_ps() {
@@ -1667,81 +1136,22 @@ fn b214__mm256_mask_i64gather_ps() {
     gathers!(_mm256_mask_i64gather_ps, 214, [i64; 4], src, mask);
 }
 
-#[test]
-fn b215__mm_maskload_epi32() {
-    masked_loads!(_mm_maskload_epi32, 215);
-}
-
-#[test]
-fn b216__mm_maskload_epi64() {
-    masked_loads!(_mm_maskload_epi64, 216);
-}
-
-#[test]
-fn b217__mm_maskstore_epi32() {
-    masked_stores!(_mm_maskstore_epi32, 217);
-}
-
-#[test]
-fn b218__mm_maskstore_epi64() {
-    masked_stores!(_mm_maskstore_epi64, 218);
-}
-
-#[test]
-fn b219__mm256_maskload_epi32() {
-    masked_loads!(_mm256_maskload_epi32, 219);
-}
-
-#[test]
-fn b220__mm256_maskload_epi64() {
-    masked_loads!(_mm256_maskload_epi64, 220);
-}
-
-#[test]
-fn b221__mm256_maskstore_epi32() {
-    masked_stores!(_mm256_maskstore_epi32, 221);
-}
-
-#[test]
-fn b222__mm256_maskstore_epi64() {
-    masked_stores!(_mm256_maskstore_epi64, 222);
-}
-
-#[test]
-fn b223__mm_blend_epi32() {
-    immediates!(4, _mm_blend_epi32, "avx2", 223, CASES, sample,
-        [a: real::__m128i = 0, b: real::__m128i = 1]);
-}
-
-#[test]
-fn b224__mm_broadcastb_epi8() {
-    sampled!(_mm_broadcastb_epi8, "avx2", 224, CASES, sample, [0]);
-}
-
-#[test]
-fn b225__mm_broadcastd_epi32() {
-    sampled!(_mm_broadcastd_epi32, "avx2", 225, CASES, sample, [0]);
-}
-
-#[test]
-fn b226__mm_broadcastq_epi64() {
-    sampled!(_mm_broadcastq_epi64, "avx2", 226, CASES, sample, [0]);
-}
-
-#[test]
-fn b227__mm_broadcastsi128_si256() {
-    sampled!(_mm_broadcastsi128_si256, "avx2", 227, CASES, sample, [0]);
-}
-
-#[test]
-fn b228__mm_broadcastss_ps() {
-    sampled!(_mm_broadcastss_ps, "avx2", 228, CASES, sample, [0]);
-}
-
-#[test]
-fn b229__mm_broadcastw_epi16() {
-    sampled!(_mm_broadcastw_epi16, "avx2", 229, CASES, sample, [0]);
-}
+arch_test!(b215__mm_maskload_epi32, masked_loads!(_mm_maskload_epi32, 215));
+arch_test!(b216__mm_maskload_epi64, masked_loads!(_mm_maskload_epi64, 216));
+arch_test!(b217__mm_maskstore_epi32, masked_stores!(_mm_maskstore_epi32, 217));
+arch_test!(b218__mm_maskstore_epi64, masked_stores!(_mm_maskstore_epi64, 218));
+arch_test!(b219__mm256_maskload_epi32, masked_loads!(_mm256_maskload_epi32, 219));
+arch_test!(b220__mm256_maskload_epi64, masked_loads!(_mm256_maskload_epi64, 220));
+arch_test!(b221__mm256_maskstore_epi32, masked_stores!(_mm256_maskstore_epi32, 221));
+arch_test!(b222__mm256_maskstore_epi64, masked_stores!(_mm256_maskstore_epi64, 222));
+arch_test!(b223__mm_blend_epi32, immediates!(4, _mm_blend_epi32, "avx2", 223, CASES, sample,
+        [a: real::__m128i = 0, b: real::__m128i = 1]));
+arch_test!(b224__mm_broadcastb_epi8, sampled!(_mm_broadcastb_epi8, "avx2", 224, CASES, sample, [0]));
+arch_test!(b225__mm_broadcastd_epi32, sampled!(_mm_broadcastd_epi32, "avx2", 225, CASES, sample, [0]));
+arch_test!(b226__mm_broadcastq_epi64, sampled!(_mm_broadcastq_epi64, "avx2", 226, CASES, sample, [0]));
+arch_test!(b227__mm_broadcastsi128_si256, sampled!(_mm_broadcastsi128_si256, "avx2", 227, CASES, sample, [0]));
+arch_test!(b228__mm_broadcastss_ps, sampled!(_mm_broadcastss_ps, "avx2", 228, CASES, sample, [0]));
+arch_test!(b229__mm_broadcastw_epi16, sampled!(_mm_broadcastw_epi16, "avx2", 229, CASES, sample, [0]));
 
 #[test]
 fn b230__mm_sllv_epi64() {
@@ -1763,315 +1173,86 @@ fn b233__mm_srlv_epi64() {
     lane_shifts!(_mm_srlv_epi64, 233, [u64; 2]);
 }
 
-#[test]
-fn b234__mm256_abs_epi16() {
-    sampled!(_mm256_abs_epi16, "avx2", 234, CASES, sample, [0]);
-}
-
-#[test]
-fn b235__mm256_abs_epi32() {
-    sampled!(_mm256_abs_epi32, "avx2", 235, CASES, sample, [0]);
-}
-
-#[test]
-fn b236__mm256_abs_epi8() {
-    sampled!(_mm256_abs_epi8, "avx2", 236, CASES, sample, [0]);
-}
-
-#[test]
-fn b237__mm256_adds_epi16() {
-    sampled!(_mm256_adds_epi16, "avx2", 237, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b238__mm256_adds_epi8() {
-    sampled!(_mm256_adds_epi8, "avx2", 238, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b239__mm256_adds_epu16() {
-    sampled!(_mm256_adds_epu16, "avx2", 239, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b240__mm256_adds_epu8() {
-    sampled!(_mm256_adds_epu8, "avx2", 240, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b241__mm256_avg_epu16() {
-    sampled!(_mm256_avg_epu16, "avx2", 241, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b242__mm256_avg_epu8() {
-    sampled!(_mm256_avg_epu8, "avx2", 242, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b243__mm256_blend_epi16() {
-    immediates!(8, _mm256_blend_epi16, "avx2", 243, CASES, sample,
-        [a: real::__m256i = 0, b: real::__m256i = 1]);
-}
-
-#[test]
-fn b244__mm256_broadcastb_epi8() {
-    sampled!(_mm256_broadcastb_epi8, "avx2", 244, CASES, sample, [0]);
-}
-
-#[test]
-fn b245__mm256_broadcastq_epi64() {
-    sampled!(_mm256_broadcastq_epi64, "avx2", 245, CASES, sample, [0]);
-}
-
-#[test]
-fn b246__mm256_broadcastss_ps() {
-    sampled!(_mm256_broadcastss_ps, "avx2", 246, CASES, sample, [0]);
-}
-
-#[test]
-fn b247__mm256_broadcastw_epi16() {
-    sampled!(_mm256_broadcastw_epi16, "avx2", 247, CASES, sample, [0]);
-}
-
-#[test]
-fn b248__mm256_bslli_epi128() {
-    immediates!(8, _mm256_bslli_epi128, "avx2", 248, CASES, sample,
-        [a: real::__m256i = 0]);
-}
-
-#[test]
-fn b249__mm256_bsrli_epi128() {
-    immediates!(8, _mm256_bsrli_epi128, "avx2", 249, CASES, sample,
-        [a: real::__m256i = 0]);
-}
-
-#[test]
-fn b250__mm256_cmpeq_epi64() {
-    sampled!(_mm256_cmpeq_epi64, "avx2", 250, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b251__mm256_cmpgt_epi64() {
-    sampled!(_mm256_cmpgt_epi64, "avx2", 251, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b252__mm256_cvtepi16_epi32() {
-    sampled!(_mm256_cvtepi16_epi32, "avx2", 252, CASES, sample, [0]);
-}
-
-#[test]
-fn b253__mm256_cvtepi16_epi64() {
-    sampled!(_mm256_cvtepi16_epi64, "avx2", 253, CASES, sample, [0]);
-}
-
-#[test]
-fn b254__mm256_cvtepi32_epi64() {
-    sampled!(_mm256_cvtepi32_epi64, "avx2", 254, CASES, sample, [0]);
-}
-
-#[test]
-fn b255__mm256_cvtepi8_epi16() {
-    sampled!(_mm256_cvtepi8_epi16, "avx2", 255, CASES, sample, [0]);
-}
-
-#[test]
-fn b256__mm256_cvtepi8_epi64() {
-    sampled!(_mm256_cvtepi8_epi64, "avx2", 256, CASES, sample, [0]);
-}
-
-#[test]
-fn b257__mm256_cvtepu16_epi32() {
-    sampled!(_mm256_cvtepu16_epi32, "avx2", 257, CASES, sample, [0]);
-}
-
-#[test]
-fn b258__mm256_cvtepu16_epi64() {
-    sampled!(_mm256_cvtepu16_epi64, "avx2", 258, CASES, sample, [0]);
-}
-
-#[test]
-fn b259__mm256_cvtepu32_epi64() {
-    sampled!(_mm256_cvtepu32_epi64, "avx2", 259, CASES, sample, [0]);
-}
-
-#[test]
-fn b260__mm256_cvtepu8_epi32() {
-    sampled!(_mm256_cvtepu8_epi32, "avx2", 260, CASES, sample, [0]);
-}
-
-#[test]
-fn b261__mm256_cvtepu8_epi64() {
-    sampled!(_mm256_cvtepu8_epi64, "avx2", 261, CASES, sample, [0]);
-}
-
-#[test]
-fn b262__mm256_extract_epi16() {
-    immediates!(4, _mm256_extract_epi16, "avx2", 262, CASES, sample,
-        [a: real::__m256i = 0]);
-}
-
-#[test]
-fn b263__mm256_extract_epi8() {
-    immediates!(5, _mm256_extract_epi8, "avx2", 263, CASES, sample,
-        [a: real::__m256i = 0]);
-}
-
-#[test]
-fn b264__mm256_hadd_epi16() {
-    sampled!(_mm256_hadd_epi16, "avx2", 264, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b265__mm256_hadd_epi32() {
-    sampled!(_mm256_hadd_epi32, "avx2", 265, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b266__mm256_hadds_epi16() {
-    sampled!(_mm256_hadds_epi16, "avx2", 266, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b267__mm256_hsub_epi16() {
-    sampled!(_mm256_hsub_epi16, "avx2", 267, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b268__mm256_hsub_epi32() {
-    sampled!(_mm256_hsub_epi32, "avx2", 268, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b269__mm256_hsubs_epi16() {
-    sampled!(_mm256_hsubs_epi16, "avx2", 269, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b270__mm256_max_epi32() {
-    sampled!(_mm256_max_epi32, "avx2", 270, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b271__mm256_max_epi8() {
-    sampled!(_mm256_max_epi8, "avx2", 271, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b272__mm256_min_epi32() {
-    sampled!(_mm256_min_epi32, "avx2", 272, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b273__mm256_min_epi8() {
-    sampled!(_mm256_min_epi8, "avx2", 273, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b274__mm256_mpsadbw_epu8() {
-    immediates!(8, _mm256_mpsadbw_epu8, "avx2", 274, CASES, sample,
-        [a: real::__m256i = 0, b: real::__m256i = 1]);
-}
-
-#[test]
-fn b275__mm256_mul_epi32() {
-    sampled!(_mm256_mul_epi32, "avx2", 275, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b276__mm256_mulhi_epi16() {
-    sampled!(_mm256_mulhi_epi16, "avx2", 276, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b277__mm256_mulhrs_epi16() {
-    sampled!(_mm256_mulhrs_epi16, "avx2", 277, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b278__mm256_packs_epi16() {
-    sampled!(_mm256_packs_epi16, "avx2", 278, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b279__mm256_shufflehi_epi16() {
-    immediates!(8, _mm256_shufflehi_epi16, "avx2", 279, CASES, sample,
-        [a: real::__m256i = 0]);
-}
-
-#[test]
-fn b280__mm256_shufflelo_epi16() {
-    immediates!(8, _mm256_shufflelo_epi16, "avx2", 280, CASES, sample,
-        [a: real::__m256i = 0]);
-}
-
-#[test]
-fn b281__mm256_sign_epi32() {
-    sampled!(_mm256_sign_epi32, "avx2", 281, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b282__mm256_sign_epi8() {
-    sampled!(_mm256_sign_epi8, "avx2", 282, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b283__mm256_sll_epi16() {
-    shifts!(_mm256_sll_epi16, "avx2", 283);
-}
-
-#[test]
-fn b284__mm256_sll_epi32() {
-    shifts!(_mm256_sll_epi32, "avx2", 284);
-}
-
-#[test]
-fn b285__mm256_sll_epi64() {
-    shifts!(_mm256_sll_epi64, "avx2", 285);
-}
-
-#[test]
-fn b286__mm256_slli_si256() {
-    immediates!(8, _mm256_slli_si256, "avx2", 286, CASES, sample,
-        [a: real::__m256i = 0]);
-}
+arch_test!(b234__mm256_abs_epi16, sampled!(_mm256_abs_epi16, "avx2", 234, CASES, sample, [0]));
+arch_test!(b235__mm256_abs_epi32, sampled!(_mm256_abs_epi32, "avx2", 235, CASES, sample, [0]));
+arch_test!(b236__mm256_abs_epi8, sampled!(_mm256_abs_epi8, "avx2", 236, CASES, sample, [0]));
+arch_test!(b237__mm256_adds_epi16, sampled!(_mm256_adds_epi16, "avx2", 237, CASES, sample, [0, 1]));
+arch_test!(b238__mm256_adds_epi8, sampled!(_mm256_adds_epi8, "avx2", 238, CASES, sample, [0, 1]));
+arch_test!(b239__mm256_adds_epu16, sampled!(_mm256_adds_epu16, "avx2", 239, CASES, sample, [0, 1]));
+arch_test!(b240__mm256_adds_epu8, sampled!(_mm256_adds_epu8, "avx2", 240, CASES, sample, [0, 1]));
+arch_test!(b241__mm256_avg_epu16, sampled!(_mm256_avg_epu16, "avx2", 241, CASES, sample, [0, 1]));
+arch_test!(b242__mm256_avg_epu8, sampled!(_mm256_avg_epu8, "avx2", 242, CASES, sample, [0, 1]));
+arch_test!(b243__mm256_blend_epi16, immediates!(8, _mm256_blend_epi16, "avx2", 243, CASES, sample,
+        [a: real::__m256i = 0, b: real::__m256i = 1]));
+arch_test!(b244__mm256_broadcastb_epi8, sampled!(_mm256_broadcastb_epi8, "avx2", 244, CASES, sample, [0]));
+arch_test!(b245__mm256_broadcastq_epi64, sampled!(_mm256_broadcastq_epi64, "avx2", 245, CASES, sample, [0]));
+arch_test!(b246__mm256_broadcastss_ps, sampled!(_mm256_broadcastss_ps, "avx2", 246, CASES, sample, [0]));
+arch_test!(b247__mm256_broadcastw_epi16, sampled!(_mm256_broadcastw_epi16, "avx2", 247, CASES, sample, [0]));
+arch_test!(b248__mm256_bslli_epi128, immediates!(8, _mm256_bslli_epi128, "avx2", 248, CASES, sample,
+        [a: real::__m256i = 0]));
+arch_test!(b249__mm256_bsrli_epi128, immediates!(8, _mm256_bsrli_epi128, "avx2", 249, CASES, sample,
+        [a: real::__m256i = 0]));
+arch_test!(b250__mm256_cmpeq_epi64, sampled!(_mm256_cmpeq_epi64, "avx2", 250, CASES, sample, [0, 1]));
+arch_test!(b251__mm256_cmpgt_epi64, sampled!(_mm256_cmpgt_epi64, "avx2", 251, CASES, sample, [0, 1]));
+arch_test!(b252__mm256_cvtepi16_epi32, sampled!(_mm256_cvtepi16_epi32, "avx2", 252, CASES, sample, [0]));
+arch_test!(b253__mm256_cvtepi16_epi64, sampled!(_mm256_cvtepi16_epi64, "avx2", 253, CASES, sample, [0]));
+arch_test!(b254__mm256_cvtepi32_epi64, sampled!(_mm256_cvtepi32_epi64, "avx2", 254, CASES, sample, [0]));
+arch_test!(b255__mm256_cvtepi8_epi16, sampled!(_mm256_cvtepi8_epi16, "avx2", 255, CASES, sample, [0]));
+arch_test!(b256__mm256_cvtepi8_epi64, sampled!(_mm256_cvtepi8_epi64, "avx2", 256, CASES, sample, [0]));
+arch_test!(b257__mm256_cvtepu16_epi32, sampled!(_mm256_cvtepu16_epi32, "avx2", 257, CASES, sample, [0]));
+arch_test!(b258__mm256_cvtepu16_epi64, sampled!(_mm256_cvtepu16_epi64, "avx2", 258, CASES, sample, [0]));
+arch_test!(b259__mm256_cvtepu32_epi64, sampled!(_mm256_cvtepu32_epi64, "avx2", 259, CASES, sample, [0]));
+arch_test!(b260__mm256_cvtepu8_epi32, sampled!(_mm256_cvtepu8_epi32, "avx2", 260, CASES, sample, [0]));
+arch_test!(b261__mm256_cvtepu8_epi64, sampled!(_mm256_cvtepu8_epi64, "avx2", 261, CASES, sample, [0]));
+arch_test!(b262__mm256_extract_epi16, immediates!(4, _mm256_extract_epi16, "avx2", 262, CASES, sample,
+        [a: real::__m256i = 0]));
+arch_test!(b263__mm256_extract_epi8, immediates!(5, _mm256_extract_epi8, "avx2", 263, CASES, sample,
+        [a: real::__m256i = 0]));
+arch_test!(b264__mm256_hadd_epi16, sampled!(_mm256_hadd_epi16, "avx2", 264, CASES, sample, [0, 1]));
+arch_test!(b265__mm256_hadd_epi32, sampled!(_mm256_hadd_epi32, "avx2", 265, CASES, sample, [0, 1]));
+arch_test!(b266__mm256_hadds_epi16, sampled!(_mm256_hadds_epi16, "avx2", 266, CASES, sample, [0, 1]));
+arch_test!(b267__mm256_hsub_epi16, sampled!(_mm256_hsub_epi16, "avx2", 267, CASES, sample, [0, 1]));
+arch_test!(b268__mm256_hsub_epi32, sampled!(_mm256_hsub_epi32, "avx2", 268, CASES, sample, [0, 1]));
+arch_test!(b269__mm256_hsubs_epi16, sampled!(_mm256_hsubs_epi16, "avx2", 269, CASES, sample, [0, 1]));
+arch_test!(b270__mm256_max_epi32, sampled!(_mm256_max_epi32, "avx2", 270, CASES, sample, [0, 1]));
+arch_test!(b271__mm256_max_epi8, sampled!(_mm256_max_epi8, "avx2", 271, CASES, sample, [0, 1]));
+arch_test!(b272__mm256_min_epi32, sampled!(_mm256_min_epi32, "avx2", 272, CASES, sample, [0, 1]));
+arch_test!(b273__mm256_min_epi8, sampled!(_mm256_min_epi8, "avx2", 273, CASES, sample, [0, 1]));
+arch_test!(b274__mm256_mpsadbw_epu8, immediates!(8, _mm256_mpsadbw_epu8, "avx2", 274, CASES, sample,
+        [a: real::__m256i = 0, b: real::__m256i = 1]));
+arch_test!(b275__mm256_mul_epi32, sampled!(_mm256_mul_epi32, "avx2", 275, CASES, sample, [0, 1]));
+arch_test!(b276__mm256_mulhi_epi16, sampled!(_mm256_mulhi_epi16, "avx2", 276, CASES, sample, [0, 1]));
+arch_test!(b277__mm256_mulhrs_epi16, sampled!(_mm256_mulhrs_epi16, "avx2", 277, CASES, sample, [0, 1]));
+arch_test!(b278__mm256_packs_epi16, sampled!(_mm256_packs_epi16, "avx2", 278, CASES, sample, [0, 1]));
+arch_test!(b279__mm256_shufflehi_epi16, immediates!(8, _mm256_shufflehi_epi16, "avx2", 279, CASES, sample,
+        [a: real::__m256i = 0]));
+arch_test!(b280__mm256_shufflelo_epi16, immediates!(8, _mm256_shufflelo_epi16, "avx2", 280, CASES, sample,
+        [a: real::__m256i = 0]));
+arch_test!(b281__mm256_sign_epi32, sampled!(_mm256_sign_epi32, "avx2", 281, CASES, sample, [0, 1]));
+arch_test!(b282__mm256_sign_epi8, sampled!(_mm256_sign_epi8, "avx2", 282, CASES, sample, [0, 1]));
+arch_test!(b283__mm256_sll_epi16, shifts!(_mm256_sll_epi16, "avx2", 283));
+arch_test!(b284__mm256_sll_epi32, shifts!(_mm256_sll_epi32, "avx2", 284));
+arch_test!(b285__mm256_sll_epi64, shifts!(_mm256_sll_epi64, "avx2", 285));
+arch_test!(b286__mm256_slli_si256, immediates!(8, _mm256_slli_si256, "avx2", 286, CASES, sample,
+        [a: real::__m256i = 0]));
 
 #[test]
 fn b287__mm256_sllv_epi64() {
     lane_shifts!(_mm256_sllv_epi64, 287, [u64; 4]);
 }
 
-#[test]
-fn b288__mm256_sra_epi16() {
-    shifts!(_mm256_sra_epi16, "avx2", 288);
-}
-
-#[test]
-fn b289__mm256_sra_epi32() {
-    shifts!(_mm256_sra_epi32, "avx2", 289);
-}
+arch_test!(b288__mm256_sra_epi16, shifts!(_mm256_sra_epi16, "avx2", 288));
+arch_test!(b289__mm256_sra_epi32, shifts!(_mm256_sra_epi32, "avx2", 289));
 
 #[test]
 fn b290__mm256_srav_epi32() {
     lane_shifts!(_mm256_srav_epi32, 290, [u32; 8]);
 }
 
-#[test]
-fn b291__mm256_srl_epi32() {
-    shifts!(_mm256_srl_epi32, "avx2", 291);
-}
-
-#[test]
-fn b292__mm256_srl_epi64() {
-    shifts!(_mm256_srl_epi64, "avx2", 292);
-}
-
-#[test]
-fn b293__mm256_srli_si256() {
-    immediates!(8, _mm256_srli_si256, "avx2", 293, CASES, sample,
-        [a: real::__m256i = 0]);
-}
+arch_test!(b291__mm256_srl_epi32, shifts!(_mm256_srl_epi32, "avx2", 291));
+arch_test!(b292__mm256_srl_epi64, shifts!(_mm256_srl_epi64, "avx2", 292));
+arch_test!(b293__mm256_srli_si256, immediates!(8, _mm256_srli_si256, "avx2", 293, CASES, sample,
+        [a: real::__m256i = 0]));
 
 #[test]
 fn b294__mm256_stream_load_si256() {
@@ -2082,17 +1263,6 @@ fn b294__mm256_stream_load_si256() {
     });
 }
 
-#[test]
-fn b295__mm256_subs_epi16() {
-    sampled!(_mm256_subs_epi16, "avx2", 295, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b296__mm256_subs_epi8() {
-    sampled!(_mm256_subs_epi8, "avx2", 296, CASES, sample, [0, 1]);
-}
-
-#[test]
-fn b297__mm256_subs_epu16() {
-    sampled!(_mm256_subs_epu16, "avx2", 297, CASES, sample, [0, 1]);
-}
+arch_test!(b295__mm256_subs_epi16, sampled!(_mm256_subs_epi16, "avx2", 295, CASES, sample, [0, 1]));
+arch_test!(b296__mm256_subs_epi8, sampled!(_mm256_subs_epi8, "avx2", 296, CASES, sample, [0, 1]));
+arch_test!(b297__mm256_subs_epu16, sampled!(_mm256_subs_epu16, "avx2", 297, CASES, sample, [0, 1]));

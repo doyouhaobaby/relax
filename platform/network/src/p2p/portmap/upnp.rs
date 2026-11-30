@@ -9,6 +9,9 @@ use std::{
 };
 
 const IGD: &str = "urn:schemas-upnp-org:device:InternetGatewayDevice:1";
+const MAX_HTTP_LINE: usize = 4096;
+const MAX_HTTP_HEADERS: usize = 64;
+const MAX_HTTP_BODY: usize = 64 * 1024;
 const SERVICES: [&str; 3] = [
     "urn:schemas-upnp-org:service:WANIPConnection:2",
     "urn:schemas-upnp-org:service:WANIPConnection:1",
@@ -194,7 +197,9 @@ impl Write for TimedStream {
 
 fn line(reader: &mut impl BufRead) -> io::Result<String> {
     let mut value = String::new();
-    reader.read_line(&mut value)?;
+    if reader.take((MAX_HTTP_LINE + 1) as u64).read_line(&mut value)? > MAX_HTTP_LINE {
+        return Err(invalid("HTTP line too long"));
+    }
     if !value.ends_with('\n') {
         return Err(invalid("incomplete HTTP line"));
     }
@@ -202,9 +207,19 @@ fn line(reader: &mut impl BufRead) -> io::Result<String> {
     Ok(value)
 }
 
+fn header_line(reader: &mut impl BufRead, count: &mut usize) -> io::Result<String> {
+    let header = line(reader)?;
+    if !header.is_empty() {
+        *count += 1;
+        if *count > MAX_HTTP_HEADERS { return Err(invalid("too many HTTP headers")); }
+    }
+    Ok(header)
+}
+
 // Stream only bytes actually received into the body. A bogus advertised size
 // never becomes an allocation, and a peer trickling bytes still hits the deadline.
 fn copy_bytes(reader: &mut impl Read, count: u64, body: &mut Vec<u8>) -> io::Result<()> {
+    if count > (MAX_HTTP_BODY - body.len()) as u64 { return Err(invalid("HTTP body too large")); }
     if io::copy(&mut reader.take(count), body)? != count {
         return Err(invalid("short HTTP body"));
     }
@@ -215,8 +230,9 @@ fn response(mut reader: impl BufRead) -> io::Result<(u16, String)> {
     let code = status(&line(&mut reader)?).ok_or_else(|| invalid("invalid HTTP status"))?;
     let mut length: Option<u64> = None;
     let mut chunked = false;
+    let mut headers = 0;
     loop {
-        let header = line(&mut reader)?;
+        let header = header_line(&mut reader, &mut headers)?;
         if header.is_empty() {
             break;
         }
@@ -240,7 +256,7 @@ fn response(mut reader: impl BufRead) -> io::Result<(u16, String)> {
             let size = header.split(';').next().unwrap_or("").trim();
             let n = u64::from_str_radix(size, 16).map_err(|_| invalid("invalid HTTP chunk size"))?;
             if n == 0 {
-                while !line(&mut reader)?.is_empty() {}
+                while !header_line(&mut reader, &mut headers)?.is_empty() {}
                 break;
             }
             copy_bytes(&mut reader, n, &mut body)?;
@@ -251,7 +267,8 @@ fn response(mut reader: impl BufRead) -> io::Result<(u16, String)> {
     } else if let Some(n) = length {
         copy_bytes(&mut reader, n, &mut body)?;
     } else {
-        reader.read_to_end(&mut body)?;
+        reader.take((MAX_HTTP_BODY + 1) as u64).read_to_end(&mut body)?;
+        if body.len() > MAX_HTTP_BODY { return Err(invalid("HTTP body too large")); }
     }
     Ok((code, String::from_utf8(body).map_err(|_| invalid("invalid XML encoding"))?))
 }
@@ -358,6 +375,29 @@ fn mapping_key(port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_header_and_body_rejected() {
+        let read = |suffix: &str| response(format!("HTTP/1.1 200 OK\r\n{suffix}").as_bytes());
+        let fields = "X: y\r\n".repeat(MAX_HTTP_HEADERS);
+        assert!(read(&format!("{fields}\r\n")).is_ok());
+        for (suffix, error) in [
+            (format!("X:{}\r\n\r\n", "x".repeat(MAX_HTTP_LINE)), "HTTP line too long"),
+            (format!("{fields}X: y\r\n\r\n"), "too many HTTP headers"),
+            (format!("Transfer-Encoding: chunked\r\n\r\n0\r\n{fields}\r\n"), "too many HTTP headers"),
+            (format!("Content-Length: {}\r\n\r\n", u64::MAX), "HTTP body too large"),
+            (format!("Transfer-Encoding: chunked\r\n\r\n1\r\nz\r\n{MAX_HTTP_BODY:x}\r\n"), "HTTP body too large"),
+            (format!("\r\n{}", "z".repeat(MAX_HTTP_BODY + 1)), "HTTP body too large"),
+        ] {
+            assert_eq!(read(&suffix).unwrap_err().to_string(), error);
+        }
+        let body = "z".repeat(MAX_HTTP_BODY);
+        for suffix in [format!("Content-Length: {MAX_HTTP_BODY}\r\n\r\n{body}"),
+            format!("Transfer-Encoding: chunked\r\n\r\n{MAX_HTTP_BODY:x}\r\n{body}\r\n0\r\n\r\n"),
+            format!("\r\n{body}")] {
+            assert_eq!(read(&suffix).unwrap().1.len(), MAX_HTTP_BODY);
+        }
+    }
 
     #[test]
     fn discovery_and_device_descriptions() {

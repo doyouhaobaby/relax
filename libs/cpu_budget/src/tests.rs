@@ -446,6 +446,30 @@ fn a_waiter_raised_while_parked_takes_the_first_token_its_new_class_may_take() {
 }
 
 #[test]
+fn a_waiter_raised_by_its_ticket_goes_ahead_of_a_newer_one() {
+    let b = BudgetHandle::of_cores(1);
+    let held = b.admit(INTERACTIVE, APP, "held");
+    let mut older = b.admission();
+    let mut newer = b.admission();
+    assert_eq!(older.poll(BACKGROUND, APP, "older"), None);
+    let ticket = older.ticket().expect("the older waiter has a ticket");
+    assert_eq!(newer.poll(INTERACTIVE, APP, "newer"), None);
+    assert!(b.raise_waiter(ticket, INTERACTIVE));
+    assert!(!b.raise_waiter(ticket, INTERACTIVE));
+    assert!(!b.raise_waiter(ticket, VISIBLE));
+
+    b.release(held);
+    assert_eq!(newer.poll(INTERACTIVE, APP, "newer"), None, "the older waiter has first claim before it polls again");
+    let first = older.poll(INTERACTIVE, APP, "older").expect("the raised waiter takes the free token");
+    assert_eq!(older.ticket(), None);
+    assert!(!b.raise_waiter(ticket, VISIBLE), "the admitted job has left the queue");
+    assert!(!b.raise_waiter(u64::MAX, INTERACTIVE), "an unknown ticket raises no waiter");
+    b.release(first);
+    let second = newer.poll(INTERACTIVE, APP, "newer").expect("the newer waiter follows");
+    b.release(second);
+}
+
+#[test]
 fn a_thread_floor_preserves_priority_and_a_refused_raise_is_not_retried() {
     thread::spawn(|| {
         set_thread_floor(true);

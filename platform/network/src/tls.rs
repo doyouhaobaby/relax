@@ -19,7 +19,7 @@
 //! the OS client stack without CA validation and returns the server
 //! certificate (DER). Fleet clients check it against the fleet root
 //! (`crate::fleet::id`); the remote tunnel pins it ssh-style with
-//! [`KnownHosts`] (first contact, warns loudly on a change). TLS 1.2 is the
+//! [`KnownHosts`] (first contact; a change is refused). TLS 1.2 is the
 //! floor everywhere;
 //! TLS 1.3 is used where both stacks have it (OpenSSL, Schannel on recent
 //! Windows). SecureTransport stops at TLS 1.2, with ECDHE AEAD suites only
@@ -214,10 +214,10 @@ pub fn os_random(buf: &mut [u8]) -> io::Result<()> {
 
 /// Known hosts, ssh-style: the certificate fingerprint seen for each
 /// `host:port` is recorded on first contact. A later different fingerprint
-/// is not refused (servers regenerate certificates; the client credential,
-/// bound to the fingerprint actually seen, is what protects use): it is
-/// reported loudly, appended to `<file>.log`, kept in
-/// [`fingerprint_changes`] for status displays, and replaces the record.
+/// is refused until the old pin is removed or replaced: it is reported
+/// loudly, appended to `<file>.log` and kept in [`fingerprint_changes`] for
+/// status displays. A file that cannot be read or holds a malformed line
+/// refuses every host: it never counts as first contact.
 pub struct KnownHosts {
     path: PathBuf,
 }
@@ -235,7 +235,7 @@ fn changes() -> &'static std::sync::Mutex<Vec<FingerprintChange>> {
     CHANGES.get_or_init(Default::default)
 }
 
-/// Every certificate change this process has seen (newest last).
+/// Every certificate change this process has refused (newest last).
 pub fn fingerprint_changes() -> Vec<FingerprintChange> {
     changes().lock().unwrap().clone()
 }
@@ -249,35 +249,63 @@ impl KnownHosts {
         &self.path
     }
 
-    pub fn get(&self, host_port: &str) -> Option<[u8; 32]> {
-        let key = host_port.to_ascii_lowercase();
-        let text = fs::read_to_string(&self.path).ok()?;
-        text.lines().find_map(|line| {
-            let mut parts = line.split_whitespace();
-            (parts.next()? == key).then(|| parts.next().and_then(from_hex::<32>)).flatten()
-        })
+    /// The pin recorded for `host_port`; `None` when the file or the host's
+    /// line does not exist.
+    pub fn get(&self, host_port: &str) -> io::Result<Option<[u8; 32]>> {
+        let (_, pin) = self.read(&host_port.to_ascii_lowercase())?;
+        Ok(pin)
     }
 
-    /// Records `fingerprint` for `host_port`; returns the previous one when
-    /// it changed (after warning about it).
-    pub fn observe(&self, host_port: &str, fingerprint: &[u8; 32]) -> Option<[u8; 32]> {
+    /// The file's text and the pin it holds for `key`. Every line must be
+    /// blank, a `#` comment or `<host> <64-hex fingerprint>`.
+    fn read(&self, key: &str) -> io::Result<(String, Option<[u8; 32]>)> {
+        let at = |kind, why: String| io::Error::new(kind, format!("known hosts {}: {why}", self.path.display()));
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(at(e.kind(), e.to_string())),
+        };
+        let mut pin = None;
+        for (number, line) in text.lines().enumerate() {
+            let mut parts = line.split_whitespace();
+            let Some(host) = parts.next().filter(|host| !host.starts_with('#')) else { continue };
+            let (Some(fingerprint), None) = (parts.next().and_then(from_hex::<32>), parts.next()) else {
+                return Err(at(io::ErrorKind::InvalidData, format!("line {} is not `<host> <64-hex fingerprint>`", number + 1)));
+            };
+            if host == key {
+                pin = pin.or(Some(fingerprint));
+            }
+        }
+        Ok((text, pin))
+    }
+
+    /// Checks `fingerprint` against the pin for `host_port`, recording it on
+    /// first contact. A changed one is `PermissionDenied` (after warning) and
+    /// leaves the pin as it is; a pin that cannot be read or saved is an error.
+    pub fn observe(&self, host_port: &str, fingerprint: &[u8; 32]) -> io::Result<()> {
+        // Connections of one process share the file and its temporary.
+        static FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = FILE.lock().unwrap_or_else(|p| p.into_inner());
         let key = host_port.to_ascii_lowercase();
-        let old = self.get(&key);
-        if old.as_ref() == Some(fingerprint) {
-            return None;
+        let (mut text, pin) = self.read(&key)?;
+        let Some(old) = pin else {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!("{key} {}\n", to_hex(fingerprint)));
+            let saved = || {
+                if let Some(parent) = self.path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let tmp = self.path.with_extension(format!("tmp{}", std::process::id()));
+                fs::write(&tmp, &text)?;
+                fs::rename(&tmp, &self.path)
+            };
+            return saved().map_err(|e: io::Error| io::Error::new(e.kind(), format!("known hosts {}: cannot record {key}: {e}", self.path.display())));
+        };
+        if old == *fingerprint {
+            return Ok(());
         }
-        let text = fs::read_to_string(&self.path).unwrap_or_default();
-        let mut out: String = text
-            .lines()
-            .filter(|l| l.split_whitespace().next() != Some(key.as_str()))
-            .map(|l| format!("{l}\n"))
-            .collect();
-        out.push_str(&format!("{key} {}\n", to_hex(fingerprint)));
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = write_atomic(&self.path, out.as_bytes());
-        let old = old?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -288,17 +316,18 @@ impl KnownHosts {
              @  was {}\n\
              @  now {}\n\
              @  Expected after a reinstall; otherwise something on the network\n\
-             @  may be impersonating it. Recorded in {}.log; continuing.\n\
+             @  may be impersonating it. Refused; the pin is in {}.\n\
              @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@",
             to_hex(&old),
             to_hex(fingerprint),
             self.path.display()
         );
         let log = self.path.with_extension("log");
-        let line = format!("{now} {key} changed {} -> {}\n", to_hex(&old), to_hex(fingerprint));
+        let line = format!("{now} {key} refused {} -> {}\n", to_hex(&old), to_hex(fingerprint));
         let _ = fs::OpenOptions::new().create(true).append(true).open(log).and_then(|mut f| f.write_all(line.as_bytes()));
+        let why = format!("server certificate fingerprint changed; remove old pin to re-trust ({key} in {})", self.path.display());
         changes().lock().unwrap().push(FingerprintChange { host_port: key, old, new: *fingerprint, unix_time: now });
-        Some(old)
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, why))
     }
 }
 
@@ -1338,6 +1367,9 @@ mod platform {
             };
             Ok(Self(platform_crypto()?.tls_server(cert, key)?))
         }
+        /// Here `deadline` only becomes the socket's read timeout: it bounds
+        /// each read of the platform's handshake, not their sum (a trickling
+        /// client is held to the handshake's byte limit, not to the deadline).
         pub fn accept(&self, tcp: TcpStream, deadline: Option<std::time::Instant>) -> io::Result<ServerStream> {
             let previous = if let Some(end) = deadline {
                 let remaining = end.saturating_duration_since(std::time::Instant::now());
@@ -1698,19 +1730,38 @@ mod server_tests {
     }
 
     #[test]
-    fn known_hosts_record_then_warn_and_replace() {
+    fn known_hosts_record_then_refuse_a_change() {
         let dir = temp_dir("known");
-        let known = KnownHosts::new(dir.join("known_nodes"));
-        assert_eq!(known.observe("10.77.0.5:8123", &[1; 32]), None);
-        assert_eq!(known.get("10.77.0.5:8123"), Some([1; 32]));
-        assert_eq!(known.observe("10.77.0.5:8123", &[1; 32]), None);
-        assert_eq!(known.observe("10.77.0.6:8123", &[2; 32]), None);
-        // A change is reported, logged and replaces the record.
-        assert_eq!(known.observe("10.77.0.5:8123", &[3; 32]), Some([1; 32]));
-        assert_eq!(known.get("10.77.0.5:8123"), Some([3; 32]));
-        assert_eq!(known.get("10.77.0.6:8123"), Some([2; 32]));
-        assert!(fs::read_to_string(dir.join("known_nodes.log")).unwrap().contains("changed"));
+        let path = dir.join("known_nodes");
+        let known = KnownHosts::new(path.clone());
+        let kind = |r: io::Result<()>| r.map_err(|e| e.kind());
+        assert_eq!(kind(known.observe("10.77.0.5:8123", &[1; 32])), Ok(()), "first contact");
+        assert_eq!(known.get("10.77.0.5:8123").unwrap(), Some([1; 32]));
+        assert_eq!(kind(known.observe("10.77.0.5:8123", &[1; 32])), Ok(()), "the same again");
+        assert_eq!(kind(known.observe("10.77.0.6:8123", &[2; 32])), Ok(()), "another host");
+        // A change is refused, reported and logged; the record stays.
+        assert_eq!(kind(known.observe("10.77.0.5:8123", &[3; 32])), Err(io::ErrorKind::PermissionDenied));
+        assert_eq!(known.get("10.77.0.5:8123").unwrap(), Some([1; 32]));
+        assert_eq!(known.get("10.77.0.6:8123").unwrap(), Some([2; 32]));
+        assert!(fs::read_to_string(dir.join("known_nodes.log")).unwrap().contains("refused"));
         assert!(fingerprint_changes().iter().any(|c| c.host_port == "10.77.0.5:8123" && c.new == [3; 32]));
+        // A damaged file is not first contact, for any host, and is left alone.
+        for damaged in [&b"10.77.0.5:8123 0101\n"[..], b"10.77.0.5:8123\n", b"\xff\xfe\n"] {
+            fs::write(&path, damaged).unwrap();
+            for host in ["10.77.0.5:8123", "10.77.0.7:8123"] {
+                assert_eq!(kind(known.observe(host, &[3; 32])), Err(io::ErrorKind::InvalidData), "{damaged:?}");
+            }
+            assert_eq!(fs::read(&path).unwrap(), damaged);
+        }
+        // Nor is one that cannot be read.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(known.observe("10.77.0.7:8123", &[3; 32]).is_err(), "unreadable");
+        fs::remove_dir(&path).unwrap();
+        // A first contact that cannot be saved is an error.
+        fs::create_dir(path.with_extension(format!("tmp{}", std::process::id()))).unwrap();
+        assert!(known.observe("10.77.0.7:8123", &[3; 32]).is_err(), "unwritable");
+        assert_eq!(known.get("10.77.0.7:8123").unwrap(), None);
         let _ = fs::remove_dir_all(&dir);
     }
 
