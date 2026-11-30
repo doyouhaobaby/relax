@@ -395,6 +395,26 @@ impl Asm {
         self.byte(0x0f);
         self.byte(0xc8 + (r & 7));
     }
+    /// `movbe r, [base + disp]` (the pending index too) of 2, 4 or 8 bytes; the 16-bit form
+    /// writes only r's low half, so a `movzx` clears the rest.
+    fn movbe(&mut self, bytes: u8, r: u8, base: u8, disp: i32) {
+        let p = self.pos();
+        if bytes == 2 {
+            self.byte(0x66);
+        }
+        self.rex(bytes == 8, r, 0, base, false);
+        for b in [0x0f, 0x38, 0xf0] {
+            self.byte(b);
+        }
+        self.modrm_mem(r, base, disp);
+        if bytes == 2 {
+            self.rex(false, r, 0, r, false);
+            self.byte(0x0f);
+            self.byte(0xb7);
+            self.modrm_rr(r, r);
+        }
+        self.neutral(p);
+    }
     fn grp3(&mut self, ext: u8, r: u8) {
         self.rex(true, 0, 0, r, false);
         self.byte(0xf7);
@@ -1074,7 +1094,7 @@ pub fn reg_config(options: &relax_session::Options) -> RegConfig {
         int_caller.push(RCX);
         int_caller.push(RDX);
     }
-    RegConfig { int_caller, int_callee: CALLEE_SAVED.to_vec(), flt_caller: flt, flt_callee: Vec::new(), slot_index_free: true, clobbers: Some(x64_clobbers), sym_class: 0, store_imm: |k| k == k as i32 as i64, fconst_remat: false, remat_cost: |_| 1, float_windows: false, defers: x64_defers }
+    RegConfig { int_caller, int_callee: CALLEE_SAVED.to_vec(), flt_caller: flt, flt_callee: Vec::new(), slot_index_free: true, clobbers: Some(x64_clobbers), sym_class: 0, store_imm: |k| k == k as i32 as i64, fconst_remat: false, remat_cost: |_| 1, float_windows: false, defers: if options.cpu.movbe && !crate::stats::opt_off(options, "-movbe") { x64_defers_movbe } else { x64_defers } }
 }
 
 /// RegConfig::defers: the instructions the block loop emits at the next one's position -- a
@@ -1134,6 +1154,38 @@ fn x64_defers(b: &Block, k: usize, uses: &[u32]) -> bool {
         Inst::IBin(IOp::Shr, it, s, m, t) if it.bits == 64 && !it.signed && m != s && t != s && once(s) => matches!(*next, Inst::IBinI(IOp::And, _, d, s2, 1) if s2 == s && branch_on(d)),
         _ => false,
     }
+}
+
+/// `t = load; s = bswap t` with t read only there, as `movbe`: for 8 bytes s is the result; for
+/// 2 or 4 the swapped bytes sit at the top of s, so s must be read only by the shift right after
+/// that brings them down (a big-endian read: u16::from_be_bytes). Returns the load's bytes and s,
+/// which `movbe` leaves holding the shifted-down value.
+fn movbe_load(b: &Block, k: usize, uses: &[u32]) -> Option<(u8, VReg)> {
+    let (bytes, t, base, index) = match *b.insts.get(k)? {
+        Inst::Load(Mem::Int(n, _), t, base, _) => (n, t, base, None),
+        Inst::LoadX(Mem::Int(n, _), t, base, index, _, _) => (n, t, base, Some(index)),
+        _ => return None,
+    };
+    if uses[t.0 as usize] != 1 || t == base || index == Some(t) {
+        return None;
+    }
+    let Some(&Inst::IBit(BitOp::Bswap, s, x)) = b.insts.get(k + 1) else { return None };
+    if x != t {
+        return None;
+    }
+    match bytes {
+        8 => Some((bytes, s)),
+        2 | 4 => match b.insts.get(k + 2) {
+            Some(&Inst::IBinI(IOp::Shr, it, _, y, n)) if y == s && it.bits == 64 && !it.signed && n == 64 - 8 * bytes as i64 && uses[s.0 as usize] == 1 => Some((bytes, s)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// RegConfig::defers with `movbe`: a byte-swapped load reads its address at the swap.
+fn x64_defers_movbe(b: &Block, k: usize, uses: &[u32]) -> bool {
+    movbe_load(b, k, uses).is_some() || x64_defers(b, k, uses)
 }
 
 /// The selects x64 makes on a compare's flags (Gen::sel_on): cmov on any integer compare and on an
@@ -1277,6 +1329,12 @@ struct Gen<'a> {
     sel_gap: bool,
     /// the carry compare deferred into the add that follows it (add_carry)
     carry: Option<(Cmp, VReg)>,
+    /// sink_cold_blocks moved blocks of this function
+    sunk: bool,
+    /// the load deferred into the byte swap after it (`movbe`): its index in the block
+    movbe: Option<usize>,
+    /// the swapped value `movbe` left already shifted down: the shift after it is a copy
+    movbe_shifted: Option<VReg>,
     /// The overflow branch (`Cmp::O`) this block ends with, when the block's last instruction is
     /// its op: `ibin` makes that op once with flags that are the check's (`ovf_form`)
     ovf_op: Option<Cmp>,
@@ -1620,6 +1678,24 @@ impl<'a> Gen<'a> {
         for (v, slot) in st {
             self.save_restore(v, slot, true);
         }
+    }
+    /// `movbe` for the byte-swapped load `load` (movbe_load) into `d`: the big-endian value,
+    /// zero-extended. Spilled address parts go through r11 (base) and r10 (index; the value may
+    /// land in r10 too: the instruction reads its address first).
+    fn movbe_load_swapped(&mut self, options: &relax_session::Options, load: &Inst, bytes: u8, d: VReg) {
+        let (rb, off) = match *load {
+            Inst::Load(_, _, base, off) => self.base_disp(options, base, R11, off),
+            Inst::LoadX(_, _, base, index, shift, off) => {
+                let ri = self.use_i(options, index, R10);
+                let at = self.base_disp(options, base, R11, off);
+                self.a.sib = Some((ri, shift));
+                at
+            }
+            _ => unreachable!("movbe_load takes loads"),
+        };
+        let rd = self.def_i(d, R10);
+        self.a.movbe(bytes, rd, rb, off);
+        self.fin_i(d, rd);
     }
     /// Spill-window loads happen before the instruction at position p.
     fn pos_events(&self, p: u32) -> bool {
@@ -2133,6 +2209,26 @@ impl<'a> Gen<'a> {
                 if let Some((cmp, c)) = self.carry.take() {
                     let (d, x, it) = regalloc::carry_add(inst, c).expect("a deferred carry compare's add");
                     self.add_carry(options, cmp, d, x, it);
+                    continue;
+                }
+                // a load whose value is only byte-swapped: one `movbe` at the swap (movbe_load)
+                if options.cpu.movbe && ii + 1 < ne && !crate::stats::opt_off(options, "-movbe") && movbe_load(b, ii, &self.al.uses).is_some() {
+                    self.movbe = Some(ii);
+                    continue;
+                }
+                if let Some(at) = self.movbe.take() {
+                    let (bytes, swapped) = movbe_load(b, at, &self.al.uses).expect("a deferred byte-swapped load");
+                    self.movbe_load_swapped(options, &b.insts[at], bytes, swapped);
+                    self.movbe_shifted = (bytes < 8).then_some(swapped);
+                    continue;
+                }
+                if let Some(s) = self.movbe_shifted.take() {
+                    let Inst::IBinI(IOp::Shr, _, d, x, _) = *inst else { unreachable!("the shift of a byte-swapped load") };
+                    debug_assert!(x == s);
+                    let rx = self.use_i(options, s, R10);
+                    let rd = self.def_i(d, R10);
+                    self.a.mov_rr(rd, rx);
+                    self.fin_i(d, rd);
                     continue;
                 }
                 // The one-use load and its widening occupy adjacent positions. Read the
@@ -3319,7 +3415,7 @@ impl<'a> Gen<'a> {
             return a;
         }
         for bj in 0..nb {
-            if !reach[bj] {
+            if !reach[bj] || self.is_sunk(bj) {
                 continue;
             }
             for s in self.f.blocks[bj].term.succs() {
@@ -3361,7 +3457,7 @@ impl<'a> Gen<'a> {
         let Some(h) = self.fwd_hint.as_ref().filter(|_| self.loop_fit) else { return out };
         let mut latch = vec![usize::MAX; nb];
         for bj in 0..nb {
-            if !reach[bj] {
+            if !reach[bj] || self.is_sunk(bj) {
                 continue;
             }
             for s in self.f.blocks[bj].term.succs() {
@@ -3383,6 +3479,12 @@ impl<'a> Gen<'a> {
             }
         }
         out
+    }
+
+    /// A never-run block that sink_cold_blocks put behind the hot code: its jump back to a block
+    /// before it closes no loop.
+    fn is_sunk(&self, b: usize) -> bool {
+        self.sunk && self.f.blocks[b].count == 0.0
     }
 
     fn thru(&self, b: u32) -> u32 {
@@ -7386,6 +7488,12 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
         None => (f, None),
     };
     let freq = if switched.is_some() { freq_sw.as_deref() } else { freq };
+    // never-run blocks behind the hot ones (the switch lowering's re-layout is by shape)
+    let sunk = if env.opt_regs || f.full { regalloc::sink_cold_blocks(options, f, freq) } else { None };
+    let (f, freq) = match &sunk {
+        Some((g, fr)) => (g, fr.as_deref()),
+        None => (f, freq),
+    };
     // constants used in loops defined once at the entry (the allocator keeps them in registers
     // or recomputes them); constant operands that fit an imm32 become immediates
     // (hot code only: the rewrite copies the function, +15% back-end time at O1)
@@ -7518,6 +7626,9 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
         sel_flags: None,
         sel_gap: false,
         carry: None,
+        sunk: sunk.is_some(),
+        movbe: None,
+        movbe_shifted: None,
         ovf_op: None,
         ovf_form: false,
         ovf_flags: None,
@@ -8231,6 +8342,55 @@ mod tests {
         }
     }
 
+    /// A load whose value is only byte-swapped is one `movbe` on a CPU that has it (a 16-bit one
+    /// zero-extended), a load and a `bswap` otherwise; the value is the big-endian one either way.
+    #[test]
+    fn a_big_endian_load_is_movbe() {
+        let bytes: [u8; 24] = std::array::from_fn(|i| (0x80 + 37 * i) as u8);
+        let at = bytes.as_ptr() as u64;
+        let has = detect_cpu(&relax_session::Options::default()).movbe;
+        for n in [2u8, 4, 8] {
+            for signed in [false, true] {
+                for indexed in [false, true] {
+                    for opt in [&[][..], &["-movbe"][..]] {
+                        let inputs: Vec<(u64, u64, u64)> = (0..4).map(|i| if indexed { (at, i, 0) } else { (at + i, 0, 0) }).collect();
+                        let (m, got) = idiom(opt, |f, [a, b, _]| {
+                            let (t, s, r) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+                            let load = if indexed { Inst::LoadX(Mem::Int(n, signed), t, a, b, 0, 3) } else { Inst::Load(Mem::Int(n, signed), t, a, 3) };
+                            let mut insts = vec![load, Inst::IBit(BitOp::Bswap, s, t)];
+                            if n < 8 {
+                                insts.push(Inst::IBinI(IOp::Shr, W64, r, s, 64 - 8 * n as i64));
+                            }
+                            (insts, if n < 8 { r } else { s })
+                        }, &inputs);
+                        let fused = has && opt.is_empty();
+                        // (asm::dis_x64 has no 66-prefixed `movbe`: it prints the 16-bit one as
+                        // `.byte`, and the zero-extension follows it)
+                        let name = if n == 2 { ".byte" } else { "movbe" };
+                        assert_eq!((count(&m, name), count(&m, "bswap")), if fused { (1, 0) } else { (0, 1) }, "{n} bytes {opt:?}: {m:?}");
+                        if fused && n == 2 {
+                            assert_eq!(m.iter().position(|x| x == "movzx"), m.iter().position(|x| x == name).map(|at| at + 1), "{m:?}");
+                        }
+                        for (i, &r) in got.iter().enumerate() {
+                            let want = bytes[i + 3..i + 3 + n as usize].iter().fold(0u64, |v, &b| v << 8 | b as u64);
+                            assert_eq!(r, want, "{n} bytes at {} signed {signed} indexed {indexed} {opt:?}", i + 3);
+                        }
+                    }
+                }
+            }
+        }
+        // a swapped value read again keeps its load and swap
+        let (m, got) = idiom(&[], |f, [a, _, _]| {
+            let (t, s, r, sum) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            (vec![Inst::Load(Mem::Int(4, false), t, a, 0), Inst::IBit(BitOp::Bswap, s, t), Inst::IBinI(IOp::Shr, W64, r, s, 32), Inst::IBin(IOp::Add, W64, sum, r, s)], sum)
+        }, &[(at, 0, 0)]);
+        assert_eq!(count(&m, "movbe"), 0, "{m:?}");
+        for &r in &got {
+            let v = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as u64;
+            assert_eq!(r, v + (v << 32));
+        }
+    }
+
     #[test]
     fn widening_sum_preserves_observable_pairs() {
         let mut f = Func::new("pair_sum".into(), 0);
@@ -8357,6 +8517,7 @@ pub fn detect_cpu(options: &relax_session::Options) -> relax_session::options::C
     {
         let mut cpu = relax_session::options::CpuFeatures::default();
         cpu.avx = !options.no_avx && std::is_x86_feature_detected!("avx");
+        cpu.movbe = !options.no_bitops && std::is_x86_feature_detected!("movbe");
         cpu.bmi2 = !options.no_bmi2 && std::is_x86_feature_detected!("bmi2");
         cpu.popcnt = !options.no_bitops && std::is_x86_feature_detected!("popcnt");
         cpu.lzcnt = !options.no_bitops && std::is_x86_feature_detected!("lzcnt");

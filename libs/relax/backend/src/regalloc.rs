@@ -4693,6 +4693,60 @@ fn allocate_split_loops_inner(options: &relax_session::Options, f: &Func, al: Al
     (Some(g), al2, through, gf)
 }
 
+/// The blocks the counting tier saw never run, behind all the others (each group in its old
+/// order): the hot code is contiguous and a hot branch to a never-run block is a forward branch
+/// not taken. The profile layout (profile::layout) places them last already, but a later re-layout
+/// by static shape (lower_switches) puts them back among hot blocks. Never-run: a count of exactly
+/// 0 in a function whose entry ran, not a loop's header, latch or exit (a loop still running when
+/// the window closed has not taken those). Returns the function and its blocks' frequencies in the
+/// new order; None: nothing moves. RELAX_OPT=-coldout: off.
+pub fn sink_cold_blocks(options: &relax_session::Options, f: &Func, freq: Option<&[f32]>) -> Option<(Func, Option<Vec<f32>>)> {
+    let nb = f.blocks.len();
+    if nb < 3 || !(f.blocks[0].count > 0.0) || !f.blocks.iter().any(|b| b.count == 0.0) || crate::stats::opt_off(options, "-coldout") {
+        return None;
+    }
+    let reach = reachable(f);
+    let preds = preds_of(f, &reach);
+    let mut keep = vec![false; nb];
+    keep[0] = true;
+    for (header, members) in natural_loops(f, &reach, &preds, true) {
+        keep[header as usize] = true;
+        for (b, _) in members.iter().enumerate().filter(|(_, m)| **m) {
+            for t in f.blocks[b].term.succs() {
+                if t == header {
+                    keep[b] = true;
+                } else if !members[t as usize] {
+                    keep[t as usize] = true;
+                }
+            }
+        }
+    }
+    let cold = |b: &u32| {
+        let b = *b as usize;
+        reach[b] && !keep[b] && f.blocks[b].count == 0.0
+    };
+    let mut order: Vec<u32> = (0..nb as u32).filter(|b| !cold(b)).collect();
+    order.extend((0..nb as u32).filter(cold));
+    if order.iter().enumerate().all(|(new, &old)| new == old as usize) {
+        return None;
+    }
+    let mut map = vec![0u32; nb];
+    for (new, &old) in order.iter().enumerate() {
+        map[old as usize] = new as u32;
+    }
+    let mut g = f.clone();
+    g.blocks = order
+        .iter()
+        .map(|&old| {
+            let mut b = f.blocks[old as usize].clone();
+            b.term.map_succs(|t| map[t as usize]);
+            b
+        })
+        .collect();
+    let freq = freq.filter(|fr| fr.len() == nb).map(|fr| order.iter().map(|&old| fr[old as usize]).collect());
+    Some((g, freq))
+}
+
 /// Natural loops (back edge b -> h with h dominating b): (header, member blocks), innermost
 /// (smallest) first. Loops headed by the entry block or entered through an unwind edge are left out.
 #[inline(never)]

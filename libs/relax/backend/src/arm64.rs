@@ -6018,6 +6018,12 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
         None => (f, None),
     };
     let freq = if switched.is_some() { freq_sw.as_deref() } else { freq };
+    // never-run blocks behind the hot ones (the switch lowering's re-layout is by shape)
+    let sunk = if env.opt_regs || f.full { regalloc::sink_cold_blocks(options, f, freq) } else { None };
+    let (f, freq) = match &sunk {
+        Some((g, fr)) => (g, fr.as_deref()),
+        None => (f, freq),
+    };
     let _cost_ra = crate::probe::phase(9);
     let t_ra = crate::stats::pass_clock();
     // negations read only by a fused multiply-add: its sign flags (fmsub / fnmadd / fnmsub)

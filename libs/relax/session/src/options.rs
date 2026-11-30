@@ -219,6 +219,8 @@ pub struct CpuFeatures {
     /// AVX-512F + AVX-512VL (OS-enabled): EVEX encodings reach xmm16..xmm31, so the register
     /// allocator gets 16 more float/vector registers (x64 reg_config)
     pub avx512: bool,
+    /// MOVBE: a load that reverses the bytes (x64 `movbe`)
+    pub movbe: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -876,8 +878,8 @@ impl Options {
             h.u8(1);
         }
         h.str(target);
-        let CpuFeatures { avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512 } = cpu;
-        for b in [avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512] { h.u8(*b as u8); }
+        let CpuFeatures { avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512, movbe } = cpu;
+        for b in [avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512, movbe] { h.u8(*b as u8); }
         h.finish128()
     }
 }
