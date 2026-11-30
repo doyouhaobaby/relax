@@ -86,6 +86,7 @@ impl f64 {
     pub fn tanh(self) -> f64 { unsafe { libm::tanh(self) } }
     pub fn atan2(self, other: f64) -> f64 { unsafe { libm::atan2(self, other) } }
     pub fn hypot(self, other: f64) -> f64 { unsafe { libm::hypot(self, other) } }
+    #[must_use = "method returns a new number and does not mutate the original value"] #[deprecated(since = "1.10.0", note = "you probably meant `(self - other).abs()`: this operation is `(self - other).max(0.0)` except that `abs_sub` also propagates NaNs (also known as `fdim` in C). If you truly need the positive difference, consider using that expression or the C function `fdim`, depending on how you wish to handle NaN (please consider filing an issue describing your use-case too).")] pub fn abs_sub(self, other: f64) -> f64 { unsafe { libm::fdim(self, other) } }
     pub fn log(self, base: f64) -> f64 { self.ln() / base.ln() }
     pub fn sin_cos(self) -> (f64, f64) { (self.sin(), self.cos()) }
     pub fn asinh(self) -> f64 { unsafe { libm::asinh(self) } }
@@ -184,6 +185,7 @@ impl f32 {
     pub fn tanh(self) -> f32 { unsafe { libm::tanhf(self) } }
     pub fn atan2(self, other: f32) -> f32 { unsafe { libm::atan2f(self, other) } }
     pub fn hypot(self, other: f32) -> f32 { unsafe { libm::hypotf(self, other) } }
+    #[must_use = "method returns a new number and does not mutate the original value"] #[deprecated(since = "1.10.0", note = "you probably meant `(self - other).abs()`: this operation is `(self - other).max(0.0)` except that `abs_sub` also propagates NaNs (also known as `fdimf` in C). If you truly need the positive difference, consider using that expression or the C function `fdimf`, depending on how you wish to handle NaN (please consider filing an issue describing your use-case too).")] pub fn abs_sub(self, other: f32) -> f32 { unsafe { libm::fdimf(self, other) } }
     pub fn log(self, base: f32) -> f32 { self.ln() / base.ln() }
     pub fn sin_cos(self) -> (f32, f32) { (self.sin(), self.cos()) }
     pub fn asinh(self) -> f32 { unsafe { libm::asinhf(self) } }

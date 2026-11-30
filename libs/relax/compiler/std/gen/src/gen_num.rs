@@ -783,6 +783,7 @@ fn gen_float(o: &mut String, f: &str) {
     }
     let _ = writeln!(o, "    pub fn atan2(self, other: {f}) -> {f} {{ unsafe {{ libm::atan2{sfx}(self, other) }} }}");
     let _ = writeln!(o, "    pub fn hypot(self, other: {f}) -> {f} {{ unsafe {{ libm::hypot{sfx}(self, other) }} }}");
+    let _ = writeln!(o, r#"    #[must_use = "method returns a new number and does not mutate the original value"] #[deprecated(since = "1.10.0", note = "you probably meant `(self - other).abs()`: this operation is `(self - other).max(0.0)` except that `abs_sub` also propagates NaNs (also known as `fdim{sfx}` in C). If you truly need the positive difference, consider using that expression or the C function `fdim{sfx}`, depending on how you wish to handle NaN (please consider filing an issue describing your use-case too).")] pub fn abs_sub(self, other: {f}) -> {f} {{ unsafe {{ libm::fdim{sfx}(self, other) }} }}"#);
     let _ = writeln!(o, "    pub fn log(self, base: {f}) -> {f} {{ self.ln() / base.ln() }}");
     let _ = writeln!(o, "    pub fn sin_cos(self) -> ({f}, {f}) {{ (self.sin(), self.cos()) }}");
     let _ = writeln!(o, "    pub fn asinh(self) -> {f} {{ unsafe {{ libm::asinh{sfx}(self) }} }}");
