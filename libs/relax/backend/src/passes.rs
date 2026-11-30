@@ -492,6 +492,14 @@ pub fn low_bits_only(options: &relax_session::Options, f: &Func) -> Vec<bool> {
     if crate::stats::opt_off(options, "-lowbits") {
         return vec![false; nv];
     }
+    // the narrow operations whose result's upper bits may go unread
+    let narrow = |i: &Inst| match *i {
+        Inst::IBin(IOp::Add | IOp::Sub | IOp::Mul | IOp::Shl | IOp::And | IOp::Or | IOp::Xor, it, d, _, _) | Inst::IBinI(IOp::Add | IOp::Sub | IOp::Mul | IOp::Shl | IOp::And | IOp::Or | IOp::Xor, it, d, _, _) | Inst::INeg(it, d, _) | Inst::INot(it, d, _) | Inst::Conv(Conv::IntToInt(it), d, _) if it.bits < 64 => Some((d, it.bits)),
+        _ => None,
+    };
+    if !any_inst(f, |i| narrow(i).is_some()) {
+        return vec![false; nv];
+    }
     let mut bits = vec![0u8; nv];
     let mut ndef = vec![0u32; nv];
     for p in &f.params {
@@ -500,9 +508,8 @@ pub fn low_bits_only(options: &relax_session::Options, f: &Func) -> Vec<bool> {
     for b in &f.blocks {
         for i in &b.insts {
             crate::regalloc::for_defs(i, |d| ndef[d.0 as usize] += 1);
-            match *i {
-                Inst::IBin(IOp::Add | IOp::Sub | IOp::Mul | IOp::Shl | IOp::And | IOp::Or | IOp::Xor, it, d, _, _) | Inst::IBinI(IOp::Add | IOp::Sub | IOp::Mul | IOp::Shl | IOp::And | IOp::Or | IOp::Xor, it, d, _, _) | Inst::INeg(it, d, _) | Inst::INot(it, d, _) | Inst::Conv(Conv::IntToInt(it), d, _) if it.bits < 64 => bits[d.0 as usize] = it.bits,
-                _ => {}
+            if let Some((d, n)) = narrow(i) {
+                bits[d.0 as usize] = n;
             }
         }
     }
@@ -516,50 +523,73 @@ pub fn low_bits_only(options: &relax_session::Options, f: &Func) -> Vec<bool> {
     // the result: 64-bit forms on x64): an operand of one reads only its low bits when the result
     // does -- a fixed point, since clearing one result can clear its operands
     let bitwise = |op: IOp| matches!(op, IOp::And | IOp::Or | IOp::Xor);
+    // per and / or / xor result still standing, the standing operands that hold only while it does
+    let mut held: Vec<(u32, u32)> = Vec::new();
+    // results cleared whose operands in `held` are still to go
+    let mut cleared: Vec<u32> = Vec::new();
     let mut tu = Vec::new();
-    loop {
-        let mut changed = false;
-        for b in &f.blocks {
-            for i in &b.insts {
-                // the uses that read only low bits: (vreg, how many)
-                let mut low: [(u32, u8); 2] = [(u32::MAX, 0); 2];
-                match *i {
-                    Inst::Store(Mem::Int(n, _), base, _, v) if base != v => low[0] = (v.0, 8 * n),
-                    Inst::StoreX(Mem::Int(n, _), base, idx, _, _, v) if base != v && idx != v => low[0] = (v.0, 8 * n),
-                    Inst::IBin(op, it, d, x, y) if it.bits < 64 && (narrow_wrap(op) || bitwise(op) && ok[d.0 as usize]) => {
-                        low[0] = (x.0, it.bits);
-                        low[1] = (y.0, it.bits);
+    for b in &f.blocks {
+        for i in &b.insts {
+            // the uses that read only low bits: (vreg, how many)
+            let mut low: [(u32, u8); 2] = [(u32::MAX, 0); 2];
+            // the result those uses depend on (an and / or / xor)
+            let mut on = u32::MAX;
+            match *i {
+                Inst::Store(Mem::Int(n, _), base, _, v) if base != v => low[0] = (v.0, 8 * n),
+                Inst::StoreX(Mem::Int(n, _), base, idx, _, _, v) if base != v && idx != v => low[0] = (v.0, 8 * n),
+                Inst::IBin(op, it, d, x, y) if it.bits < 64 && (narrow_wrap(op) || bitwise(op) && ok[d.0 as usize]) => {
+                    low[0] = (x.0, it.bits);
+                    low[1] = (y.0, it.bits);
+                    if bitwise(op) {
+                        on = d.0;
                     }
-                    Inst::IBinI(op, it, d, x, _) if it.bits < 64 && (narrow_wrap(op) || bitwise(op) && ok[d.0 as usize]) => low[0] = (x.0, it.bits),
-                    Inst::INeg(it, _, x) | Inst::INot(it, _, x) if it.bits < 64 => low[0] = (x.0, it.bits),
-                    Inst::Conv(Conv::IntToInt(it), _, x) => low[0] = (x.0, it.bits),
-                    // a 64-bit shift's count: the hardware reads its low 6 bits
-                    Inst::IBin(IOp::Shl | IOp::Shr, IntTy { bits: 64, .. }, _, x, y) if x != y => low[0] = (y.0, 8),
-                    _ => {}
                 }
-                crate::regalloc::for_uses(i, |u| {
-                    let u = u.0 as usize;
-                    if ok[u] && !low.iter().any(|&(v, n)| v as usize == u && n > 0 && n <= bits[u]) {
-                        ok[u] = false;
-                        changed = true;
+                Inst::IBinI(op, it, d, x, _) if it.bits < 64 && (narrow_wrap(op) || bitwise(op) && ok[d.0 as usize]) => {
+                    low[0] = (x.0, it.bits);
+                    if bitwise(op) {
+                        on = d.0;
                     }
-                });
+                }
+                Inst::INeg(it, _, x) | Inst::INot(it, _, x) if it.bits < 64 => low[0] = (x.0, it.bits),
+                Inst::Conv(Conv::IntToInt(it), _, x) => low[0] = (x.0, it.bits),
+                // a 64-bit shift's count: the hardware reads its low 6 bits
+                Inst::IBin(IOp::Shl | IOp::Shr, IntTy { bits: 64, .. }, _, x, y) if x != y => low[0] = (y.0, 8),
+                _ => {}
             }
-            // a terminator reads the whole register (a fused compare-and-branch included): a
-            // clear here can clear the operands of an and / or / xor before it, so it counts as
-            // a change too (else a bitwise chain ending in a branch kept its operands' upper
-            // bits unextended: `x.checked_add(y)?`'s sign test of (x ^ r) & (y ^ r) read the
-            // zero-extended sum, so two negative operands overflowed)
-            crate::regalloc::term_uses(&b.term, &mut tu);
-            for u in &tu {
-                if ok[u.0 as usize] {
-                    ok[u.0 as usize] = false;
-                    changed = true;
+            crate::regalloc::for_uses(i, |u| {
+                let u = u.0 as usize;
+                if ok[u] {
+                    if !low.iter().any(|&(v, n)| v as usize == u && n > 0 && n <= bits[u]) {
+                        ok[u] = false;
+                        cleared.push(u as u32);
+                    } else if on != u32::MAX {
+                        held.push((on, u as u32));
+                    }
                 }
+            });
+        }
+        // a terminator reads the whole register (a fused compare-and-branch included): a
+        // clear here can clear the operands of an and / or / xor before it (else a bitwise
+        // chain ending in a branch kept its operands' upper bits unextended:
+        // `x.checked_add(y)?`'s sign test of (x ^ r) & (y ^ r) read the zero-extended sum, so
+        // two negative operands overflowed)
+        crate::regalloc::term_uses(&b.term, &mut tu);
+        for u in &tu {
+            if ok[u.0 as usize] {
+                ok[u.0 as usize] = false;
+                cleared.push(u.0);
             }
         }
-        if !changed {
-            break;
+    }
+    if !held.is_empty() {
+        held.sort_unstable();
+        while let Some(d) = cleared.pop() {
+            let from = held.partition_point(|h| h.0 < d);
+            for &(_, u) in held[from..].iter().take_while(|h| h.0 == d) {
+                if std::mem::replace(&mut ok[u as usize], false) {
+                    cleared.push(u);
+                }
+            }
         }
     }
     ok
@@ -610,18 +640,28 @@ pub fn zero_above(options: &relax_session::Options, f: &Func, low: &[bool]) -> V
     }
     // a worklist over the copies by source: each change re-merges the copies of that value only
     // (linear-ish; a sweep to a fixed point was quadratic in long copy chains)
-    let mut by_src: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
-    for &(d, s) in &copies {
-        by_src.entry(s).or_default().push(d);
-    }
-    let mut work: Vec<u32> = copies.iter().map(|c| c.1).collect();
-    while let Some(s) = work.pop() {
-        let k = z[s as usize];
-        if k == NONE {
-            continue;
+    if !copies.is_empty() {
+        // (flat: source s's destinations are `to[off[s]..off[s + 1]]`)
+        let mut off = vec![0u32; nv + 1];
+        for &(_, s) in &copies {
+            off[s as usize + 1] += 1;
         }
-        if let Some(ds) = by_src.get(&s) {
-            for &d in ds {
+        for i in 0..nv {
+            off[i + 1] += off[i];
+        }
+        let mut fill = off.clone();
+        let mut to = vec![0u32; copies.len()];
+        for &(d, s) in &copies {
+            to[fill[s as usize] as usize] = d;
+            fill[s as usize] += 1;
+        }
+        let mut work: Vec<u32> = copies.iter().map(|c| c.1).collect();
+        while let Some(s) = work.pop() {
+            let k = z[s as usize];
+            if k == NONE {
+                continue;
+            }
+            for &d in &to[off[s as usize] as usize..off[s as usize + 1] as usize] {
                 let old = z[d as usize];
                 merge(&mut z, d as usize, k);
                 if z[d as usize] != old {
@@ -1197,14 +1237,49 @@ pub fn merge_slot_addr_defs(f: &mut Func) -> bool {
     true
 }
 
+/// A per-vreg table most vregs have no entry in: four bytes per vreg and the entries in a list,
+/// instead of one wide zeroed `Option<T>` per vreg per table per round of `simplify`.
+struct DefTab<T> {
+    /// the vregs the table covers
+    nv: usize,
+    /// per vreg: 1 + its entry's index in `items` (0: none); empty until the first entry
+    at: Vec<u32>,
+    items: Vec<T>,
+}
+
+impl<T: Copy> DefTab<T> {
+    fn new(nv: usize) -> DefTab<T> {
+        DefTab { nv, at: Vec::new(), items: Vec::new() }
+    }
+    /// v's entry; none for a vreg past the table (made after it)
+    #[inline]
+    fn get(&self, v: VReg) -> Option<T> {
+        match self.at.get(v.0 as usize) {
+            Some(&k) if k != 0 => Some(self.items[k as usize - 1]),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn set(&mut self, v: VReg, x: T) {
+        if self.at.is_empty() && self.nv != 0 {
+            self.at = vec![0; self.nv];
+        }
+        let k = &mut self.at[v.0 as usize];
+        if *k == 0 {
+            self.items.push(x);
+            *k = self.items.len() as u32;
+        } else {
+            self.items[*k as usize - 1] = x;
+        }
+    }
+}
+
 pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoReader>, imm: bool, cse: bool) {
     let tc = pass_clock();
     compact_vregs(f);
     merge_slot_addr_defs(f);
     pass_time(14, tc);
     trace_opt(f, "simplify-start");
-    let mut uses = Vec::new();
-    let mut defs = Vec::new();
     let ic = !opt_off(options, "-ic");
     let (ic_conv, ic_phi, ic_sink, ic_nn) = (ic && !opt_off(options, "-icconv"), ic && !opt_off(options, "-icphi"), ic && !opt_off(options, "-icsink"), ic && !opt_off(options, "-icnn"));
     // two rounds: a third and fourth changed code size by < 0.1% on the counter (6,941 vs
@@ -1238,44 +1313,35 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
         // known constants and copy aliases of single-def vregs
         // vregs every definition of which is the same integer constant (an Option's `None` tag,
         // built on several paths): known like a single definition
-        let mut same_k: Vec<Option<(i64, u32)>> = vec![None; nv];
+        let mut same_k: DefTab<(i64, u32)> = DefTab::new(nv);
         let mut kn: Vec<Option<K>> = vec![None; nv];
         let devirt = ro.is_some() && !crate::stats::opt_off(options, "-devirt");
         let mut alias: Vec<u32> = (0..nv as u32).collect();
-        let mut def_inst: Vec<Option<(IOp, VReg, i64)>> = vec![None; nv];
+        let mut def_inst: DefTab<(IOp, VReg, i64)> = DefTab::new(nv);
         // single-def integer compares: (cond, signed, a, b-or-imm, is_imm); operands must be
         // single-def too so the copy reads the same values
-        let mut cmp_def: Vec<Option<(Cond, bool, VReg, i64, bool)>> = vec![None; nv];
+        let mut cmp_def: DefTab<(Cond, bool, VReg, i64, bool)> = DefTab::new(nv);
         // single-def float `==` / `!=` of single-def operands: (cond, f64?, a, b). Only these two
         // negate each other on floats (`!=` is true when unordered; `!(a < b)` is not `a >= b`).
-        let mut feq_def: Vec<Option<(Cond, bool, VReg, VReg)>> = vec![None; nv];
+        let mut feq_def: DefTab<(Cond, bool, VReg, VReg)> = DefTab::new(nv);
         // single-def compare results (integer or float): 0 or 1
         let mut outcome = vec![false; nv];
         // single-def selects of single-def operands: (cond, a, b)
-        let mut sel_def: Vec<Option<(VReg, VReg, VReg)>> = vec![None; nv];
+        let mut sel_def: DefTab<(VReg, VReg, VReg)> = DefTab::new(nv);
         // `d = a ^ 1` (single defs): a compare outcome's negation, seen through by the select-tree fold
-        let mut xor1_def: Vec<Option<VReg>> = vec![None; nv];
+        let mut xor1_def: DefTab<VReg> = DefTab::new(nv);
         // IntToInt definitions also retain their source location: RIR operands can be
         // reassigned between the inner conversion and its use.
-        let mut conv_def: Vec<Option<(IntTy, VReg, usize, usize)>> = vec![None; if ic { nv } else { 0 }];
-        let mut bin_def: Vec<Option<(IOp, IntTy, VReg, i64, usize, usize)>> = vec![None; if ic { nv } else { 0 }];
-        let mut phi_defs = vec![Vec::new(); if ic { nv } else { 0 }];
+        let mut conv_def: DefTab<(IntTy, VReg, usize, usize)> = DefTab::new(if ic { nv } else { 0 });
+        let mut bin_def: DefTab<(IOp, IntTy, VReg, i64, usize, usize)> = DefTab::new(if ic { nv } else { 0 });
+        // per vreg, how many of its definitions the phi-compare fold can shadow (constants,
+        // copies, selects): the lists themselves (`phi_defs`) are only built for a function
+        // holding a phi that fold can take
+        let mut phi_count = vec![0u32; if ic_phi { nv } else { 0 }];
         // uses per vreg (profitability of the phi-compare fold: only when the phi dies)
         let mut phi_nuse = vec![0u32; if ic_phi { nv } else { 0 }];
         // Only build loop information when a constant-phi compare is otherwise eligible.
         let mut phi_loops = None;
-        if ic_phi {
-            let mut tu = Vec::new();
-            for b in &f.blocks {
-                for i in &b.insts {
-                    for_uses(i, |u| phi_nuse[u.0 as usize] += 1);
-                }
-                term_uses(&b.term, &mut tu);
-                for u in &tu {
-                    phi_nuse[u.0 as usize] += 1;
-                }
-            }
-        }
         // values known to fit in the low N bits (zero above), every definition counted (a loop
         // variable assigned only masked values stays narrow): 0 = no definition seen yet,
         // 64 = unknown; a fixpoint below
@@ -1290,43 +1356,51 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
         // terminators, where a select of constants feeds the Ordering / phi folds): a 0/1 select
         // of them becomes its condition
         let mut arith_read = vec![true; nv];
-        {
-            let mut tu = Vec::new();
-            for b in &f.blocks {
-                for i in &b.insts {
-                    if matches!(i, Inst::Mov(..) | Inst::ICmp(..) | Inst::ICmpI(..) | Inst::Sel(..)) {
-                        for_uses(i, |u| arith_read[u.0 as usize] = false);
-                    }
-                }
-                term_uses(&b.term, &mut tu);
-                for u in &tu {
-                    arith_read[u.0 as usize] = false;
-                }
-            }
-        }
         // single-def function addresses (devirtualised calls)
         let mut fn_def: Vec<u32> = vec![u32::MAX; nv];
+        // one walk: uses and arithmetic reads of every block, definitions of the reachable ones
+        let mut term_use = Vec::new();
         for (bi, b) in f.blocks.iter().enumerate() {
+            for i in &b.insts {
+                if ic_phi {
+                    for_uses(i, |u| phi_nuse[u.0 as usize] += 1);
+                }
+                if matches!(i, Inst::Mov(..) | Inst::ICmp(..) | Inst::ICmpI(..) | Inst::Sel(..)) {
+                    for_uses(i, |u| arith_read[u.0 as usize] = false);
+                }
+            }
+            term_uses(&b.term, &mut term_use);
+            for u in &term_use {
+                if ic_phi {
+                    phi_nuse[u.0 as usize] += 1;
+                }
+                arith_read[u.0 as usize] = false;
+            }
             if !reach[bi] {
                 continue;
             }
             for (ii, i) in b.insts.iter().enumerate() {
                 if let Inst::Iconst(d, v) = i {
-                    same_k[d.0 as usize] = match same_k[d.0 as usize] {
-                        None => Some((*v, 1)),
-                        Some((w, n)) if w == *v && n != u32::MAX => Some((w, n + 1)),
+                    let same = match same_k.get(*d) {
+                        None => (*v, 1),
+                        Some((w, n)) if w == *v && n != u32::MAX => (w, n + 1),
                         // two different constants: never known
-                        Some(_) => Some((0, u32::MAX)),
+                        Some(_) => (0, u32::MAX),
                     };
+                    same_k.set(*d, same);
                 }
                 if ic {
                     match *i {
-                        Inst::Iconst(d, _) | Inst::Mov(d, _) => phi_defs[d.0 as usize].push((bi, ii)),
-                        // a choice between two constants (an `Ordering` from `a == b`): an
-                        // assignment of the phi machinery too (const_phi / phi_compare)
-                        Inst::Sel(d, ..) => phi_defs[d.0 as usize].push((bi, ii)),
-                        Inst::Conv(Conv::IntToInt(t), d, x) if single(d, &ndef) => conv_def[d.0 as usize] = Some((t, x, bi, ii)),
-                        Inst::IBinI(op @ (IOp::Add | IOp::Sub | IOp::And), t, d, x, k) if single(d, &ndef) => bin_def[d.0 as usize] = Some((op, t, x, k, bi, ii)),
+                        // (a select is a choice between two constants, an `Ordering` from
+                        // `a == b`: an assignment of the phi machinery too, const_phi /
+                        // phi_compare)
+                        Inst::Iconst(d, _) | Inst::Mov(d, _) | Inst::Sel(d, ..) => {
+                            if ic_phi {
+                                phi_count[d.0 as usize] += 1;
+                            }
+                        }
+                        Inst::Conv(Conv::IntToInt(t), d, x) if single(d, &ndef) => conv_def.set(d, (t, x, bi, ii)),
+                        Inst::IBinI(op @ (IOp::Add | IOp::Sub | IOp::And), t, d, x, k) if single(d, &ndef) => bin_def.set(d, (op, t, x, k, bi, ii)),
                         _ => {}
                     }
                 }
@@ -1339,12 +1413,28 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                     outcome[d.0 as usize] = single(*d, &ndef);
                 }
                 match i {
-                    Inst::FCmp(c @ (Cond::Eq | Cond::Ne), w, d, a, b2) if single(*d, &ndef) && single(*a, &ndef) && single(*b2, &ndef) => feq_def[d.0 as usize] = Some((*c, *w, *a, *b2)),
-                    Inst::ICmpI(c, sg, d, a, k) if single(*d, &ndef) && single(*a, &ndef) => cmp_def[d.0 as usize] = Some((*c, *sg, *a, *k, true)),
-                    Inst::ICmp(c, sg, d, a, b2) if single(*d, &ndef) && single(*a, &ndef) && single(*b2, &ndef) => cmp_def[d.0 as usize] = Some((*c, *sg, *a, b2.0 as i64, false)),
-                    Inst::Sel(d, c, a, b2) if single(*d, &ndef) && single(*c, &ndef) && single(*a, &ndef) && single(*b2, &ndef) => sel_def[d.0 as usize] = Some((*c, *a, *b2)),
-                    Inst::IBinI(IOp::Xor, _, d, a, 1) if single(*d, &ndef) && single(*a, &ndef) => xor1_def[d.0 as usize] = Some(*a),
+                    Inst::FCmp(c @ (Cond::Eq | Cond::Ne), w, d, a, b2) if single(*d, &ndef) && single(*a, &ndef) && single(*b2, &ndef) => feq_def.set(*d, (*c, *w, *a, *b2)),
+                    Inst::ICmpI(c, sg, d, a, k) if single(*d, &ndef) && single(*a, &ndef) => cmp_def.set(*d, (*c, *sg, *a, *k, true)),
+                    Inst::ICmp(c, sg, d, a, b2) if single(*d, &ndef) && single(*a, &ndef) && single(*b2, &ndef) => cmp_def.set(*d, (*c, *sg, *a, b2.0 as i64, false)),
+                    Inst::Sel(d, c, a, b2) if single(*d, &ndef) && single(*c, &ndef) && single(*a, &ndef) && single(*b2, &ndef) => sel_def.set(*d, (*c, *a, *b2)),
+                    Inst::IBinI(IOp::Xor, _, d, a, 1) if single(*d, &ndef) && single(*a, &ndef) => xor1_def.set(*d, *a),
                     _ => {}
+                }
+            }
+        }
+        // const_phi takes a vreg only when all of its definitions are such assignments, and the
+        // fold asks it only about a multi-definition vreg with one use
+        let any_phi = (0..phi_count.len()).any(|v| ndef[v] > 1 && phi_nuse[v] == 1 && phi_count[v] == ndef[v]);
+        let mut phi_defs = vec![Vec::new(); if any_phi { nv } else { 0 }];
+        if any_phi {
+            for (bi, b) in f.blocks.iter().enumerate() {
+                if !reach[bi] {
+                    continue;
+                }
+                for (ii, i) in b.insts.iter().enumerate() {
+                    if let Inst::Iconst(d, _) | Inst::Mov(d, _) | Inst::Sel(d, ..) = *i {
+                        phi_defs[d.0 as usize].push((bi, ii));
+                    }
                 }
             }
         }
@@ -1427,11 +1517,11 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
             }
             for i in &b.insts {
                 match i {
-                    Inst::Iconst(d, v) if single(*d, &ndef) || matches!(same_k[d.0 as usize], Some((w, n)) if w == *v && n == ndef[d.0 as usize]) => kn[d.0 as usize] = Some(K::I(*v)),
+                    Inst::Iconst(d, v) if single(*d, &ndef) || matches!(same_k.get(*d), Some((w, n)) if w == *v && n == ndef[d.0 as usize]) => kn[d.0 as usize] = Some(K::I(*v)),
                     Inst::Fconst(d, v, w) if single(*d, &ndef) => kn[d.0 as usize] = Some(K::F(*v, *w)),
                     Inst::Addr(d, a) if single(*d, &ndef) => kn[d.0 as usize] = Some(K::A(*a)),
                     Inst::Mov(d, s) if single(*d, &ndef) && single(*s, &ndef) => alias[d.0 as usize] = s.0,
-                    Inst::IBinI(IOp::Add, _, d, a, k) if single(*d, &ndef) && single(*a, &ndef) => def_inst[d.0 as usize] = Some((IOp::Add, *a, *k)),
+                    Inst::IBinI(IOp::Add, _, d, a, k) if single(*d, &ndef) && single(*a, &ndef) => def_inst.set(*d, (IOp::Add, *a, *k)),
                     _ => {}
                 }
             }
@@ -1453,9 +1543,22 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
         }
         if !f.dbg.is_empty() {
             // the debug table follows the renaming (and keeps folded constants)
-            let named = f.dbg_vregs();
-            let copies: Vec<(VReg, VReg)> = named.iter().filter(|&&v| (v as usize) < nv && alias[v as usize] != v).map(|&v| (VReg(v), VReg(alias[v as usize]))).collect();
-            let consts: Vec<(VReg, i64)> = named.iter().filter(|&&v| (v as usize) < nv && single(VReg(v), &ndef)).filter_map(|&v| match kn[v as usize] {
+            // (only the named vregs this round renames or knows, collected without a list of
+            // every name: `Func::dbg_vregs` allocates per debug entry)
+            let folds = |v: usize| v < nv && (alias[v] != v as u32 || ndef[v] == 1 && matches!(kn[v], Some(K::I(_) | K::F(..))));
+            let mut named: Vec<u32> = Vec::new();
+            for d in &f.dbg {
+                let leaves = match &d.loc {
+                    DbgLoc::Regs(r) => &r[..],
+                    DbgLoc::Mem(a, _) => std::slice::from_ref(a),
+                    DbgLoc::Slot(..) => &[],
+                };
+                named.extend(leaves.iter().filter(|v| **v != DBG_NONE && folds(v.0 as usize)).map(|v| v.0));
+            }
+            named.sort_unstable();
+            named.dedup();
+            let copies: Vec<(VReg, VReg)> = named.iter().filter(|&&v| alias[v as usize] != v).map(|&v| (VReg(v), VReg(alias[v as usize]))).collect();
+            let consts: Vec<(VReg, i64)> = named.iter().filter(|&&v| single(VReg(v), &ndef)).filter_map(|&v| match kn[v as usize] {
                 Some(K::I(k)) => Some((VReg(v), k)),
                 Some(K::F(bits, _)) => Some((VReg(v), bits as i64)),
                 _ => None,
@@ -1473,16 +1576,13 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
             }
             for ii in 0..f.blocks[bi].insts.len() {
                 // skip instructions with nothing to rename or fold (most of them)
-                uses_defs(&f.blocks[bi].insts[ii], &mut uses, &mut defs);
-                let mut interesting = false;
-                for u in &uses {
-                    if alias[u.0 as usize] != u.0 || kn[u.0 as usize].is_some() || def_inst[u.0 as usize].is_some() {
-                        interesting = true;
-                        break;
+                let inst = &f.blocks[bi].insts[ii];
+                if !matches!(inst, Inst::IBin(..) | Inst::ICmp(..) | Inst::IBinI(..) | Inst::ICmpI(..) | Inst::Conv(..) | Inst::Sel(..) | Inst::Call(Callee::Indirect(_), ..)) {
+                    let mut interesting = false;
+                    for_uses(inst, |u| interesting |= alias[u.0 as usize] != u.0 || kn[u.0 as usize].is_some() || def_inst.get(u).is_some());
+                    if !interesting {
+                        continue;
                     }
-                }
-                if !interesting && !matches!(f.blocks[bi].insts[ii], Inst::IBin(..) | Inst::ICmp(..) | Inst::IBinI(..) | Inst::ICmpI(..) | Inst::Conv(..) | Inst::Sel(..) | Inst::Call(Callee::Indirect(_), ..)) {
-                    continue;
                 }
                 let old = f.blocks[bi].insts[ii].clone();
                 let mut new = rename(&old, &a);
@@ -1582,11 +1682,11 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                 } else {
                     // address arithmetic into load/store offsets; immediates
                     new = match new {
-                        Inst::Load(m, d, b, off) => match def_inst[b.0 as usize] {
+                        Inst::Load(m, d, b, off) => match def_inst.get(b) {
                             Some((IOp::Add, x, k)) if (off as i64 + k).abs() < (1 << 30) => Inst::Load(m, d, x, off + k as i32),
                             _ => Inst::Load(m, d, b, off),
                         },
-                        Inst::Store(m, b, off, s) => match def_inst[b.0 as usize] {
+                        Inst::Store(m, b, off, s) => match def_inst.get(b) {
                             Some((IOp::Add, x, k)) if (off as i64 + k).abs() < (1 << 30) => Inst::Store(m, x, off + k as i32, s),
                             _ => Inst::Store(m, b, off, s),
                         },
@@ -1651,7 +1751,7 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                     // stayed in every BitReader::peek
                     if ic && !opt_off(options, "-subk") {
                         if let Inst::IBin(IOp::Sub, it, d, a, b) = new {
-                            let off = |s: VReg, x: VReg| match bin_def[s.0 as usize] {
+                            let off = |s: VReg, x: VReg| match bin_def.get(s) {
                                 Some((op @ (IOp::Add | IOp::Sub), t, y, k, _, _)) if y == x && t.bits == 64 && single(x, &ndef) => Some(if op == IOp::Add { k } else { k.wrapping_neg() }),
                                 _ => None,
                             };
@@ -1714,7 +1814,7 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                         if !t.signed && zw[x.0 as usize] <= t.bits {
                             new = Inst::Mov(d, x);
                         } else if ic_conv {
-                            if let Some((t1, y, cb, ci)) = conv_def[x.0 as usize] {
+                            if let Some((t1, y, cb, ci)) = conv_def.get(x) {
                                 if t == t1 {
                                     new = Inst::Mov(d, x);
                                 } else if t.bits <= t1.bits && unchanged_between(f, &ndef, y, (cb, ci), (bi, ii)) {
@@ -1759,13 +1859,13 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                     }
                     // `(y ^ 1) ^ 1`: y
                     if let Inst::IBinI(IOp::Xor, _, d, x, 1) = new {
-                        if let Some(y) = xor1_def[x.0 as usize] {
+                        if let Some(y) = xor1_def.get(x) {
                             new = Inst::Mov(d, y);
                         }
                     }
                     // a compare result (0 / 1) masked with 1
                     if let Inst::IBinI(IOp::And, _, d, x, 1) = new {
-                        if cmp_def[x.0 as usize].is_some() {
+                        if cmp_def.get(x).is_some() {
                             new = Inst::Mov(d, x);
                         }
                     }
@@ -1782,7 +1882,7 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                     if let (Inst::ICmpI(cc @ (Cond::Eq | Cond::Ne), _, d, x, k @ (0 | 1)), false) = (&new, opt_off(options, "-notfold")) {
                         let (cc, d, x, k) = (*cc, *d, *x, *k);
                         if outcome[x.0 as usize] {
-                            let inner = match cmp_def[x.0 as usize] {
+                            let inner = match cmp_def.get(x) {
                                 Some((Cond::Eq, _, y, 0, true)) if outcome[y.0 as usize] => Some(y),
                                 _ => None,
                             };
@@ -1790,9 +1890,9 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                                 new = Inst::Mov(d, x);
                             } else if let Some(y) = inner {
                                 new = Inst::Mov(d, y);
-                            } else if let Some((c, sg, a, b2, imm)) = cmp_def[x.0 as usize] {
+                            } else if let Some((c, sg, a, b2, imm)) = cmp_def.get(x) {
                                 new = if imm { Inst::ICmpI(c.not(), sg, d, a, b2) } else { Inst::ICmp(c.not(), sg, d, a, VReg(b2 as u32)) };
-                            } else if let Some((c, w, a, b2)) = feq_def[x.0 as usize] {
+                            } else if let Some((c, w, a, b2)) = feq_def.get(x) {
                                 new = Inst::FCmp(c.not(), w, d, a, b2);
                             }
                         }
@@ -1800,7 +1900,7 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                     // a select on a negated (or re-tested) outcome selects on the outcome itself
                     if let (Inst::Sel(d, x, p, q), false) = (&new, opt_off(options, "-notfold")) {
                         let (d, x, p, q) = (*d, *x, *p, *q);
-                        if let Some((cc @ (Cond::Eq | Cond::Ne), _, c, 0, true)) = cmp_def[x.0 as usize] {
+                        if let Some((cc @ (Cond::Eq | Cond::Ne), _, c, 0, true)) = cmp_def.get(x) {
                             if outcome[c.0 as usize] {
                                 new = if cc == Cond::Eq { Inst::Sel(d, c, q, p) } else { Inst::Sel(d, c, p, q) };
                             }
@@ -1821,8 +1921,8 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                             (None, Some(k)) => Some((false, k, x)),
                             _ => None,
                         };
-                        if let (Some((const_first, k, c2)), Some(k1)) = (arm, cmp_def[c1.0 as usize]) {
-                            if let Some(k2) = cmp_def[c2.0 as usize] {
+                        if let (Some((const_first, k, c2)), Some(k1)) = (arm, cmp_def.get(c1)) {
+                            if let Some(k2) = cmp_def.get(c2) {
                                 let not = |t: (Cond, bool, VReg, i64, bool)| (t.0.not(), t.1, t.2, t.3, t.4);
                                 // the constant 1 makes an `or` of the terms, 0 an `and` (the
                                 // negation of the `or` of the negations); c1 is negated when
@@ -1852,7 +1952,7 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                         let mut narrow: Vec<IntTy> = Vec::new();
                         let mut root = x;
                         while narrow.len() < 4 && single(root, &ndef) {
-                            match (conv_def.get(root.0 as usize).copied().flatten(), bin_def.get(root.0 as usize).copied().flatten()) {
+                            match (conv_def.get(root), bin_def.get(root)) {
                                 (Some((t, y, _, _)), _) if t.bits < 64 => {
                                     narrow.push(t);
                                     root = y;
@@ -1872,7 +1972,7 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                                 Some(K::I(kv)) => Some(Ok(cmp_k(kv))),
                                 _ if zw[v.0 as usize] == 1 && single(v, &ndef) => {
                                     // `y ^ 1` of an outcome y: y, negated
-                                    let (v, neg) = match xor1_def[v.0 as usize] {
+                                    let (v, neg) = match xor1_def.get(v) {
                                         Some(y) if zw[y.0 as usize] == 1 => (y, true),
                                         _ => (v, false),
                                     };
@@ -1887,14 +1987,14 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                         };
                         // the outcome tree, four levels at most (`partial_cmp` of floats is three);
                         // equal subtrees collapse
-                        fn otree(v: VReg, depth: u32, sel_def: &[Option<(VReg, VReg, VReg)>], ndef: &[u32], leaf: &dyn Fn(VReg) -> Option<Result<i64, (VReg, bool)>>) -> Option<OTree> {
+                        fn otree(v: VReg, depth: u32, sel_def: &DefTab<(VReg, VReg, VReg)>, ndef: &[u32], leaf: &dyn Fn(VReg) -> Option<Result<i64, (VReg, bool)>>) -> Option<OTree> {
                             if let Some(l) = leaf(v) {
                                 return Some(OTree::L(l));
                             }
                             if depth == 0 {
                                 return None;
                             }
-                            let (c, a, b) = sel_def[v.0 as usize].filter(|_| ndef[v.0 as usize] == 1)?;
+                            let (c, a, b) = sel_def.get(v).filter(|_| ndef[v.0 as usize] == 1)?;
                             let (ta, tb) = (otree(a, depth - 1, sel_def, ndef, leaf)?, otree(b, depth - 1, sel_def, ndef, leaf)?);
                             Some(if ta == tb { ta } else { OTree::N(c, Box::new(ta), Box::new(tb)) })
                         }
@@ -1912,7 +2012,7 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                             insts.push(i);
                             d
                         }
-                        if let Some((_, a1, b1)) = sel_def[root.0 as usize].filter(|_| single(root, &ndef)) {
+                        if let Some((_, a1, b1)) = sel_def.get(root).filter(|_| single(root, &ndef)) {
                             let konst = |v: VReg| matches!(kn[v.0 as usize], Some(K::I(_)));
                             match otree(root, 4, &sel_def, &ndef, &leaf) {
                                 // every outcome the same: a constant
@@ -1939,8 +2039,8 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                     // arms swapped when k1 is the 0
                     if let (Inst::Sel(d, x, p, q), false) = (&new, opt_off(options, "-selfold")) {
                         let (d, x, p, q) = (*d, *x, *p, *q);
-                        if let Some((c, a, b)) = sel_def[x.0 as usize] {
-                            if let (Some(K::I(ka)), Some(K::I(kb)), Some(_)) = (kn[a.0 as usize], kn[b.0 as usize], cmp_def[c.0 as usize]) {
+                        if let Some((c, a, b)) = sel_def.get(x) {
+                            if let (Some(K::I(ka)), Some(K::I(kb)), Some(_)) = (kn[a.0 as usize], kn[b.0 as usize], cmp_def.get(c)) {
                                 if ka == 0 && kb != 0 {
                                     new = Inst::Sel(d, c, q, p);
                                 } else if kb == 0 && ka != 0 {
@@ -1954,7 +2054,7 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                     // an `Ordering` tested for one outcome, binary_search's step)
                     if let (Inst::Sel(d, c1, v1, x), false) = (&new, opt_off(options, "-selfold")) {
                         let (d, c1, v1, x) = (*d, *c1, *v1, *x);
-                        if let Some((v2, w, k1, k2)) = sel_def[x.0 as usize].and_then(|(c2, v2, w)| Some((v2, w, cmp_def[c1.0 as usize]?, cmp_def[c2.0 as usize]?))) {
+                        if let Some((v2, w, k1, k2)) = sel_def.get(x).and_then(|(c2, v2, w)| Some((v2, w, cmp_def.get(c1)?, cmp_def.get(c2)?))) {
                             let same_v = v1 == v2 || matches!((kn[v1.0 as usize], kn[v2.0 as usize]), (Some(K::I(p)), Some(K::I(q))) if p == q);
                             if same_v && single(x, &ndef) {
                                 if let Some(cu) = cond_union(k1, k2) {
@@ -1971,8 +2071,8 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                     // `(c ? k1 : k2) == k` with constants k1 != k2: c itself (or !c); c is a
                     // compare result (0 / 1)
                     if let Inst::ICmpI(cc @ (Cond::Eq | Cond::Ne), _, d, x, k) = new {
-                        if let Some((c, a, b)) = sel_def[x.0 as usize] {
-                            if let (Some(K::I(ka)), Some(K::I(kb)), Some(_)) = (kn[a.0 as usize], kn[b.0 as usize], cmp_def[c.0 as usize]) {
+                        if let Some((c, a, b)) = sel_def.get(x) {
+                            if let (Some(K::I(ka)), Some(K::I(kb)), Some(_)) = (kn[a.0 as usize], kn[b.0 as usize], cmp_def.get(c)) {
                                 if ka != kb && (k == ka || k == kb) {
                                     let is_c = (k == ka) == (cc == Cond::Eq);
                                     new = if is_c { Inst::Mov(d, c) } else { Inst::IBinI(IOp::Xor, U64, d, c, 1) };
@@ -1984,7 +2084,7 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                         // A compare of an Ordering-like phi of constants, optionally
                         // narrowed first: distribute the compare over its assignments.
                         if let Inst::ICmpI(cc, signed, d, x, k) = new {
-                            let (root, narrow, snapshot) = match conv_def[x.0 as usize] {
+                            let (root, narrow, snapshot) = match conv_def.get(x) {
                                 Some((t, y, cb, ci)) if t.bits < 64 => (y, Some(t), Some((cb, ci))),
                                 _ => (x, None, None),
                             };
@@ -2015,9 +2115,9 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                         }
                         // ((x - c1) & (2^n - 1)) == 0 -> (x & (2^n - 1)) == (c1 & mask).
                         if let Inst::ICmpI(cc @ (Cond::Eq | Cond::Ne), signed, d, a, 0) = new {
-                            if let Some((IOp::And, mt, s, m, _, _)) = bin_def[a.0 as usize] {
+                            if let Some((IOp::And, mt, s, m, _, _)) = bin_def.get(a) {
                                 if m > 0 && (m as u64 + 1).is_power_of_two() {
-                                    if let Some((op @ (IOp::Add | IOp::Sub), st, x, c, sb, si)) = bin_def[s.0 as usize] {
+                                    if let Some((op @ (IOp::Add | IOp::Sub), st, x, c, sb, si)) = bin_def.get(s) {
                                         let bits = (64 - (m as u64).leading_zeros()) as u8;
                                         if bits <= mt.bits && bits <= st.bits {
                                             let a2 = f.vreg(Cls::I);
@@ -2034,7 +2134,7 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                     if let Inst::IBinI(IOp::Xor, _, d, x, 1) = new {
                         // !cmp -> the inverted integer compare
                         if single(x, &ndef) {
-                            if let Some((c, sg, a, kk, is_imm)) = cmp_def[x.0 as usize] {
+                            if let Some((c, sg, a, kk, is_imm)) = cmp_def.get(x) {
                                 let inv = match c {
                                     Cond::Eq => Cond::Ne,
                                     Cond::Ne => Cond::Eq,
@@ -2069,7 +2169,7 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                     }
                     if let Inst::IBinI(IOp::Add, _, d, x, k) = new {
                         if single(d, &ndef) && single(x, &ndef) {
-                            def_inst[d.0 as usize] = Some((IOp::Add, x, k));
+                            def_inst.set(d, (IOp::Add, x, k));
                         }
                     }
                 }
@@ -2208,8 +2308,10 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
             break;
         }
     }
+    // what the combiners below look for, one walk (again after one of them changed f)
+    let mut seen = TailSeen::of(f);
     // byte loads assembled into a wider value (after the rounds: it adds vregs; the next simplify folds around it)
-    if f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Load(Mem::Int(1, false), ..) | Inst::LoadX(Mem::Int(1, false), ..)))) {
+    if seen.byte_load {
         let mut nd = vec![0u32; f.vregs.len()];
         for p in &f.params {
             nd[p.0 as usize] += 1;
@@ -2221,37 +2323,80 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
         }
         if combine_loads(f, &nd) {
             dce(f);
+            seen = TailSeen::of(f);
         }
     }
     // two 32-bit words copied to two consecutive words: one 8-byte load and store
     if !opt_off(options, "-wordpair") && pair_word_copies(f) {
         dce(f);
+        seen = TailSeen::of(f);
     }
     // four 32-bit lane loads of consecutive addresses inserted into one vector: one 16-byte load
-    if !opt_off(options, "-lanevload") && f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::VInsert(..)))) && combine_lane_loads(f) {
+    if !opt_off(options, "-lanevload") && seen.vinsert && combine_lane_loads(f) {
         dce(f);
+        seen = TailSeen::of(f);
     }
     // x << k | x >> (w - k): one rotate (rol / ror)
-    if f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::IBin(IOp::Or, ..)))) && combine_rotates(f) {
+    if seen.or && combine_rotates(f) {
         dce(f);
+        seen = TailSeen::of(f);
     }
     // the high word of `a as i128 * b as i128`: one signed high multiply (imul / smulh)
-    if !opt_off(options, "-smulh") && f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::IBin(IOp::MulHi, IntTy { signed: false, .. }, ..)))) && signed_mulhi(f) {
+    if !opt_off(options, "-smulh") && seen.umulhi && signed_mulhi(f) {
         dce(f);
+        seen = TailSeen::of(f);
     }
     // x / 2^k: x * 2^-k (adds vregs, so after the rounds)
-    if recip_pow2_div(f) {
+    if seen.fdiv && recip_pow2_div(f) {
         dce(f);
+        seen = TailSeen::of(f);
     }
     // branch on `c == 0` / `c != 0` / `c ^ 1` of a compare c: branch on c (swapping the targets)
     if branch_on_compare(f) {
         dce(f);
+        seen = TailSeen::of(f);
     }
     // a float load read only as its bits: an integer load (and the reverse)
-    if !opt_off(options, "-loadbits") && f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Conv(Conv::FToBits(_) | Conv::BitsToF(_) | Conv::IntToInt(_), ..)))) {
+    if !opt_off(options, "-loadbits") && seen.bit_conv {
         load_bits(f);
+        seen = TailSeen::of(f);
     }
-    fuse_sincos(f);
+    if seen.math_call {
+        fuse_sincos(f);
+    }
+}
+
+/// Which instructions `f` holds that the combiners after `simplify`'s rounds start from.
+#[derive(Default)]
+struct TailSeen {
+    byte_load: bool,
+    vinsert: bool,
+    or: bool,
+    umulhi: bool,
+    fdiv: bool,
+    bit_conv: bool,
+    math_call: bool,
+}
+
+impl TailSeen {
+    fn of(f: &Func) -> TailSeen {
+        let mut s = TailSeen::default();
+        for b in &f.blocks {
+            for i in &b.insts {
+                match i {
+                    Inst::Load(Mem::Int(1, false), ..) | Inst::LoadX(Mem::Int(1, false), ..) => s.byte_load = true,
+                    Inst::VInsert(..) => s.vinsert = true,
+                    Inst::IBin(IOp::Or, ..) => s.or = true,
+                    Inst::IBin(IOp::MulHi, IntTy { signed: false, .. }, ..) => s.umulhi = true,
+                    Inst::FBin(FOp::Div, ..) => s.fdiv = true,
+                    Inst::Conv(Conv::FToBits(_) | Conv::BitsToF(_) | Conv::IntToInt(_), ..) => s.bit_conv = true,
+                    Inst::Call(Callee::CHost(_, sig), ..) if sig.math => s.math_call = true,
+                    _ => {}
+                }
+            }
+        }
+        s
+    }
 }
 
 /// Per width (f32, f64): libm's `sin` and `cos` symbol ids and the combined `sincos` routine. The
@@ -2942,6 +3087,10 @@ pub fn fold_nonnull(f: &mut Func) -> bool {
 /// fold_nonnull; `w32`: pointers are 32-bit (wasm32), so 32-bit unsigned address arithmetic
 /// (the pointer's width) keeps a non-null base non-null as 64-bit arithmetic does.
 pub fn fold_nonnull_for(f: &mut Func, w32: bool) -> bool {
+    // (only a compare with zero folds)
+    if !any_inst(f, |i| matches!(i, Inst::ICmpI(Cond::Eq | Cond::Ne, _, _, _, 0))) {
+        return false;
+    }
     let nv = f.vregs.len();
     // optimistic: every vreg some definition could make non-null starts as such; a definition
     // that is not removes it, to a fixpoint
@@ -2957,20 +3106,27 @@ pub fn fold_nonnull_for(f: &mut Func, w32: bool) -> bool {
             nn[p.0 as usize] = false;
         }
     }
-    let mut any_cmp = false;
     for b in &f.blocks {
         for i in &b.insts {
-            for_defs(i, |d| ndef[d.0 as usize] += 1);
-            if let Inst::ICmpI(Cond::Eq | Cond::Ne, _, _, _, 0) = i {
-                any_cmp = true;
-            }
+            // a definition of any other kind, or without lowering's mark, is never non-null
+            let can = match i {
+                Inst::SlotAddr(..) | Inst::Addr(..) | Inst::FnAddr(..) | Inst::Mov(..) | Inst::Sel(..) => true,
+                Inst::Load(Mem::Int(8 | 4, _), d, ..) | Inst::LoadX(Mem::Int(8 | 4, _), d, ..) => marked[d.0 as usize],
+                Inst::IBinI(IOp::Add | IOp::Sub, _, d, ..) | Inst::IBin(IOp::Add | IOp::Sub, _, d, ..) => marked[d.0 as usize],
+                _ => false,
+            };
+            for_defs(i, |d| {
+                ndef[d.0 as usize] += 1;
+                nn[d.0 as usize] &= can;
+            });
         }
-    }
-    if !any_cmp {
-        return false;
     }
     for v in 0..nv {
         nn[v] &= ndef[v] > 0;
+    }
+    // (the fixed point only clears: with no compared value still standing, nothing folds)
+    if !any_inst(f, |i| matches!(*i, Inst::ICmpI(Cond::Eq | Cond::Ne, _, _, x, 0) if nn[x.0 as usize])) {
+        return false;
     }
     let mut changed = true;
     while changed {
@@ -3067,6 +3223,9 @@ pub fn sink_to_successor(f: &mut Func) -> bool {
     for bi in 0..nb {
         // Do not move work into an unwind pad or across an invoke's final call.
         if !matches!(f.blocks[bi].term, Term::Branch(..) | Term::Jump(..)) {
+            continue;
+        }
+        if !f.blocks[bi].term.succs().any(|s| target(bi, s as usize)) {
             continue;
         }
         let b = &f.blocks[bi];
@@ -3816,12 +3975,14 @@ pub fn dce(f: &mut Func) -> bool {
     let mut def_at: Vec<(u32, u32)> = vec![(u32::MAX, 0); nv];
     let mut uses = Vec::new();
     let mut total = 0usize;
+    let mut self_move = false;
     for (bi, b) in f.blocks.iter().enumerate() {
         if !reach[bi] {
             continue;
         }
         total += b.insts.len();
         for (k, i) in b.insts.iter().enumerate() {
+            self_move |= matches!(i, Inst::Mov(d, s) if d == s);
             for_uses(i, |u| cnt[u.0 as usize] += 1);
             for_defs(i, |d| {
                 let e = &mut def_at[d.0 as usize];
@@ -3833,7 +3994,9 @@ pub fn dce(f: &mut Func) -> bool {
             cnt[u.0 as usize] += 1;
         }
     }
-    if total == 0 {
+    // (a dead instruction is a self-move or one whose results are all unused: without either,
+    // as in most calls after the first, there is none)
+    if total == 0 || !self_move && def_at.iter().zip(&cnt).all(|(d, &c)| d.0 == u32::MAX || c != 0) {
         return false;
     }
     // an instruction is dead when it is a self-move or pure with every result unused; its
@@ -5405,6 +5568,8 @@ pub fn sink_consts(f: &mut Func) {
             nuse[u.0 as usize] += 1;
         }
     }
+    // whether a constant or a slot address moved: the counts above no longer hold
+    let mut moved = false;
     // constants used only on a cold path (a panic: a block ending in Unreachable, or the
     // invoke of a panic call in a function with cleanups) move there
     let nb = f.blocks.len();
@@ -5446,6 +5611,7 @@ pub fn sink_consts(f: &mut Func) {
             };
             let ub = use_block[d.0 as usize];
             if ub < nb as u32 && ub != bi as u32 && cold[ub as usize] {
+                moved = true;
                 let i = f.blocks[bi].insts.remove(k);
                 let p = f.blocks[bi].pos.remove(k);
                 f.blocks[ub as usize].insts.insert(0, i);
@@ -5509,6 +5675,7 @@ pub fn sink_consts(f: &mut Func) {
             if blocks.len() > 8 || blocks.iter().any(|&ub| holds[ub as usize]) {
                 continue;
             }
+            moved = true;
             let i = f.blocks[bi].insts.remove(j);
             let p = f.blocks[bi].pos.remove(j);
             for ub in blocks {
@@ -5541,6 +5708,7 @@ pub fn sink_consts(f: &mut Func) {
         }
     }
     if any_slot {
+        moved = true;
         // per block: the slot-address vregs it uses that are defined elsewhere
         let mut def_block = vec![u32::MAX; nv];
         for (bi, b) in f.blocks.iter().enumerate() {
@@ -5632,20 +5800,22 @@ pub fn sink_consts(f: &mut Func) {
             }
         }
     }
-    let nv = f.vregs.len();
-    let mut nuse = vec![0u32; nv];
-    let mut ndef = vec![0u32; nv];
-    for p in &f.params {
-        ndef[p.0 as usize] += 1;
-    }
-    for b in &f.blocks {
-        for i in &b.insts {
-            for_uses(i, |u| nuse[u.0 as usize] += 1);
-            for_defs(i, |d| ndef[d.0 as usize] += 1);
+    if moved {
+        let nv = f.vregs.len();
+        nuse = vec![0u32; nv];
+        ndef = vec![0u32; nv];
+        for p in &f.params {
+            ndef[p.0 as usize] += 1;
         }
-        term_uses(&b.term, &mut uses);
-        for u in &uses {
-            nuse[u.0 as usize] += 1;
+        for b in &f.blocks {
+            for i in &b.insts {
+                for_uses(i, |u| nuse[u.0 as usize] += 1);
+                for_defs(i, |d| ndef[d.0 as usize] += 1);
+            }
+            term_uses(&b.term, &mut uses);
+            for u in &uses {
+                nuse[u.0 as usize] += 1;
+            }
         }
     }
     for b in &mut f.blocks {
@@ -5662,9 +5832,9 @@ pub fn sink_consts(f: &mut Func) {
         let mut out_pos: Vec<u64> = Vec::with_capacity(n);
         // constants waiting for their use: (vreg, inst, pos)
         let mut held: Vec<(u32, Inst, u64)> = Vec::new();
-        for k in 0..n {
-            let i = b.insts[k].clone();
-            let p = b.pos[k];
+        let mut old_pos = std::mem::take(&mut b.pos).into_iter();
+        for i in std::mem::take(&mut b.insts) {
+            let p = old_pos.next().unwrap();
             if movable(&i) {
                 let d = match &i {
                     Inst::Fconst(d, _, _) | Inst::Iconst(d, _) | Inst::Addr(d, _) | Inst::SlotAddr(d, _) => d.0,
@@ -5893,7 +6063,15 @@ pub fn local_copy_prop(f: &mut Func) -> bool {
     for b in &mut f.blocks {
         map.clear();
         for k in 0..b.insts.len() {
+            let mut copied = false;
             if !map.is_empty() {
+                for_uses(&b.insts[k], |u| copied |= map.iter().any(|(a, _)| *a == u));
+                // (`rename` also maps the second operand a one-operand vector op ignores)
+                if let Inst::VX(_, _, _, y) = b.insts[k] {
+                    copied |= map.iter().any(|(a, _)| *a == y);
+                }
+            }
+            if copied {
                 let look = |v: VReg| -> VReg {
                     for (a, s) in map.iter() {
                         if *a == v {
@@ -8373,9 +8551,12 @@ fn sroa_late_zeros(f: &mut Func, zeros: &[Inst]) {
     let mut written_in = vec![0u64; nb * nw];
     let mut queued = vec![true; nb];
     let mut work: Vec<usize> = (0..nb).rev().collect();
+    let mut out = vec![0u64; nw];
     while let Some(bi) = work.pop() {
         queued[bi] = false;
-        let out: Vec<u64> = (0..nw).map(|w| written_in[bi * nw + w] | gen[bi * nw + w]).collect();
+        for (w, o) in out.iter_mut().enumerate() {
+            *o = written_in[bi * nw + w] | gen[bi * nw + w];
+        }
         for t in f.blocks[bi].term.succs() {
             let t = t as usize;
             let mut grew = false;
@@ -8404,6 +8585,17 @@ fn sroa_late_zeros(f: &mut Func, zeros: &[Inst]) {
             each_cell(i, false, &mut |_| reads = true);
         }
         if !reads && term_cells(&f.blocks[bi].term).is_empty() {
+            continue;
+        }
+        cur.copy_from_slice(&written_in[bi * nw..(bi + 1) * nw]);
+        // every read already follows a write on some path: the block stays as it is
+        let mut unwritten = false;
+        for i in &f.blocks[bi].insts {
+            each_cell(i, false, &mut |k| unwritten |= !has(&cur, k));
+            each_cell(i, true, &mut |k| bit(&mut cur, k));
+        }
+        unwritten |= term_cells(&f.blocks[bi].term).iter().any(|&k| !has(&cur, k));
+        if !unwritten && f.blocks[bi].pos.len() == f.blocks[bi].insts.len() {
             continue;
         }
         cur.copy_from_slice(&written_in[bi * nw..(bi + 1) * nw]);
@@ -9373,6 +9565,11 @@ pub fn addr_modes(f: &mut Func) {
     unify_slot_addrs(f);
     fold_shift_masks(f);
     expand_small_copies(f);
+    // an access folds only a base that a 64-bit add of its own block defines
+    let adds = |b: &Block| b.insts.iter().any(|i| matches!(i, Inst::IBin(IOp::Add, it, ..) if it.bits == 64)) && b.insts.iter().any(|i| matches!(i, Inst::Load(..) | Inst::Store(..) | Inst::VLoad(..) | Inst::VStore(..)));
+    if !f.blocks.iter().any(adds) {
+        return;
+    }
     let nv = f.vregs.len();
     let mut uses = Vec::new();
     let mut defs = Vec::new();
@@ -9395,14 +9592,15 @@ pub fn addr_modes(f: &mut Func) {
             nuse[u.0 as usize] += 1;
         }
     }
-    for b in &mut f.blocks {
-        // (only a block's accesses take its address arithmetic)
-        if !b.insts.iter().any(|i| matches!(i, Inst::Load(..) | Inst::Store(..) | Inst::VLoad(..) | Inst::VStore(..))) {
+    // index of the defining inst in this block for single-def vregs (an entry of an earlier
+    // block does not count: `stamp` is the block's number from 1)
+    let mut def_in: Vec<(u32, u32)> = vec![(0, 0); nv];
+    for (bn, b) in f.blocks.iter_mut().enumerate() {
+        if !adds(b) {
             continue;
         }
+        let stamp = bn as u32 + 1;
         let n = b.insts.len();
-        // index of the defining inst in this block for single-def vregs
-        let mut def_at: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
         let mut dead = vec![false; n];
         // x64: uses of a vreg as an access's base in this block; an address every use of which is
         // such an access folds into each of them (SIB with any scale and displacement is free),
@@ -9428,7 +9626,7 @@ pub fn addr_modes(f: &mut Func) {
                 i => {
                     for_defs(i, |d| {
                         if ndef[d.0 as usize] == 1 {
-                            def_at.insert(d.0, k);
+                            def_in[d.0 as usize] = (stamp, k as u32);
                         }
                     });
                     continue;
@@ -9437,8 +9635,9 @@ pub fn addr_modes(f: &mut Func) {
             // arm64: an address read by several accesses (a load and a store of one element) is
             // folded into each one that needs no displacement ([x, x{, lsl #size}] is free); the
             // add stays for the others and goes with its last use
-            let ai = match def_at.get(&base.0) {
-                Some(&ai) if (nuse[base.0 as usize] == 1 || cfg!(target_arch = "aarch64") || blk_base.contains_key(&base.0)) && !dead[ai] => ai,
+            let def_at = |v: VReg| def_in.get(v.0 as usize).filter(|e| e.0 == stamp).map(|e| e.1 as usize);
+            let ai = match def_at(base) {
+                Some(ai) if (nuse[base.0 as usize] == 1 || cfg!(target_arch = "aarch64") || blk_base.contains_key(&base.0)) && !dead[ai] => ai,
                 _ => continue,
             };
             let shared_add = nuse[base.0 as usize] > 1;
@@ -9462,7 +9661,7 @@ pub fn addr_modes(f: &mut Func) {
             };
             let mut found: Option<(VReg, VReg, u8, Option<usize>)> = None;
             for (pp, qq) in [(p, q), (q, p)] {
-                if let Some(&si) = def_at.get(&qq.0) {
+                if let Some(si) = def_at(qq) {
                     if let Inst::IBinI(IOp::Shl, it, _, idx, sh) = b.insts[si] {
                         let shared_ok = cfg!(target_arch = "aarch64") && sh == natural;
                         if (nuse[qq.0 as usize] == 1 || shared_ok) && !dead[si] {
@@ -9492,7 +9691,7 @@ pub fn addr_modes(f: &mut Func) {
             if shared_add && cfg!(target_arch = "aarch64") && (off != 0 || !(sh == 0 || sh as i64 == natural)) {
                 continue;
             }
-            if let Some(&ii) = def_at.get(&idx.0).filter(|_| !shift_stays) {
+            if let Some(ii) = def_at(idx).filter(|_| !shift_stays) {
                 // x64: the displacement is free in every form, so an index used elsewhere too is
                 // still replaced by its operand here (`a[j - 1]` reads [b + j*4 - 4]; the subtract
                 // stays for its other uses and can then sink to them); arm64 keeps the
@@ -9805,13 +10004,26 @@ pub fn slot_scan(f: &Func) -> SlotScan {
 pub fn slot_scan_inner(f: &Func, terminal_calls: bool) -> SlotScan {
     let ns = f.slots.len();
     let nv = f.vregs.len();
+    // no instruction takes a slot's address: nothing points into a slot
+    if ns == 0 || !any_inst(f, |i| matches!(i, Inst::SlotAddr(..))) {
+        return SlotScan { vs: vec![(u32::MAX, 0); nv], esc: vec![false; ns], writes: vec![0; ns], reads: vec![0; ns], rd_end: vec![0; ns], whole: vec![None; ns], ret_call: vec![None; ns], call_args: vec![Vec::new(); ns], esc_other: vec![false; ns] };
+    }
     let mut ndef = vec![0u32; nv];
     for p in &f.params {
         ndef[p.0 as usize] += 1;
     }
+    // the slot addresses, and the copies and constant additions, in code order
+    let mut addrs: Vec<(VReg, u32)> = Vec::new();
+    let mut steps: Vec<(VReg, VReg, i64)> = Vec::new();
     for b in &f.blocks {
         for i in &b.insts {
             for_defs(i, |d| ndef[d.0 as usize] += 1);
+            match *i {
+                Inst::SlotAddr(d, s) => addrs.push((d, s)),
+                Inst::Mov(d, s) => steps.push((d, s, 0)),
+                Inst::IBinI(IOp::Add, _, d, s, k) => steps.push((d, s, k)),
+                _ => {}
+            }
         }
     }
     // vreg -> (slot, Some(offset) when known); slot addresses and adds/moves of them
@@ -9819,28 +10031,13 @@ pub fn slot_scan_inner(f: &Func, terminal_calls: bool) -> SlotScan {
     let mut vs: Vec<(u32, i64)> = vec![(NONE, 0); nv];
     // a slot address in a vreg defined more than once is not followed: the slot escapes
     let mut multi = vec![false; ns];
-    for b in &f.blocks {
-        for i in &b.insts {
-            if let Inst::SlotAddr(d, s) = i {
-                if ndef[d.0 as usize] == 1 {
-                    vs[d.0 as usize] = (*s, 0);
-                } else {
-                    multi[*s as usize] = true;
-                }
-            }
+    for (d, s) in addrs {
+        if ndef[d.0 as usize] == 1 {
+            vs[d.0 as usize] = (s, 0);
+        } else {
+            multi[s as usize] = true;
         }
     }
-    // the copies and constant additions, in code order
-    let steps: Vec<(VReg, VReg, i64)> = f
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .filter_map(|i| match *i {
-            Inst::Mov(d, s) => Some((d, s, 0)),
-            Inst::IBinI(IOp::Add, _, d, s, k) => Some((d, s, k)),
-            _ => None,
-        })
-        .collect();
     let mut grew = true;
     while grew {
         grew = false;
@@ -9868,6 +10065,12 @@ pub fn slot_scan_inner(f: &Func, terminal_calls: bool) -> SlotScan {
     let mut tu = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
         for (ii, i) in b.insts.iter().enumerate() {
+            // reads: per slot, the instructions loading or copying from it
+            if let Inst::Load(_, _, base, _) | Inst::VLoad(_, base, _) | Inst::LoadX(_, _, base, ..) | Inst::VLoadX(_, base, ..) | Inst::Copy(_, base, _) = i {
+                if sl(*base) != NONE {
+                    reads[sl(*base) as usize] += 1;
+                }
+            }
             match i {
                 Inst::Load(m, _, base, off) => {
                     if sl(*base) != NONE {
@@ -9970,18 +10173,6 @@ pub fn slot_scan_inner(f: &Func, terminal_calls: bool) -> SlotScan {
             if sl(*v) != NONE {
                 esc[sl(*v) as usize] = true;
                 ret_call[sl(*v) as usize] = Some(BAD_CALL);
-            }
-        }
-    }
-    for b in &f.blocks {
-        for i in &b.insts {
-            match i {
-                Inst::Load(_, _, base, _) | Inst::VLoad(_, base, _) | Inst::LoadX(_, _, base, ..) | Inst::VLoadX(_, base, ..) | Inst::Copy(_, base, _) => {
-                    if sl(*base) != NONE {
-                        reads[sl(*base) as usize] += 1;
-                    }
-                }
-                _ => {}
             }
         }
     }
