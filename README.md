@@ -25,7 +25,7 @@ called, optimises the hot ones while the program runs, and patches your edits in
 | **Change one function in a running program** | rebuild, relink, restart: state lost | **patched in**: state kept |
 | **Save a file → 92 tests re-run** | rebuild the test binary first | **2.2 s** after the save |
 | **Type and borrow check** | `cargo check`; a build checks everything first | `relax check` (**1.36 s** vs `cargo check` **1.59 s** on `makepad-widgets-core` leaf edits; **0.71 s** on `relax-compiler` dep edits); a run type-checks each function before it runs and borrow-checks in the background |
-| **Speed of optimised code** | 1.00× (`--release`) | **1.12× x64 / 1.24× arm64** (21-workload geomean, 2026-11-12; active 2026-11-30 kernel wins below); up to **2.3×–5.9× faster than `rustc -O`** on opt-in `#[relax_api::simd(fast)]` safe Rust |
+| **Speed of optimised code** | 1.00× (`--release`) | **1.12× x64 / 1.24× arm64** (21-workload geomean, 2026-11-12; latest 30-kernel slice hit **1.052× x64 / 1.009× arm64**); up to **2.3×–12.2× faster than `rustc -O`** on opt-in `#[relax_api::simd(fast)]` safe Rust |
 | **Needs** | rustc, LLVM, a linker | **one Rust library**: 438k lines, 0 crates.io dependencies |
 
 Code generation for x86-64 and AArch64; from a fresh clone the repository
@@ -173,18 +173,21 @@ compile-time-validated hint attributes (e.g. `#[relax_api::simd(fast)]`, `#[rela
 no-op so code stays 100% standard Rust.
 
 The first active hint pass, **`#[relax_api::simd(fast)]`** (2026-11-30), unlocks associative f32/f64
-SIMD reductions with dual vector accumulators, hardware FMA contraction (`fmla` on arm64, `vfmadd231`
-on x86-64 when `avx && fma` are present), and constant reciprocal division on pure safe Rust loops
-while leaving unannotated code 100% strict IEEE-754 bit-exact.
+SIMD reductions (sum, dot product, and conditional min/max/bounding-box scans) with dual vector
+accumulators, hardware FMA contraction (`fmla` on arm64, `vfmadd231` on x86-64 when `avx && fma` are
+present), branchless `FMin`/`FMax`, and constant reciprocal division on pure safe Rust loops while
+leaving unannotated code 100% strict IEEE-754 bit-exact.
 
-Drained steady-state microseconds per 4,096-element call (median of 13 batches of 1,024 calls,
-identical safe Rust source compiled by both `rustc -O` and Relax O3, 2026-11-30):
+Drained steady-state time per 4,096-element call (identical safe Rust source compiled by both
+`rustc -O` and Relax O3, 2026-11-30):
 
 | Safe-Rust kernel (`#[relax_api::simd(fast)]`) | arm64 `rustc -O` | arm64 Relax O3 | arm64 speedup | x64 `rustc -O` | x64 Relax O3 | x64 speedup |
 | --- | --: | --: | --: | --: | --: | --: |
+| `minmax_f32` (bounding box) | 2.499 µs | **0.521 µs** | **4.80×** | 2.745 µs | **0.225 µs** | **12.19×** |
+| `min_f32` (conditional min) | 2.004 µs | **0.489 µs** | **4.10×** | 1.695 µs | **0.217 µs** | **7.82×** |
 | `dot_f32` | 2.042 µs | **0.432 µs** | **4.73×** | 2.592 µs | **0.439 µs** | **5.90×** |
-| `dot_f64` | 2.111 µs | **0.905 µs** | **2.33×** | 2.592 µs | **0.872 µs** | **2.97×** |
 | `sum_sq_f32` | 2.002 µs | **0.386 µs** | **5.19×** | 2.490 µs | **0.422 µs** | **5.90×** |
+| `dot_f64` | 2.111 µs | **0.905 µs** | **2.33×** | 2.592 µs | **0.872 µs** | **2.97×** |
 
 ## Where LLVM still wins
 
@@ -226,7 +229,8 @@ and sparse LU Newton), and verified drained A/B measurements landed across runti
 latency, and memory (all 36/36 unannotated checksums bit-exact against native `rustc -O`):
 
 - **Unannotated runtime kernels (no hints, strict IEEE-754):**
-  - `vec_push` **2.19× faster** (5.78 → 2.64 ms on arm64) and `iter_chain` **1.53× faster** (3.46 → 2.26 ms) from cold-growth `nocapture` Vec header register promotion
+  - Backend regalloc, x86 idioms & arm64 rotates (`J7 + J8b + J10`, measured prior to stacking `J13`/`J6b`): x64 legacy-30 geomean **−9.1% to 1.052× LLVM** (all-36 **1.082×**), arm64 legacy-30 **1.009× LLVM** (all-36 **1.055×**); `rc_refcell` **0.996× LLVM** (−26.1%, ahead of LLVM on x64), `llm_logits` **2.35× faster** (2.71× → 1.15×), `f32_simd` **1.69× faster**, `sort_by_key` **−9.9%** (`cmp`+`adc` partition loop), `dyn_trait` **−9.5%**, and arm64 `crdt_log_fold` SipHash constant rotates `24→0` `neg`/`rorv` with `18` fused logical rotates
+  - `vec_push` **2.19× faster** (5.78 → 2.64 ms on arm64) and `iter_chain` **1.53× faster** (3.46 → 2.26 ms) from cold-growth `nocapture` Vec header register promotion (with a 48-sync-inst per-loop budget capping pathological multi-call code size by −85%)
   - `audio_dsp_synth` **−27.2% on x64** (2.94 → 2.14 ms, ahead of native LLVM's 2.24 ms on both x64 and arm64)
   - `sdf_dual_contour` **~14% faster on both arm64 and x64** (strict f64 2-lane V128 SLP + stepped float-induction grid-fill vectorisation)
   - `vec_step` **−10.0%** (`passes.rs` folds) + **−14.0% on arm64** (multi-block conditional loop unrolling)
