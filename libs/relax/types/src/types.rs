@@ -69,6 +69,7 @@ pub struct TyId(pub u32);
 
 /// Interned lifetime; zero is the erased region in every Types interner.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(transparent)]
 pub struct RegionId(pub u32);
 
 impl RegionId {
@@ -116,15 +117,16 @@ impl RegionArgsId {
     pub const EMPTY: Self = Self(0);
 }
 
-/// The region interner: kinds and argument lists in append-only arenas whose published entries
-/// are read without a lock, found through the types' open-addressing index (slot: the hash's
-/// high half over the id), which lookups read without a lock either. Interning a new entry
-/// takes its index's lock, so ids stay dense. A single Mutex over all of it was the top contended
-/// lock of a parallel `makepad check` (20% of an app's cycles spinning on it), and sharded
-/// RwLocks after it still bounced their reader counts between the check's cores.
+/// The region interner: kinds in an append-only arena whose published entries are read without a
+/// lock, argument lists in the types' list arena (`Lists`: one flat arena, no allocation each),
+/// named here by id in their `RegionArgsId` order; both found through the types' open-addressing
+/// index (slot: the hash's high half over the id), which lookups read without a lock either.
+/// Interning a new entry takes its index's lock, so ids stay dense. A single Mutex over all of it
+/// was the top contended lock of a parallel `makepad check` (20% of an app's cycles spinning on
+/// it), and sharded RwLocks after it still bounced their reader counts between the check's cores.
 pub(crate) struct Regions {
     pub(crate) kinds: crate::conc::AppendVec<RegionKind>,
-    pub(crate) args: crate::conc::AppendVec<std::sync::Arc<[RegionId]>>,
+    pub(crate) args: crate::conc::AppendVec<List<RegionId>>,
     ids: index::Index<u64>,
     arg_ids: index::Index<u64>,
     /// held while a restored image's entries are indexed
@@ -141,7 +143,7 @@ impl Default for Regions {
 }
 impl Regions {
     /// A restored image's entries (ids follow their order); the maps are built on first use.
-    pub(crate) fn restored(kinds: Vec<RegionKind>, args: Vec<std::sync::Arc<[RegionId]>>) -> Self {
+    pub(crate) fn restored(kinds: Vec<RegionKind>, args: Vec<List<RegionId>>) -> Self {
         let r = Regions::default();
         for k in kinds { r.kinds.push(k); }
         for a in args { r.args.push(a); }
@@ -153,9 +155,11 @@ impl Regions {
     /// not built yet: the first use builds them with these).
     pub(crate) fn top_up_from(&self, live: &Regions) {
         for i in self.kinds.len()..live.kinds.len() { self.kinds.push(live.kinds[i]); }
-        for i in self.args.len()..live.args.len() { self.args.push(std::sync::Arc::from(&live.args[i][..])); }
+        // (the lists they name are topped up at the same ids: Lists::top_up_from)
+        for i in self.args.len()..live.args.len() { self.args.push(live.args[i]); }
     }
-    fn index(&self) {
+    /// `lists`: the arena the argument lists are in.
+    fn index(&self, lists: &list::Lists) {
         use std::sync::atomic::Ordering;
         if !self.unindexed.load(Ordering::Acquire) { return; }
         let _g = self.intern.lock().unwrap_or_else(|e| e.into_inner());
@@ -166,7 +170,7 @@ impl Regions {
         }
         {
             let mut g = self.arg_ids.lock();
-            for (i, a) in self.args.iter().enumerate() { self.claim_args(&mut g, region_hash(&**a), i as u32 + 1); }
+            for (i, a) in self.args.iter().enumerate() { self.claim_args(&mut g, region_hash(lists.regions(*a)), i as u32 + 1); }
         }
         self.unindexed.store(false, Ordering::Release);
     }
@@ -176,8 +180,8 @@ impl Regions {
         Some(RegionId(s as u32))
     }
     #[inline]
-    fn find_args(&self, h: u32, a: &[RegionId]) -> Option<RegionArgsId> {
-        let s = self.arg_ids.find(h, |s| (s >> 32) as u32 == h && *self.args[s as u32 as usize - 1] == *a)?;
+    fn find_args(&self, lists: &list::Lists, h: u32, a: &[RegionId]) -> Option<RegionArgsId> {
+        let s = self.arg_ids.find(h, |s| (s >> 32) as u32 == h && lists.regions(self.args[s as u32 as usize - 1]) == a)?;
         Some(RegionArgsId(s as u32))
     }
     fn claim_kind(&self, g: &mut index::Claims<u64>, h: u32, id: u32) {
@@ -677,7 +681,8 @@ impl Types {
             }
         }
         let r = &self.regions;
-        let rb = r.kinds.len() * std::mem::size_of::<RegionKind>() + r.ids.bytes() + r.args.len() * 16 + r.args.iter().map(|a| a.len() * 4 + 16).sum::<usize>() + r.arg_ids.bytes();
+        // (the argument lists' words are the list arena's)
+        let rb = r.kinds.len() * std::mem::size_of::<RegionKind>() + r.ids.bytes() + r.args.len() * std::mem::size_of::<List<RegionId>>() + r.arg_ids.bytes();
         out.push((format!("regions ({} kinds, {} arg lists)", r.kinds.len(), r.args.len()), rb as u64));
         // exact bytes in the labels (the report prints MB)
         out.into_iter().map(|(k, v)| (format!("{} [{} B]", k, v), v)).collect()
@@ -809,7 +814,10 @@ impl Types {
 
     /// An already interned type.
     pub fn lookup(&self, k: &TyKind) -> Option<TyId> {
-        self.find(Self::hash_of(k), k)
+        let h = Self::hash_of(k);
+        // (a miss may be a replaced table's, its pages given back: the current one answers under
+        // the lock)
+        self.find(h, k).or_else(|| { let _g = self.index.lock(); self.find(h, k) })
     }
 
     #[inline(always)]
@@ -1121,7 +1129,7 @@ impl Types {
 
     fn intern_region_kind(&self, kind: RegionKind) -> RegionId {
         let r = &self.regions;
-        r.index();
+        r.index(&self.lists);
         let h = region_hash(&kind);
         if let Some(id) = r.find_kind(h, &kind) { return id; }
         let mut g = r.ids.lock();
@@ -1140,20 +1148,20 @@ impl Types {
     pub fn intern_region_args(&self, args: &[RegionId]) -> RegionArgsId {
         if args.is_empty() { return RegionArgsId::EMPTY; }
         let r = &self.regions;
-        r.index();
+        r.index(&self.lists);
         let h = region_hash(args);
-        if let Some(id) = r.find_args(h, args) { return id; }
+        if let Some(id) = r.find_args(&self.lists, h, args) { return id; }
         let mut g = r.arg_ids.lock();
-        if let Some(id) = r.find_args(h, args) { return id; }
-        let id = RegionArgsId(r.args.push(args.into()) as u32 + 1);
+        if let Some(id) = r.find_args(&self.lists, h, args) { return id; }
+        let id = RegionArgsId(r.args.push(self.mk_list(args)) as u32 + 1);
         r.claim_args(&mut g, h, id.0);
         id
     }
 
     #[inline]
-    pub fn region_args(&self, id: RegionArgsId) -> std::sync::Arc<[RegionId]> {
-        if id == RegionArgsId::EMPTY { return std::sync::Arc::from([]); }
-        self.regions.args[id.0 as usize - 1].clone()
+    pub fn region_args(&self, id: RegionArgsId) -> &[RegionId] {
+        if id == RegionArgsId::EMPTY { return &[]; }
+        self.list(self.regions.args[id.0 as usize - 1])
     }
 
     /// rustc_middle/ty/erase_regions.rs: free regions are erased; bound regions

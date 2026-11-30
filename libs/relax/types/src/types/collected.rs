@@ -64,7 +64,8 @@ impl Codec for RegionId {
 impl Codec for RegionArgsId {
     fn put(&self, w: &mut Vec<u8>) {
         let types = SEMANTIC.try_with(|s| s.borrow().as_ref().map(|s| s.types)).ok().flatten();
-        if let Some(types) = types { unsafe { &*types }.region_args(*self).put(w); } else { self.0.put(w); }
+        // (a list's semantic form: its length, then each region's kind)
+        if let Some(types) = types { let args = unsafe { &*types }.region_args(*self); args.len().put(w); for r in args { r.put(w); } } else { self.0.put(w); }
     }
     fn get(r: &mut Decode<'_>) -> Option<Self> { Some(Self(u32::get(r)?)) }
 }
@@ -225,16 +226,13 @@ impl Types {
     /// collected_writer, asking `stop` every arena chunk of rows and through the intern tables
     /// (None: it said yes)
     pub fn collected_writer_with(&self, stop: &dyn Fn() -> bool) -> Option<crate::image::Writer<'_>> {
-        let (n, table) = {
-            let _g = self.index.lock();
-            (self.len(), self.index.table())
-        };
+        let (n, table) = self.index.pin(|| self.len());
         let mut meta = Vec::new();
         self.ptr_bytes.put(&mut meta);
         // the region lists before the regions: a list names regions interned before it, so the
         // regions taken after hold every one it names (taken the other way, a list another thread
         // interned in between named a region past the image's, and the restore refused it)
-        let args: Vec<std::sync::Arc<[RegionId]>> = self.regions.args.iter().cloned().collect();
+        let args: Vec<u32> = self.regions.args.iter().map(|l| l.raw()).collect();
         let kinds: Vec<RegionKind> = self.regions.kinds.iter().copied().collect();
         kinds.put(&mut meta); args.put(&mut meta);
         self.consts.put(&mut meta);
@@ -318,10 +316,12 @@ impl Types {
         let ptr_bytes = u32::get(&mut r)?;
         if !matches!(ptr_bytes, 4 | 8) { return None; }
         let region_kinds: Vec<RegionKind> = Codec::get(&mut r)?;
-        let args: Vec<std::sync::Arc<[RegionId]>> = Codec::get(&mut r)?;
+        let args: Vec<u32> = Codec::get(&mut r)?;
+        let lists = list::Lists::restored(words, list_slots)?;
         // Zero is the implicit erased/empty value, not an element of either arena.
-        if region_kinds.contains(&RegionKind::ReErased) || args.iter().any(|a| a.is_empty())
-            || args.iter().flat_map(|a| a.iter()).any(|id| id.0 as usize > region_kinds.len()) { return None; }
+        if region_kinds.contains(&RegionKind::ReErased)
+            || args.iter().any(|&a| !lists.mapped_holds(a) || lists.regions(List::from_raw(a)).iter().any(|id| id.0 as usize > region_kinds.len())) { return None; }
+        let args = args.into_iter().map(List::from_raw).collect();
         let mut t = Types::new();
         t.ptr_bytes = ptr_bytes;
         if n < t.len() { return None; }
@@ -336,7 +336,7 @@ impl Types {
         }
         if !r.bytes.is_empty() { return None; }
         t.index = index::Index::restored(slots, |s| s & ID_MASK != 0 && (s & ID_MASK) as usize <= n)?;
-        t.lists = list::Lists::restored(words, list_slots)?;
+        t.lists = lists;
         // Retire new()'s primitive arena. Mapped IDs need no Entry allocations;
         // subsequent interning starts after the image and retains the same append-only IDs.
         let first = *t.chunks[0].get_mut();
@@ -460,7 +460,16 @@ mod tests {
         let r = tys.intern_region(RegionKind::ReStatic);
         let base = tys.intern(TyKind::Ref(false, tys.u8_, r));
         let early: Vec<TyId> = (0..3_000u64).map(|i| tys.mk_array(base, tys.const_usize(i))).collect();
+        // region lists (flat in the list arena, short and long): some in the image, some after it
+        let lists = |from: u32| -> Vec<(RegionArgsId, Vec<RegionId>)> {
+            (from..from + 300).map(|i| {
+                let v: Vec<RegionId> = (0..1 + i % 11).map(|k| if k % 2 == 0 { r } else { tys.intern_region(RegionKind::ReEarlyParam(i + k)) }).collect();
+                (tys.intern_region_args(&v), v)
+            }).collect()
+        };
+        let early_lists = lists(0);
         let image = tys.collected_image().unwrap();
+        let late_lists = lists(1_000);
         let late: Vec<TyId> = (3_000..9_000u64).map(|i| {
             let a = tys.mk_array(base, tys.const_usize(i));
             tys.intern(TyKind::Tuple(tys.mk_list(&[a, base])))
@@ -477,6 +486,11 @@ mod tests {
             assert_eq!(restored.intern(*tys.kind(t)), t);
         }
         assert_eq!(restored.region_args(late_region), tys.region_args(late_region));
+        for (id, v) in early_lists.iter().chain(&late_lists) {
+            assert_eq!(restored.region_args(*id), &v[..], "the list at its id");
+            assert_eq!(restored.intern_region_args(v), *id, "interned again under its id");
+        }
+        assert_eq!(restored.region_counts(), tys.region_counts(), "no list interned twice");
         assert_eq!(restored.const_usize(8_999), tys.const_usize(8_999));
         let last = *late.last().unwrap();
         let TyKind::Tuple(l) = *tys.kind(last) else { panic!() };
@@ -495,7 +509,11 @@ mod tests {
         let tys = Types::new();
         let id_of = |i: u32| {
             let r = tys.intern_region(RegionKind::ReEarlyParam(i));
-            let _ = tys.intern_region_args(&[r, tys.intern_region(RegionKind::ReStatic)]);
+            let s = tys.intern_region(RegionKind::ReStatic);
+            let args = tys.intern_region_args(&[r, s]);
+            // (read back at once, as the other threads grow the arena and its table)
+            assert_eq!(tys.region_args(args), [r, s]);
+            assert_eq!(tys.intern_region_args(&[r, s]), args);
             tys.intern(TyKind::Tuple(tys.mk_list(&[tys.intern(TyKind::Infer(i)), tys.u8_])))
         };
         let image = std::thread::scope(|s| {

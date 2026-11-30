@@ -5,7 +5,10 @@
 //! types take a table of a few MB, a check of a large app's dependencies (~10^7 types) a
 //! proportionally larger one. A replaced table stays allocated until the interner is dropped or
 //! mutably borrowed, since a lookup may still be probing it; every replaced table together is
-//! smaller than the current one.
+//! smaller than the current one. A large one's pages go back to the OS as it is replaced
+//! (`discard`): a probe still in it reads each slot as it was or as empty, and whoever misses
+//! asks again under the lock, where the current table answers. A snapshot read off the lock
+//! pins its table (`pin`): nothing is given back while one is held.
 use relax_session::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
@@ -76,16 +79,92 @@ impl<S: Slot> Table<S> {
         Some(out)
     }
 
+    /// The whole pages inside the slots of a table large enough to give back.
+    fn whole_pages(&self) -> Option<(*mut u8, usize)> {
+        let bytes = std::mem::size_of_val(&*self.slots);
+        if bytes < DISCARD_MIN { return None; }
+        let start = self.slots.as_ptr() as usize;
+        let (lo, hi) = (start.next_multiple_of(pages::ALIGN), (start + bytes) & !(pages::ALIGN - 1));
+        // (the slots are atomics: shared references may write them)
+        (hi > lo).then(|| (lo as *mut u8, hi - lo))
+    }
+
     /// The filled slots.
     pub(crate) fn filled(&self) -> impl Iterator<Item = S> + '_ {
         self.slots.iter().map(|a| S::load(a)).filter(|&s| s != S::EMPTY)
     }
 }
 
-/// What the lock guards: the entry count (the load) and the replaced tables.
+/// What the lock guards: the entry count (the load), the replaced tables and the pins.
 pub(crate) struct Claims<S: Slot> {
     count: usize,
-    retired: Vec<Box<Table<S>>>,
+    retired: Vec<Retired<S>>,
+    pins: usize,
+}
+
+/// A replaced table, and the bytes of it given back to the OS.
+struct Retired<S: Slot> {
+    table: Box<Table<S>>,
+    discarded: usize,
+}
+
+impl<S: Slot> Drop for Retired<S> {
+    fn drop(&mut self) {
+        if self.discarded > 0 { if let Some((at, len)) = self.table.whole_pages() { pages::reuse(at, len); } }
+    }
+}
+
+/// A table below this keeps its pages: little to gain.
+const DISCARD_MIN: usize = if cfg!(test) { 1 << 18 } else { 1 << 20 };
+
+/// The pages of a replaced table, given back and taken again. The range holds slots only: whole
+/// pages inside the table's allocation.
+mod pages {
+    /// Aligned to this, a range is whole pages on every target (4, 16 and 64 KB pages).
+    pub(super) const ALIGN: usize = 1 << 16;
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    extern "C" { fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32; }
+    /// The pages' contents are dropped (a later read sees them as they were or zero). False:
+    /// kept as they are.
+    pub(super) fn discard(at: *mut u8, len: usize) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        { const MADV_DONTNEED: i32 = 4; return unsafe { madvise(at.cast(), len, MADV_DONTNEED) } == 0; }
+        #[cfg(target_vendor = "apple")]
+        { const MADV_FREE_REUSABLE: i32 = 7; return unsafe { madvise(at.cast(), len, MADV_FREE_REUSABLE) } == 0; }
+        #[allow(unreachable_code)]
+        { let _ = (at, len); false }
+    }
+    /// Before discarded pages go back to the allocator (Apple's accounting pairs the two).
+    pub(super) fn reuse(at: *mut u8, len: usize) {
+        #[cfg(target_vendor = "apple")]
+        { const MADV_FREE_REUSE: i32 = 8; unsafe { madvise(at.cast(), len, MADV_FREE_REUSE) }; }
+        let _ = (at, len);
+    }
+}
+
+/// A table held for a read off the lock (`Index::pin`).
+pub(crate) struct Pinned<'a, S: Slot> {
+    index: &'a Index<S>,
+    table: &'a Table<S>,
+}
+impl<S: Slot> std::ops::Deref for Pinned<'_, S> {
+    type Target = Table<S>;
+    fn deref(&self) -> &Table<S> { self.table }
+}
+impl<S: Slot> Drop for Pinned<'_, S> {
+    fn drop(&mut self) {
+        let mut g = self.index.lock();
+        g.pins -= 1;
+        if g.pins == 0 { g.discard_retired(); }
+    }
+}
+
+impl<S: Slot> Claims<S> {
+    fn discard_retired(&mut self) {
+        for r in self.retired.iter_mut().filter(|r| r.discarded == 0) {
+            if let Some((at, len)) = r.table.whole_pages() { if pages::discard(at, len) { r.discarded = len; } }
+        }
+    }
 }
 
 pub(crate) struct Index<S: Slot> {
@@ -105,10 +184,11 @@ impl<S: Slot> Index<S> {
     }
 
     fn of(t: Box<Table<S>>, count: usize) -> Self {
-        Index { table: AtomicPtr::new(Box::into_raw(t)), lock: Mutex::new(Claims { count, retired: Vec::new() }) }
+        Index { table: AtomicPtr::new(Box::into_raw(t)), lock: Mutex::new(Claims { count, retired: Vec::new(), pins: 0 }) }
     }
 
-    /// The current table. It lives while `self` is shared (a replaced one is retired, not freed).
+    /// The current table. It lives while `self` is shared (a replaced one is retired, not freed;
+    /// off the lock its slots may read as empty once it is replaced: `pin` for a whole read).
     #[inline(always)]
     pub(crate) fn table(&self) -> &Table<S> {
         // Acquire: a table is complete before its pointer is published
@@ -137,6 +217,15 @@ impl<S: Slot> Index<S> {
         self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// `with` under the lock and the table current then, whose slots stay as they are while the
+    /// guard lives, whatever grows meanwhile.
+    pub(crate) fn pin<R>(&self, with: impl FnOnce() -> R) -> (R, Pinned<'_, S>) {
+        let mut g = self.lock();
+        let r = with();
+        g.pins += 1;
+        (r, Pinned { index: self, table: self.table() })
+    }
+
     /// Claims a slot for `s` (hash `h`), the caller holding the lock (`g`). When that would make
     /// the table more than 3/4 full, the table doubles instead: `all` yields every (hash, slot)
     /// the doubled table holds, `s` included.
@@ -152,7 +241,8 @@ impl<S: Slot> Index<S> {
             new.put(h, s);
         }
         let old = self.table.swap(Box::into_raw(new), Ordering::AcqRel);
-        g.retired.push(unsafe { Box::from_raw(old) });
+        g.retired.push(Retired { table: unsafe { Box::from_raw(old) }, discarded: 0 });
+        if g.pins == 0 { g.discard_retired(); }
     }
 
     /// Entries claimed.
@@ -160,11 +250,11 @@ impl<S: Slot> Index<S> {
         self.lock().count
     }
 
-    /// Bytes held: the current table and the replaced ones.
+    /// Bytes held: the current table, and what the replaced ones keep.
     pub(crate) fn bytes(&self) -> usize {
         let g = self.lock();
         let size = |t: &Table<S>| t.slots.len() * std::mem::size_of::<S>();
-        size(self.table()) + g.retired.iter().map(|t| size(&**t)).sum::<usize>()
+        size(self.table()) + g.retired.iter().map(|r| size(&r.table) - r.discarded).sum::<usize>()
     }
 
     /// Frees the replaced tables (no lookup can be probing them: `self` is not shared).
@@ -190,4 +280,62 @@ impl<S: Slot> Index<S> {
         Some(Self::of(Box::new(Table { bits, slots: slots.iter().map(|&s| S::atomic(s)).collect() }), count))
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A slot naming entry `i`, and its hash.
+    fn entry(i: u32) -> (u32, u32) { (i.wrapping_mul(0x9E37_79B1), i + 1) }
+
+    fn add(t: &Index<u32>, i: u32) {
+        let (h, s) = entry(i);
+        let mut g = t.lock();
+        t.claim(&mut g, h, s, || (0..=i).map(entry));
+    }
+
+    /// An interner's lookup: off the lock, and again under it after a miss.
+    fn found(t: &Index<u32>, i: u32) -> bool {
+        let (h, s) = entry(i);
+        t.find(h, |x| x == s).is_some() || { let _g = t.lock(); t.find(h, |x| x == s).is_some() }
+    }
+
+    /// Large replaced tables give their pages back as the index grows, while lookups run: every
+    /// entry stays found, a pinned table reads whole until its pin drops, and the bytes held
+    /// follow.
+    #[test]
+    fn replaced_tables_are_given_back_and_every_entry_stays_found() {
+        const N: u32 = 400_000;
+        let t: Index<u32> = Index::new();
+        let size = |t: &Index<u32>| t.table().slots.len() * 4;
+        // (the table of 2^17 slots, 512 KB: large enough in a test to be given back)
+        for i in 0..60_000 { add(&t, i); }
+        let (_, pinned) = t.pin(|| ());
+        let held = pinned.snapshot(|_| true, &|| false).unwrap();
+        let published = std::sync::atomic::AtomicU32::new(60_000);
+        std::thread::scope(|s| {
+            let (t, published) = (&t, &published);
+            let readers: Vec<_> = (0..3u32).map(|r| s.spawn(move || {
+                let mut k = r;
+                loop {
+                    let n = published.load(Ordering::Acquire);
+                    k = k.wrapping_mul(48_271).wrapping_add(r + 1);
+                    assert!(found(t, k % n), "an entry claimed is found: {} of {n}", k % n);
+                    if n == N { break; }
+                }
+            })).collect();
+            for i in 60_000..N { add(t, i); published.store(i + 1, Ordering::Release); }
+            for r in readers { r.join().unwrap(); }
+        });
+        let after = pinned.snapshot(|_| true, &|| false).unwrap();
+        assert!(held.iter().zip(&after).all(|(a, b)| *a == 0 || a == b), "a pinned table keeps every slot it had");
+        let kept = t.bytes();
+        drop(pinned);
+        let given = t.bytes();
+        if cfg!(any(target_os = "linux", target_vendor = "apple")) {
+            assert!(given < kept && given - size(&t) < size(&t) / 2, "the replaced tables were given back: {kept} then {given} of a {} B table", size(&t));
+        }
+        for i in 0..N { assert!(found(&t, i), "{i}"); }
+    }
 }

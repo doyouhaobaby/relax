@@ -36,9 +36,11 @@ impl<T> std::fmt::Debug for List<T> {
 pub unsafe trait ListElem: Copy + 'static { const WORDS: usize; }
 unsafe impl ListElem for TyId { const WORDS: usize = 1; }
 unsafe impl ListElem for DefId { const WORDS: usize = 1; }
+unsafe impl ListElem for super::RegionId { const WORDS: usize = 1; }
 unsafe impl ListElem for (DefId, TyId, u32) { const WORDS: usize = 3; }
 const _: () = {
     assert!(std::mem::size_of::<TyId>() == 4 && std::mem::align_of::<TyId>() == 4);
+    assert!(std::mem::size_of::<super::RegionId>() == 4 && std::mem::align_of::<super::RegionId>() == 4);
     assert!(std::mem::size_of::<DefId>() == 4 && std::mem::align_of::<DefId>() == 4);
     assert!(std::mem::size_of::<(DefId, TyId, u32)>() == 12 && std::mem::align_of::<(DefId, TyId, u32)>() == 4);
     assert!(std::mem::offset_of!((DefId, TyId, u32), 0) == 0);
@@ -155,6 +157,22 @@ impl Lists {
         unsafe { std::slice::from_raw_parts(c.add(p & (LIST_CHUNK - 1)), n) }
     }
 
+    /// The elements of a region list.
+    #[inline]
+    pub(super) fn regions(&self, l: List<super::RegionId>) -> &[super::RegionId] {
+        let w = self.words(l.raw());
+        // SAFETY: as Types::list
+        unsafe { std::slice::from_raw_parts(w.as_ptr() as *const super::RegionId, w.len()) }
+    }
+
+    /// Whether `id` names words inside the mapped prefix (a restored image's check).
+    pub(super) fn mapped_holds(&self, id: u32) -> bool {
+        let p = (id >> LEN_BITS) as usize;
+        if id == 0 || p == 0 || p >= self.mapped.len() { return false; }
+        let n = match id & LONG { LONG => self.mapped[p - 1] as usize, n => n as usize };
+        n > 0 && n <= self.mapped.len() - p
+    }
+
     #[inline]
     fn find(&self, h: u32, w: &[u32]) -> Option<u32> {
         let s = self.index.find(h, |s| (s >> 32) as u32 == h && self.words(s as u32) == w)?;
@@ -260,13 +278,10 @@ impl Lists {
     /// The image's view of the table: the end position and the slots of the lists below it.
     /// Read under the lock, so every list below the end is in the table read; a list claimed
     /// since lies past the end and reads as empty, which cuts no other list's probe run (slots
-    /// are claimed in position order). A table replaced meanwhile stays allocated.
+    /// are claimed in position order). A table replaced meanwhile is held as it was (pinned).
     /// `stop`: as Table::snapshot.
     pub(super) fn image_slots(&self, stop: &dyn Fn() -> bool) -> Option<(usize, Vec<u64>)> {
-        let (end, t) = {
-            let _g = self.index.lock();
-            (self.end(), self.index.table())
-        };
+        let (end, t) = self.index.pin(|| self.end());
         Some((end, t.snapshot(|s| ((s as u32) >> LEN_BITS) as usize >= 1 && (((s as u32) >> LEN_BITS) as usize) < end, stop)?))
     }
 
