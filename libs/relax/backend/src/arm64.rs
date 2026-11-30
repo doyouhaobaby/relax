@@ -1000,6 +1000,17 @@ struct Gen<'a> {
     /// per block: whether its start reads the domain base into that slot (block 0: the prologue;
     /// empty: the function names no domain symbol)
     dom_read: Vec<bool>,
+    /// a register nothing else in the function touches, holding the domain base instead of the
+    /// frame word (pick_dom_reg)
+    dom_reg: Option<u8>,
+    /// no frame record and no frame (frameless_leaf)
+    frameless: bool,
+    /// the inline TLS reads call `tls_slow` from a stub after the body (tls_cold_stubs): a
+    /// `cbz` reaches it (+-1 MB), so a small function only
+    cold_tls: bool,
+    /// those reads: (the cbz to the stub, a second one of a two-load key, where the stub
+    /// branches back to)
+    tls_cold: Vec<(usize, Option<usize>, usize)>,
     relocs: Vec<RelocAt>,
     part_calls: Vec<u32>,
     text_words: usize,
@@ -1420,8 +1431,13 @@ impl<'a> Gen<'a> {
             for b in reads {
                 self.dom_read[b] = true;
             }
-            off += 8;
-            off
+            self.dom_reg = self.pick_dom_reg(&reach);
+            if self.dom_reg.is_none() {
+                off += 8;
+                off
+            } else {
+                -1
+            }
         } else {
             -1
         };
@@ -1441,12 +1457,19 @@ impl<'a> Gen<'a> {
         self.cret_buf = frame - cret_fp;
         self.stage = frame - stage_fp;
 
-        // prologue (a naked fn is its asm block only)
+        // (a long function has no frameless form: only a cold stub's frame record keeps lr
+        // across `tls_slow`, and its cbz must reach)
+        self.frameless = frame == 0 && !self.long && self.frameless_leaf(options, &reach);
+        self.cold_tls = !self.long && (self.frameless || self.f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() < 2000);
+
+        // prologue (a naked fn is its asm block only; a frameless leaf has none)
         if !self.f.naked {
-            self.a.stp_pre(FP, LR, SP, -16);
-            self.a.mov_sp(FP, SP);
-            self.stack_probe(frame);
-            self.a.add_any(SP, SP, -frame);
+            if !self.frameless {
+                self.a.stp_pre(FP, LR, SP, -16);
+                self.a.mov_sp(FP, SP);
+                self.stack_probe(frame);
+                self.a.add_any(SP, SP, -frame);
+            }
             self.callee_saves(true);
             // (ip0: no argument; ldst's far offsets take ip1)
             for (start, align, cell) in self.realign.clone() {
@@ -1787,6 +1810,7 @@ impl<'a> Gen<'a> {
             let rel = (self.block_pos[t as usize] as i64 - start as i64) * 4;
             self.a.w[at] = rel as i32 as u32;
         }
+        self.tls_cold_stubs();
         // asm! branches to symbols: one veneer per distinct symbol (ldr x16, =sym; br x16)
         let mut veneers: Vec<(Sym, usize)> = Vec::new();
         for (at, s) in std::mem::take(&mut self.asm_veneers) {
@@ -2460,32 +2484,137 @@ impl<'a> Gen<'a> {
     /// the thread's slot array (macOS: pthread TSD slot `key` at tpidrro_el0; Android: bionic
     /// TLS_SLOT_APP at tpidr_el0, os/tls.rs; under Relax on Android a word of the outermost
     /// runtime's block, `TLS_TWO_LOAD`); a null slot or word calls `tls_slow`, which keeps every
-    /// register but x16/x17 (glue), so no saves here; lr is preserved by the frame record.
+    /// register but x16/x17 (glue), so no saves here; lr is preserved by the frame record. With
+    /// `cold_tls` the read falls straight through and the call is in a stub after the body.
     fn tls_block_ip0(&mut self) {
-        // mrs x16, <thread slot base>; and x16, x16, #~7; ldr x17, =key
+        // mrs x16, <thread slot base>; and x16, x16, #~7; x17 = key
         self.a.e(MRS_SLOT_BASE | IP0 as u32);
         self.a.e(AND_SLOT_BASE);
-        self.ldr_reloc(IP1, Reloc::TlsKey);
         let none = if TLS_TWO_LOAD {
+            // (a 64-bit key: from the pool)
+            self.ldr_reloc(IP1, Reloc::TlsKey);
             Some(tls_two_loads(&mut self.a))
         } else {
-            // ldr x16, [x16, x17] (the key is the slot's byte offset)
+            // (the slot's byte offset, within 32 bits)
+            self.imm32_reloc(IP1, Reloc::TlsKey);
+            // ldr x16, [x16, x17]
             self.a.e(0xF860_6800 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
             None
         };
+        if self.cold_tls {
+            let p = self.a.cbz(IP0);
+            let back = self.a.pos();
+            self.tls_cold.push((p, none, back));
+            return;
+        }
         let p = self.a.cbnz(IP0);
         if let Some(none) = none {
             let slow = self.a.pos();
             self.a.patch(none, slow);
         }
+        self.tls_slow_call();
+        let skip = self.a.pos();
+        self.a.patch(p, skip);
+    }
+
+    fn tls_slow_call(&mut self) {
         if self.near {
             self.bl_reloc(Reloc::TlsSlow);
         } else {
             self.ldr_reloc(IP1, Reloc::TlsSlow);
             self.a.blr(IP1);
         }
-        let skip = self.a.pos();
-        self.a.patch(p, skip);
+    }
+
+    /// The `tls_slow` calls of the inline TLS reads (tls_block_ip0, `cold_tls`), after the body: a
+    /// thread runs one at most once. A frameless function's stub makes a frame record around its
+    /// call, which keeps lr (its return address) and the caller in a stack walk.
+    fn tls_cold_stubs(&mut self) {
+        for (p, none, back) in std::mem::take(&mut self.tls_cold) {
+            let at = self.a.pos();
+            self.a.patch(p, at);
+            if let Some(none) = none {
+                self.a.patch(none, at);
+            }
+            if self.frameless {
+                self.a.stp_pre(FP, LR, SP, -16);
+                self.a.mov_sp(FP, SP);
+            }
+            self.tls_slow_call();
+            if self.frameless {
+                self.a.ldp_post(FP, LR, SP, 16);
+            }
+            let j = self.a.b();
+            self.a.patch(j, back);
+        }
+    }
+
+    /// A register to hold the domain base for the whole function: caller-saved, no scratch,
+    /// argument or integer result register of the first two, holding no value anywhere (home, spill
+    /// window, region), in a function that calls nothing (a call, an asm! block and an unwind
+    /// would overwrite it; no other instruction writes a register the allocator did not give it).
+    /// None: the base lives in a frame word.
+    fn pick_dom_reg(&self, reach: &[bool]) -> Option<u8> {
+        if self.f.cabi.is_some() {
+            return None;
+        }
+        for (bi, b) in self.f.blocks.iter().enumerate() {
+            if reach[bi] && (matches!(b.term, Term::Invoke(..) | Term::Resume) || b.insts.iter().any(|i| matches!(i, Inst::Call(..)))) {
+                return None;
+            }
+        }
+        let ni = self.f.params.iter().filter(|p| self.cls(**p) == Cls::I).count();
+        let mut busy = (1u64 << ni.min(INT_ARGS)) - 1;
+        for l in &self.al.loc {
+            if let Loc::Reg(r) = *l {
+                busy |= 1 << r;
+            }
+        }
+        // (windows and regions name a register of their value's bank)
+        for &(v, _, _, r) in self.al.windows.iter().chain(&self.al.chained) {
+            if self.cls(VReg(v)) == Cls::I {
+                busy |= 1 << r;
+            }
+        }
+        for &(v, r) in self.al.exit_stores.values().flatten() {
+            if self.cls(VReg(v)) == Cls::I {
+                busy |= 1 << r;
+            }
+        }
+        [13u8, 12, 11, 10, 9, 7, 6, 5, 4, 3, 2].into_iter().find(|&r| busy & (1 << r) == 0)
+    }
+
+    /// A function that needs no frame, as x64's `frameless_leaf`: no frame bytes (no slots, spills
+    /// or call staging), no callee-saved register, no call of any kind (Call, Invoke, Resume,
+    /// TlsAddr), a domain base only in a register (its TLS read's cold stub makes its own frame
+    /// record), no stack or C-ABI parameters, and no loop. lr holds its return address throughout
+    /// and x29 stays the caller's frame record: it is never mid-call, so an unwind never walks
+    /// through it, and a frame walk finds its caller in lr only. RELAX_OPT=-frameless: always a
+    /// frame.
+    fn frameless_leaf(&self, options: &relax_session::Options, reach: &[bool]) -> bool {
+        if crate::stats::opt_off(options, "-frameless") || self.f.naked || !self.al.used_callee_int.is_empty() || !self.al.used_callee_flt.is_empty() || self.cplan.is_some() || self.f.cabi.is_some() || (!self.dom_read.is_empty() && self.dom_reg.is_none()) {
+            return false;
+        }
+        let (mut ni, mut nf) = (0, 0);
+        for p in &self.f.params {
+            match self.cls(*p) {
+                Cls::I => ni += 1,
+                Cls::F32 | Cls::F64 => nf += 1,
+                _ => return false,
+            }
+        }
+        if ni > INT_ARGS || nf > FLT_ARGS {
+            return false;
+        }
+        for (bi, b) in self.f.blocks.iter().enumerate() {
+            if !reach[bi] {
+                continue;
+            }
+            if matches!(b.term, Term::Invoke(..) | Term::Resume) || b.insts.iter().any(|i| matches!(i, Inst::Call(..) | Inst::TlsAddr(..))) {
+                return false;
+            }
+        }
+        regalloc::loop_depths(self.f, reach).iter().all(|&d| d == 0)
     }
 
     /// d = this thread's thread-local block + off.
@@ -2498,21 +2627,45 @@ impl<'a> Gen<'a> {
         self.fin_i(d, rd);
     }
 
-    /// The running thread's domain base (slot 0 of its thread-local block) into the frame's domain
-    /// slot: the inline TLS read, the shared routine only for a thread that has no block yet.
+    /// The running thread's domain base (slot 0 of its thread-local block) into its register
+    /// (dom_reg) or the frame's domain word: the inline TLS read, the shared routine only for a
+    /// thread that has no block yet.
     fn dom_base(&mut self) {
         self.tls_block_ip0();
-        // ldr x16, [x16]: the domain base
-        self.a.e(0xF940_0000 | (IP0 as u32) << 5 | IP0 as u32);
-        self.a.ldst(STRX, 8, IP0, SP, self.dom_slot);
+        // ldr reg / x16, [x16]: the domain base
+        let r = self.dom_reg.unwrap_or(IP0);
+        self.a.e(0xF940_0000 | (IP0 as u32) << 5 | r as u32);
+        if self.dom_reg.is_none() {
+            self.a.ldst(STRX, 8, IP0, SP, self.dom_slot);
+        }
     }
 
     /// rd = the running thread's domain static block + `off` (a domain symbol: the offset in
-    /// the block, assigned per run): the base the prologue stored + the offset.
+    /// the block, assigned per run): the base (dom_reg, or loaded from its frame word) plus the
+    /// offset in x17, built by `movz` / `movk`; an offset those cannot carry
+    /// (rir::domain_off_fits_imm) comes from the pool.
     fn dom_addr(&mut self, rd: u8, off: Sym) {
-        self.a.ldst(LDRX, 8, IP0, SP, self.dom_slot);
-        self.ldr_reloc(IP1, Reloc::Sym(off));
-        self.a.rrr(0x8B00_0000, rd, IP0, IP1);
+        let base = match self.dom_reg {
+            Some(r) => r,
+            None => {
+                self.a.ldst(LDRX, 8, IP0, SP, self.dom_slot);
+                IP0
+            }
+        };
+        if crate::rir::domain_off_fits_imm(off) {
+            self.imm32_reloc(IP1, Reloc::Sym(off));
+        } else {
+            self.ldr_reloc(IP1, Reloc::Sym(off));
+        }
+        self.a.rrr(0x8B00_0000, rd, base, IP1);
+    }
+
+    /// `movz xd, #lo; movk xd, #hi, lsl #16`: a relocated value within 32 bits, no load.
+    fn imm32_reloc(&mut self, rd: u8, r: Reloc) {
+        let at = self.a.pos();
+        self.a.e(0xD280_0000 | rd as u32);
+        self.a.e(0xF2A0_0000 | rd as u32);
+        self.relocs.push(RelocAt { at: (at * 4) as u32, kind: RelocKind::A64MovzMovk, target: r });
     }
 
     /// `bl` to a relocated target (a slot's thunk, a near host or runtime entry): the embedder
@@ -4090,11 +4243,14 @@ impl<'a> Gen<'a> {
         self.a.ret();
     }
 
-    /// The epilogue up to its `ret`: callee-saved registers back, the frame record popped.
+    /// The epilogue up to its `ret`: callee-saved registers back, the frame record popped (a
+    /// frameless function has neither).
     fn frame_exit(&mut self) {
         self.callee_saves(false);
-        self.a.mov_sp(SP, FP);
-        self.a.ldp_post(FP, LR, SP, 16);
+        if !self.frameless {
+            self.a.mov_sp(SP, FP);
+            self.a.ldp_post(FP, LR, SP, 16);
+        }
     }
 
     /// A sibling call (tail::sibling_calls): the arguments into the callee's registers, this
@@ -5926,6 +6082,10 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
         bypass_here: false,
         dom_slot: -1,
         dom_read: Vec::new(),
+        dom_reg: None,
+        frameless: false,
+        cold_tls: false,
+        tls_cold: Vec::new(),
         relocs: Vec::new(),
         part_calls: Vec::new(),
         text_words: 0,
@@ -5986,7 +6146,7 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
     crate::probe::code(code.len());
     // where the named locals are at each call (makepad inspect `locals`; side metadata)
     let mut pc_map = std::mem::take(&mut g.pc_map);
-    if !g.f.naked && !g.f.dbg.is_empty() {
+    if !g.f.naked && !g.frameless && !g.f.dbg.is_empty() {
         let (saved, fsz, slot_off, slot_cell) = (g.saved, g.frame, &g.slot_off, &g.slot_cell);
         // sp = fp - frame in the body
         let spill = |o: i32| -(saved as i32 + o);
@@ -6423,6 +6583,81 @@ pub fn tls2_reader() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A domain-static leaf has no frame, keeps the base in a register, builds the offsets in
+    /// x17 and calls `tls_slow` from a stub after the body. Run on a thread with no block yet (a
+    /// TSD slot of the test's own), the stub's call keeps the arguments and lr. With
+    /// RELAX_OPT=-frameless the same code runs in a frame; eight arguments leave no register
+    /// free for the base (their homes take x9..x13 and x2..x4), which then has its frame word.
+    #[test]
+    fn domain_leaf_is_frameless_and_survives_its_cold_tls_read() {
+        let classes = [SymClass::Domain as u8; 2];
+        let values = [16u64, 40];
+        for (args, off, frameless) in [(6, false, true), (6, true, false), (8, false, false)] {
+            let case = format!("{args} arguments, -frameless {off}");
+            let mut options = relax_session::Options::default();
+            if off {
+                options.opt.push("-frameless".into());
+            }
+            let env = Env { syms: values.as_ptr() as u64, sym_class: classes.as_ptr() as u64, ..Env::standalone(true) };
+            let body = compile(&options, &crate::rir::domain_leaf(args), &env).unwrap();
+            let first = u32::from_le_bytes(body.code[..4].try_into().unwrap());
+            // stp x29, x30, [sp, #-16]!
+            assert_eq!(first == 0xA9BF_7BFD, !frameless, "prologue ({case}): {first:08x}");
+            assert_eq!(body.frame_size == 0, args == 6, "the base takes a frame word only without a free register ({case})");
+            let of = |kind: RelocKind| body.relocs.iter().filter(|r| r.kind == kind).map(|r| r.target).collect::<Vec<_>>();
+            let immediates = of(RelocKind::A64MovzMovk);
+            assert!(immediates.contains(&Reloc::Sym(Sym::new(0))) && immediates.contains(&Reloc::Sym(Sym::new(1))), "offsets in movz / movk ({case}): {immediates:?}");
+            assert_eq!(immediates.contains(&Reloc::TlsKey), !TLS_TWO_LOAD, "the TLS key in movz / movk ({case})");
+            assert!(of(RelocKind::Pool64).contains(&Reloc::Sym(Sym::new(1).plus(-8))), "an address before its symbol keeps the pool word ({case})");
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            run_domain_leaf(args, body, env);
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    fn run_domain_leaf(args: usize, body: Compiled, mut env: Env) {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        static BLOCK: AtomicU64 = AtomicU64::new(0);
+        static KEY: AtomicU64 = AtomicU64::new(0);
+        static COLD: AtomicU64 = AtomicU64::new(0);
+        extern "C" {
+            fn pthread_key_create(key: *mut u64, dtor: usize) -> i32;
+            fn pthread_key_delete(key: u64) -> i32;
+            fn pthread_setspecific(key: u64, value: u64) -> i32;
+        }
+        extern "C" fn block() -> u64 {
+            COLD.fetch_add(1, SeqCst);
+            let b = BLOCK.load(SeqCst);
+            unsafe { pthread_setspecific(KEY.load(SeqCst), b) };
+            b
+        }
+        let mut key = 0;
+        assert_eq!(unsafe { pthread_key_create(&mut key, 0) }, 0);
+        KEY.store(key, SeqCst);
+        COLD.store(0, SeqCst);
+        // the domain block: s0 at byte 16, s1 - 8 at 32, s1 at 40; the thread's block names it
+        let mut statics = [0u64, 0, 1000, 0, 20000, 0];
+        let thread_block = [statics.as_mut_ptr() as u64];
+        BLOCK.store(thread_block.as_ptr() as u64, SeqCst);
+        let slow = crate::exec::Code::new(&tls_slow(block as extern "C" fn() -> u64 as usize as u64, key)).unwrap();
+        env.tls_key = key;
+        env.tls_slow = slow.ptr() as u64;
+        let mut code = body.code;
+        crate::rir::link(&mut code, 0, &body.relocs, &|r| env.reloc_value(r)).unwrap();
+        let code = crate::exec::Code::new(&code).unwrap();
+        // (a six-argument body ignores the last two registers)
+        type Leaf = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+        let run: Leaf = unsafe { std::mem::transmute(code.ptr()) };
+        let got = std::thread::scope(|s| s.spawn(|| [run(1, 2, 3, 4, 5, 6, 7, 8), run(8, 7, 6, 5, 4, 3, 2, 1)]).join().unwrap());
+        // the sum of k p(k-1) over the arguments, then both statics
+        let want = |p: [u64; 8]| (0..args).map(|k| (k as u64 + 1) * p[k]).sum::<u64>() + 21000;
+        let want = [want([1, 2, 3, 4, 5, 6, 7, 8]), want([8, 7, 6, 5, 4, 3, 2, 1])];
+        assert_eq!(got, want, "arguments and statics across the cold read ({args} arguments)");
+        assert_eq!(statics[5], want[1], "the store through the base ({args} arguments)");
+        assert_eq!(COLD.load(SeqCst), 1, "the stub runs once per thread ({args} arguments)");
+        unsafe { pthread_key_delete(key) };
+    }
 
     #[test]
     #[cfg(target_arch = "aarch64")]

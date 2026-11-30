@@ -546,6 +546,57 @@ impl SymClass {
     }
 }
 
+/// Whether `Inst::Addr` of a domain symbol may carry the symbol's value in the instruction itself
+/// (x64: `lea`'s signed disp32, `RelocKind::Imm32`; arm64: `movz` / `movk`,
+/// `RelocKind::A64MovzMovk`) instead of a pool word. The value is the symbol's offset in the
+/// domain block plus `s.off`; the embedder's blocks are under `DOMAIN_IMM_LIMIT` bytes (Relax:
+/// 256 MB), so with `s.off` in range the sum is below `i32::MAX`. A folded address before its
+/// symbol (`s.off < 0`: wrapping pointer arithmetic) or far past it takes the 64-bit pool word,
+/// whose add wraps. Decided by `s.off` alone, which every run that links a cached body shares.
+pub fn domain_off_fits_imm(s: Sym) -> bool {
+    (0..DOMAIN_IMM_LIMIT).contains(&s.off)
+}
+
+/// `domain_off_fits_imm`'s bound on a domain block and on the offset past a symbol.
+pub const DOMAIN_IMM_LIMIT: i64 = 1 << 30;
+
+/// The backends' domain-static test function: a leaf of `n` integer parameters over two domain
+/// symbols (ids 0 and 1). It returns `p0 + 2 p1 + .. + n p(n-1) + [s0] + [s1 - 8]`, the last
+/// address before its symbol, and stores that sum to [s1].
+#[cfg(test)]
+pub(crate) fn domain_leaf(n: usize) -> Func {
+    let mut f = Func::new("domain_leaf".into(), 0);
+    let params: Vec<VReg> = (0..n).map(|_| f.vreg(Cls::I)).collect();
+    f.params = params.clone();
+    f.rets.push(Cls::I);
+    f.block();
+    let word = IntTy { bits: 64, signed: false };
+    let mem = Mem::Int(8, false);
+    let mut insts = Vec::new();
+    let mut sum = params[0];
+    for (k, &p) in params.iter().enumerate().skip(1) {
+        let (scaled, next) = (f.vreg(Cls::I), f.vreg(Cls::I));
+        insts.push(Inst::IBinI(IOp::Mul, word, scaled, p, k as i64 + 1));
+        insts.push(Inst::IBin(IOp::Add, word, next, sum, scaled));
+        sum = next;
+    }
+    for s in [Sym::new(0), Sym::new(1).plus(-8)] {
+        let (at, value, next) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        insts.push(Inst::Addr(at, s));
+        insts.push(Inst::Load(mem, value, at, 0));
+        insts.push(Inst::IBin(IOp::Add, word, next, sum, value));
+        sum = next;
+    }
+    let at = f.vreg(Cls::I);
+    insts.push(Inst::Addr(at, Sym::new(1)));
+    insts.push(Inst::Store(mem, at, 0, sum));
+    f.blocks[0].pos = vec![0; insts.len()];
+    f.blocks[0].insts = insts;
+    f.blocks[0].term = Term::Ret(vec![sum]);
+    f.verify().unwrap();
+    f
+}
+
 /// How one relocated field of a function's code is encoded (`RelocAt::kind`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RelocKind {

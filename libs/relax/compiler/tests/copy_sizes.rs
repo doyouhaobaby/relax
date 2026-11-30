@@ -48,3 +48,33 @@ fn copies_of_every_small_size() {
 fn copies_of_larger_sizes() {
     sizes!(65 80 96 100 112 127 128 129 144 160 161 168 192 200 224 240 255 256 257 272 288 300);
 }
+
+#[inline(never)]
+fn enum_moves<const N: usize>(seed: u8) {
+    let first = fill::<N>(seed);
+    let mut value = Some(first);
+    let mut rows = Vec::new();
+    // The old payload must survive a write to an interior byte through the enum.
+    let saved = value.unwrap();
+    value.as_mut().unwrap().0[N / 2] ^= 0xff;
+    rows.push(saved);
+    rows.push(value.replace(fill(seed.wrapping_add(1))).unwrap());
+    let result: Result<Blob<N>, u64> = Ok(value.unwrap());
+    rows.push(result.unwrap());
+    assert_eq!(rows[0].0, first.0);
+    let mut changed = first;
+    changed.0[N / 2] ^= 0xff;
+    assert_eq!(rows[1].0, changed.0);
+    assert_eq!(rows[2].0, fill::<N>(seed.wrapping_add(1)).0);
+}
+
+#[test]
+fn enum_payload_push_and_replace() {
+    let seed = black_box(17);
+    enum_moves::<33>(seed);
+    enum_moves::<63>(seed);
+    enum_moves::<64>(seed);
+    enum_moves::<104>(seed);
+    enum_moves::<144>(seed);
+    enum_moves::<200>(seed);
+}

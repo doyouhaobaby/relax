@@ -1507,15 +1507,62 @@ impl<'a> Lcx<'a> {
 
     // ------------------------------------------------------------ values and places
 
+    /// Whether every valid value of `t` holds a non-zero pointer-sized word at `off`: its
+    /// layout's niche says so, or the field there is a reference or function pointer, or such a
+    /// field of a struct, tuple, closure, array or single-variant enum. Unions and enums with
+    /// other variants (`Option<&T>`) promise nothing beyond their own niche.
+    fn nonnull_at(&mut self, t: TyId, off: u32, depth: usize) -> bool {
+        if depth > self.type_depth_limit() {
+            return false;
+        }
+        let ptr = self.pb();
+        let l = self.layout(t);
+        if l.niche.is_some_and(|n| n.off == off && n.bytes == ptr && n.start >= 1 && n.start <= n.end) {
+            return true;
+        }
+        let u = self.u;
+        let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
+        let (fts, offs): (Vec<TyId>, Vec<u32>) = match self.kind(t) {
+            TyKind::Ref(..) | TyKind::FnPtr(..) => return off == 0,
+            TyKind::Tuple(v) => (u.tcx.tys.list(v).to_vec(), l.fields.clone()),
+            TyKind::Closure(file, ce, _) if !u.tcx.coroutines.contains(&(file, ce)) => (u.closure_storage(t).fields, l.fields.clone()),
+            TyKind::Adt(d, args, _) => {
+                let Some(a) = u.tcx.adts.get(&d) else { return false };
+                if a.is_union() {
+                    return false;
+                }
+                let (vi, offs) = if !a.is_enum() {
+                    (0, l.fields.clone())
+                } else {
+                    let crate::layout::TagEnc::Single(v) = l.enc else { return false };
+                    let Some(offs) = l.variant_fields.get(v as usize) else { return false };
+                    (v, offs.clone())
+                };
+                let args = u.tcx.tys.list(args);
+                let n = a.variants.get(vi as usize).map_or(0, |v| v.fields.len() as u32);
+                ((0..n).map(|fi| u.tcx.field_ty(&u.prog, env, d, vi, fi, args)).collect(), offs)
+            }
+            TyKind::Array(e, _) => {
+                let stride = self.layout(e).size;
+                return stride != 0 && off < l.size && self.nonnull_at(e, off % stride, depth + 1);
+            }
+            _ => return false,
+        };
+        // fields do not overlap here: the one holding the whole word decides
+        for (f, o) in fts.iter().zip(offs) {
+            if o <= off && off + ptr <= o + self.layout(*f).size {
+                return self.nonnull_at(*f, off - o, depth + 1);
+            }
+        }
+        false
+    }
+
     /// Loads a value of type `t` from memory into leaves if it fits in registers.
     fn load_val(&mut self, base: VReg, off: i32, t: TyId) -> Val {
         let l = self.layout(t);
         match &l.leaves {
             Some(leaves) => {
-                // a pointer-sized leaf the type's niche keeps from 0 (references, Box, NonNull,
-                // a Vec's buffer pointer): codegen folds its null tests (Func::nonnull)
                 let pb = self.pb();
-                let nn = l.niche.filter(|n| n.bytes == pb && n.start >= 1 && n.start <= n.end).map(|n| n.off);
                 // an unsigned scalar leaf the niche limits to start..=end (char, bool, enum
                 // tags): value ranges decide its niche tests (Func::ranged)
                 let rg = l.niche.filter(|n| n.bytes < 8 && n.start <= n.end && (n.start > 0 || n.end < (1u128 << (8 * n.bytes)) - 1));
@@ -1523,7 +1570,11 @@ impl<'a> Lcx<'a> {
                 for lf in leaves {
                     let d = self.f.vreg(lf.cls);
                     self.emit(Inst::Load(lf.mem, d, base, off + lf.off as i32));
-                    if nn == Some(lf.off) && matches!(lf.mem, relax_backend::rir::Mem::Int(n, _) if n as u32 == self.pb()) {
+                    // every pointer-sized leaf its type keeps from 0 (references, Box, NonNull,
+                    // function pointers, each such field of an aggregate: a Vec's buffer
+                    // pointer next to its capacity's niche): codegen folds its null tests
+                    // (Func::nonnull)
+                    if matches!(lf.mem, relax_backend::rir::Mem::Int(n, _) if n as u32 == pb) && self.nonnull_at(t, lf.off, 0) {
                         self.f.nonnull.push(d);
                     }
                     if let (Some(n), relax_backend::rir::Mem::Int(b, false)) = (rg, lf.mem) {
@@ -12584,6 +12635,9 @@ impl<'a> Lcx<'a> {
                 self.emit(Inst::IBinI(IOp::Mul, pt, off, n[0], stride));
                 let d = self.f.vreg(Cls::I);
                 self.emit(Inst::IBin(IOp::Add, pt, d, p[0], off));
+                // in bounds (core's `add` / `offset`): non-null when `p` is (fold_nonnull).
+                // `arith_offset` below wraps and is never marked
+                self.f.nonnull.push(d);
                 Val::L(vec![d])
             }
             // `p - n * stride` (core's in-bounds `sub`)
@@ -12598,6 +12652,7 @@ impl<'a> Lcx<'a> {
                 self.emit(Inst::IBin(IOp::Mul, pt, off, n[0], k));
                 let d = self.f.vreg(Cls::I);
                 self.emit(Inst::IBin(IOp::Sub, pt, d, p[0], off));
+                self.f.nonnull.push(d);
                 Val::L(vec![d])
             }
             // wrapping element offset (two's complement: the same instructions as ptr_add)

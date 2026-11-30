@@ -2829,9 +2829,11 @@ pub const THREAD_MAX_INSTS: usize = 8;
 /// `p == 0` / `p != 0` of a pointer that cannot be null become constants: the Option<&T> /
 /// Option<NonNull<T>> niche tests a slice iterator's next() leaves per element (rustc knows
 /// the pointers are nonnull). Non-null: stack slot, symbol and function addresses, loads
-/// lowering marked (Func::nonnull: a field whose layout niche excludes 0), dereferenceable
-/// params, in-bounds pointer arithmetic from a non-null base, and
-/// a vreg all of whose definitions are non-null (a loop's pointer cell: start, then +4).
+/// lowering marked (Func::nonnull: a field whose type excludes 0), dereferenceable params,
+/// in-bounds pointer offsets (`add` / `sub` / `offset`: an add or subtract whose result
+/// lowering marked, its only definition) from a non-null base, and a vreg all of whose
+/// definitions are non-null (a loop's pointer cell: start, then +4). Any other arithmetic may
+/// reach 0 (`wrapping_add`, integers).
 pub fn fold_nonnull(f: &mut Func) -> bool {
     fold_nonnull_for(f, false)
 }
@@ -2843,13 +2845,13 @@ pub fn fold_nonnull_for(f: &mut Func, w32: bool) -> bool {
     // optimistic: every vreg some definition could make non-null starts as such; a definition
     // that is not removes it, to a fixpoint
     let mut nn = vec![true; nv];
-    let mut has_def = vec![false; nv];
+    let mut ndef = vec![0u32; nv];
     let mut marked = vec![false; nv];
     for v in &f.nonnull {
         marked[v.0 as usize] = true;
     }
     for p in &f.params {
-        has_def[p.0 as usize] = true;
+        ndef[p.0 as usize] += 1;
         if !marked[p.0 as usize] && !f.deref.iter().any(|(d, _)| d == p) {
             nn[p.0 as usize] = false;
         }
@@ -2857,7 +2859,7 @@ pub fn fold_nonnull_for(f: &mut Func, w32: bool) -> bool {
     let mut any_cmp = false;
     for b in &f.blocks {
         for i in &b.insts {
-            for_defs(i, |d| has_def[d.0 as usize] = true);
+            for_defs(i, |d| ndef[d.0 as usize] += 1);
             if let Inst::ICmpI(Cond::Eq | Cond::Ne, _, _, _, 0) = i {
                 any_cmp = true;
             }
@@ -2867,7 +2869,7 @@ pub fn fold_nonnull_for(f: &mut Func, w32: bool) -> bool {
         return false;
     }
     for v in 0..nv {
-        nn[v] &= has_def[v];
+        nn[v] &= ndef[v] > 0;
     }
     let mut changed = true;
     while changed {
@@ -2880,9 +2882,12 @@ pub fn fold_nonnull_for(f: &mut Func, w32: bool) -> bool {
                         // a pointer-sized load lowering marked (8 bytes; 4 on wasm32)
                         Inst::Load(Mem::Int(8 | 4, _), d, ..) | Inst::LoadX(Mem::Int(8 | 4, _), d, ..) => marked[d.0 as usize],
                         Inst::Mov(_, x) => nn[x.0 as usize],
-                        // Integer constants (even nonzero ones) never seed this rule:
-                        // the base must trace back to one of the pointer leaves above.
-                        Inst::IBinI(IOp::Add, it, _, x, _) | Inst::IBin(IOp::Add, it, _, x, _) => (it.bits == 64 || w32 && it.bits == 32 && !it.signed) && nn[x.0 as usize],
+                        // an in-bounds offset (lowering's mark; wrapping through 0 is the
+                        // program's undefined behaviour) of a non-null base. A second definition
+                        // of the vreg need not be in bounds.
+                        Inst::IBinI(IOp::Add | IOp::Sub, it, d, x, _) | Inst::IBin(IOp::Add | IOp::Sub, it, d, x, _) => {
+                            marked[d.0 as usize] && ndef[d.0 as usize] == 1 && (it.bits == 64 || w32 && it.bits == 32 && !it.signed) && nn[x.0 as usize]
+                        }
                         Inst::Sel(_, _, x, y) => nn[x.0 as usize] && nn[y.0 as usize],
                         _ => false,
                     }
@@ -2903,7 +2908,7 @@ pub fn fold_nonnull_for(f: &mut Func, w32: bool) -> bool {
     for b in f.blocks.iter_mut() {
         for i in b.insts.iter_mut() {
             if let Inst::ICmpI(c @ (Cond::Eq | Cond::Ne), _, d, x, 0) = *i {
-                if has_def[x.0 as usize] && nn[x.0 as usize] {
+                if ndef[x.0 as usize] > 0 && nn[x.0 as usize] {
                     *i = Inst::Iconst(d, (c == Cond::Ne) as i64);
                     folded = true;
                 }
@@ -3254,6 +3259,375 @@ pub fn thread_known(f: &mut Func) -> bool {
         changed = true;
     }
     changed || folded
+}
+
+/// RELAX_OPT=-selfstate: no state self-loop specialization (bisection).
+pub fn self_state_on(options: &relax_session::Options) -> bool {
+    !opt_off(options, "-selfstate")
+}
+
+/// Most instructions the guarded header chain of `specialize_state_self_loops` may hold.
+const SELF_STATE_INSTS: usize = 18;
+/// Most blocks that chain may have (`B_0..B_m`, m <= 2).
+const SELF_STATE_CHAIN: usize = 3;
+/// Most `(header, state)` clones per header and per function.
+const SELF_STATE_PER_HEADER: usize = 12;
+const SELF_STATE_PER_FUNC: usize = 24;
+
+/// Every retreating edge of a depth-first walk from the entry goes to a block that dominates
+/// its source: each cycle has one entry (a natural loop).
+pub fn is_reducible(f: &Func) -> bool {
+    let n = f.blocks.len();
+    if n == 0 {
+        return true;
+    }
+    let (pre, post, _) = dom_numbers(&idoms(f));
+    // 0 new, 1 on the walk's stack, 2 done
+    let mut state = vec![0u8; n];
+    state[0] = 1;
+    let succs = |b: usize| f.blocks[b].term.succs().collect::<Vec<u32>>().into_iter();
+    let mut stack = vec![(0usize, succs(0))];
+    while let Some((b, it)) = stack.last_mut() {
+        let b = *b;
+        let Some(t) = it.next() else {
+            state[b] = 2;
+            stack.pop();
+            continue;
+        };
+        let t = t as usize;
+        match state[t] {
+            0 => {
+                state[t] = 1;
+                stack.push((t, succs(t)));
+            }
+            1 if !(pre[t] <= pre[b] && post[b] <= post[t]) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The compare of a vreg against a constant that `b`'s branch reads, the vreg unchanged from
+/// there to the branch (constants hoisted into a header may follow the compare):
+/// (the vreg, condition, signed, constant, flag).
+fn state_test(b: &Block) -> Option<(VReg, Cond, bool, i64, VReg)> {
+    let Term::Branch(c, _, _) = b.term else { return None };
+    let defines = |i: &Inst, v: VReg| {
+        let mut d = false;
+        for_defs(i, |x| d |= x == v);
+        d
+    };
+    let at = b.insts.iter().rposition(|i| defines(i, c))?;
+    let (x, cond, signed, k) = match b.insts[at] {
+        Inst::ICmpI(cond, signed, _, x, k) => (x, cond, signed, k),
+        // a constant too wide for an immediate: this block's own `Iconst` before the compare
+        Inst::ICmp(cond, signed, _, x, y) if x != y => match b.insts[..at].iter().rev().find(|i| defines(i, y)) {
+            Some(&Inst::Iconst(_, k)) => (x, cond, signed, k),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (x != c && !b.insts[at + 1..].iter().any(|i| defines(i, x))).then_some((x, cond, signed, k, c))
+}
+
+/// The constants `b`'s `Iconst`s and moves leave in vregs, on top of `known`.
+fn state_consts(b: &Block, known: &mut std::collections::HashMap<u32, i64>) {
+    for i in &b.insts {
+        match *i {
+            Inst::Iconst(d, k) => {
+                known.insert(d.0, k);
+            }
+            Inst::Mov(d, a) => match known.get(&a.0).copied() {
+                Some(k) => {
+                    known.insert(d.0, k);
+                }
+                None => {
+                    known.remove(&d.0);
+                }
+            },
+            _ => for_defs(i, |d| {
+                known.remove(&d.0);
+            }),
+        }
+    }
+}
+
+/// The copy `x = y` of a state's latch copy that stores what `x` holds already: (index in the
+/// chain, instruction). Holds when every way into the arm `target` proves `x == state` (a test
+/// `x == state` taken, or `x != state` not taken) and nothing from the arm to the redirected
+/// `preds` writes `x`: the loop through the copy then keeps it, and the chain's only write is
+/// that copy of the same value.
+fn state_copy_redundant(f: &Func, into: &[Vec<u32>], state: i64, x: VReg, path: &StatePath, preds: &[usize]) -> Option<(usize, usize)> {
+    let writes = |b: usize| f.blocks[b].insts.iter().any(|i| {
+        let mut d = false;
+        for_defs(i, |v| d |= v == x);
+        d
+    });
+    // the chain writes `x` once, by a move (of the state: the dispatch saw `x == state`)
+    let mut copy = None;
+    for (n, &b) in path.chain.iter().enumerate() {
+        for (k, i) in f.blocks[b].insts.iter().enumerate() {
+            let mut d = false;
+            for_defs(i, |v| d |= v == x);
+            if d && (copy.is_some() || !matches!(i, Inst::Mov(..))) {
+                return None;
+            }
+            if d {
+                copy = Some((n, k));
+            }
+        }
+    }
+    let arm = path.target;
+    let proven = into[arm].iter().all(|&q| {
+        let q = &f.blocks[q as usize];
+        let Some((y, cond, _, k, _)) = state_test(q) else { return false };
+        let Term::Branch(_, t, e) = q.term else { return false };
+        y == x && k == state && t != e && match cond {
+            Cond::Eq => t as usize == arm,
+            Cond::Ne => e as usize == arm,
+            _ => false,
+        }
+    });
+    if !proven || writes(arm) {
+        return None;
+    }
+    // back from the predecessors to the arm, which dominates them
+    let mut seen = vec![false; f.blocks.len()];
+    seen[arm] = true;
+    let mut work: Vec<usize> = preds.to_vec();
+    while let Some(b) = work.pop() {
+        if std::mem::replace(&mut seen[b], true) {
+            continue;
+        }
+        if writes(b) {
+            return None;
+        }
+        work.extend(into[b].iter().map(|&q| q as usize));
+    }
+    copy
+}
+
+/// One guarded header chain a state takes: `chain` is `B_0..B_m`, and the dispatch starting at
+/// B_m's branch ends at `target` for that state.
+struct StatePath {
+    chain: Vec<usize>,
+    target: usize,
+}
+
+/// State machines in loops (a tokenizer: `st = K` in an arm, then the loop's shared latch and
+/// header, then the compare chain dispatching on `st` back to the same arm). For a block `P` that
+/// ends `y = K; jump H`, a short guarded chain `H = B_0 -> .. -> B_m` of at most
+/// `SELF_STATE_INSTS` instructions ends at the dispatch on a value that is `K` there; when its
+/// arm `T_K` strictly dominates `P` (the state loops on itself), `P` goes to a copy of the chain
+/// whose last branch is `jump T_K`. Every other edge keeps the original chain.
+///
+/// Only edges from blocks `T_K` dominates are redirected, so the copy is dominated by `T_K` and
+/// its jump there is the back edge of a new inner natural loop: the flow stays reducible (each
+/// redirect is checked, and undone if it would not). The copy keeps every instruction and every
+/// exit branch, so values live out of an exit are as before; the copy's write of the state the
+/// loop keeps already goes (`state_copy_redundant`), and later `live_dce` drops what the
+/// copy's path does not read. Runs last in O3 (loops are final by then; `lower_switches` turns
+/// the dispatch left behind into its jump table). Returns whether anything changed.
+pub fn specialize_state_self_loops(f: &mut Func) -> bool {
+    use std::collections::HashMap;
+    let n = f.blocks.len();
+    // a loop's state needs an edge back
+    if n < 4 || forward_only(f) {
+        return false;
+    }
+    let mut nuse = vec![0u32; f.vregs.len()];
+    let mut tu = Vec::new();
+    for b in &f.blocks {
+        for i in &b.insts {
+            for_uses(i, |u| nuse[u.0 as usize] += 1);
+        }
+        term_uses(&b.term, &mut tu);
+        for u in &tu {
+            nuse[u.0 as usize] += 1;
+        }
+    }
+    // a block of the dispatch that holds only its test: skipping it loses nothing read elsewhere
+    let lone = |b: &Block, x: VReg| -> Option<(Cond, bool, i64)> {
+        let (y, cond, signed, k, c) = state_test(b)?;
+        let only = match b.insts.as_slice() {
+            [_] => true,
+            [Inst::Iconst(kv, _), Inst::ICmp(..)] => nuse[kv.0 as usize] == 1,
+            _ => false,
+        };
+        (y == x && only && nuse[c.0 as usize] == 1).then_some((cond, signed, k))
+    };
+    // the chain from `b` (reached with `known`) to a dispatch; `found` collects every one
+    fn walk(
+        f: &Func,
+        lone: &dyn Fn(&Block, VReg) -> Option<(Cond, bool, i64)>,
+        b: usize,
+        mut known: HashMap<u32, i64>,
+        insts: usize,
+        chain: &mut Vec<usize>,
+        found: &mut Vec<StatePath>,
+    ) {
+        let blk = &f.blocks[b];
+        let insts = insts + blk.insts.len();
+        let barred = |i: &Inst| {
+            matches!(i, Inst::Call(..) | Inst::AtomicLoad(..) | Inst::AtomicStore(..) | Inst::AtomicRmw(..) | Inst::AtomicCas(..) | Inst::Fence(..) | Inst::FpEnv(..) | Inst::Cpuid(..) | Inst::Xgetbv(..) | Inst::Coverage { .. })
+        };
+        if chain.contains(&b) || insts > SELF_STATE_INSTS || blk.insts.iter().any(barred) || blk.pos.iter().any(|&p| pos_patched(p)) {
+            return;
+        }
+        if !matches!(blk.term, Term::Jump(_) | Term::Branch(..)) {
+            return;
+        }
+        chain.push(b);
+        state_consts(blk, &mut known);
+        let dispatch = state_test(blk).and_then(|(x, cond, signed, k, _)| {
+            let value = known.get(&x.0).copied()?;
+            let Term::Branch(_, t, e) = blk.term else { return None };
+            // a chain of tests on x, not a lone flag
+            if lone(&f.blocks[t as usize], x).is_none() && lone(&f.blocks[e as usize], x).is_none() {
+                return None;
+            }
+            let mut at = if cmp_i(cond, signed, value, k) { t } else { e } as usize;
+            for _ in 0..f.blocks.len() {
+                let Some((cond, signed, k)) = lone(&f.blocks[at], x) else { return Some(at) };
+                let Term::Branch(_, t, e) = f.blocks[at].term else { return None };
+                at = if cmp_i(cond, signed, value, k) { t } else { e } as usize;
+            }
+            None
+        });
+        if let Some(target) = dispatch {
+            // the other edges of the chain's blocks leave it
+            let exits_leave = chain.iter().enumerate().all(|(i, &c)| {
+                let next = chain.get(i + 1);
+                c == b || f.blocks[c].term.succs().all(|s| Some(&(s as usize)) == next || !chain.contains(&(s as usize)))
+            });
+            if exits_leave && !chain.contains(&target) {
+                found.push(StatePath { chain: chain.clone(), target });
+            }
+        } else if chain.len() < SELF_STATE_CHAIN {
+            for s in blk.term.succs() {
+                walk(f, lone, s as usize, known.clone(), insts, chain, found);
+            }
+        }
+        chain.pop();
+    }
+
+    let reach = reachable(f);
+    let cold = crate::dom::cold_blocks(f, &reach);
+    let (pre, post, _) = dom_numbers(&idoms(f));
+    let dominates = |a: usize, b: usize| pre[a] != u32::MAX && pre[b] != u32::MAX && pre[a] <= pre[b] && post[b] <= post[a];
+    // per (header, state): the chain, its arm and the predecessors to redirect
+    let mut groups: Vec<(usize, i64, StatePath, Vec<usize>)> = Vec::new();
+    let mut group_of: HashMap<(usize, i64, usize), usize> = HashMap::new();
+    for p in 0..n {
+        let Term::Jump(h) = f.blocks[p].term else { continue };
+        let h = h as usize;
+        if h == p || !reach[p] || cold[p] || f.blocks[p].count == 0.0 {
+            continue;
+        }
+        let mut known = HashMap::new();
+        state_consts(&f.blocks[p], &mut known);
+        if known.is_empty() {
+            continue;
+        }
+        let mut found = Vec::new();
+        walk(f, &lone, h, known.clone(), 0, &mut Vec::new(), &mut found);
+        // two ways to a dispatch: not one guarded chain
+        if found.len() != 1 {
+            continue;
+        }
+        let path = found.pop().unwrap();
+        let t = path.target;
+        if t == p || !dominates(t, p) || path.chain.contains(&p) || path.chain.iter().any(|&b| cold[b]) {
+            continue;
+        }
+        // the state: the dispatched value at the end of the chain
+        for &b in &path.chain {
+            state_consts(&f.blocks[b], &mut known);
+        }
+        let Some((x, ..)) = state_test(&f.blocks[*path.chain.last().unwrap()]) else { continue };
+        let Some(&state) = known.get(&x.0) else { continue };
+        match group_of.get(&(h, state, t)) {
+            Some(&g) if groups[g].2.chain == path.chain => groups[g].3.push(p),
+            Some(_) => {}
+            None => {
+                group_of.insert((h, state, t), groups.len());
+                groups.push((h, state, path, vec![p]));
+            }
+        }
+    }
+    if groups.is_empty() || !is_reducible(f) {
+        return false;
+    }
+    // per group, on the flow as it is now: the latch copy's write of the state it keeps
+    let into = crate::regalloc::preds_of(f, &reach);
+    let kept: Vec<Option<(usize, usize)>> = groups.iter().map(|(_, state, path, preds)| {
+        let (x, ..) = state_test(&f.blocks[*path.chain.last()?])?;
+        state_copy_redundant(f, &into, *state, x, path, preds)
+    }).collect();
+    // the hottest states first where the caps bite (unknown counts keep block order)
+    let heat = |g: &(usize, i64, StatePath, Vec<usize>)| g.3.iter().map(|&p| f.blocks[p].count.max(0.0)).sum::<f32>();
+    let mut heats: Vec<(usize, f32)> = groups.iter().enumerate().map(|(i, g)| (i, heat(g))).collect();
+    heats.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut per_header: HashMap<usize, usize> = HashMap::new();
+    // blocks whose terminator a redirect changed
+    let mut moved = vec![false; n];
+    let mut made = 0;
+    for (g, _) in heats {
+        let (h, _, path, preds) = &groups[g];
+        let used = per_header.entry(*h).or_insert(0);
+        if made == SELF_STATE_PER_FUNC {
+            break;
+        }
+        if *used == SELF_STATE_PER_HEADER || path.chain.iter().any(|&b| moved[b]) {
+            continue;
+        }
+        let base = f.blocks.len() as u32;
+        for (i, &b) in path.chain.iter().enumerate() {
+            let mut copy = f.blocks[b].clone();
+            match path.chain.get(i + 1) {
+                Some(&next) => copy.term.map_succs(|s| if s as usize == next { base + i as u32 + 1 } else { s }),
+                None => copy.term = Term::Jump(path.target as u32),
+            }
+            f.blocks.push(copy);
+        }
+        if let Some((i, k)) = kept[g] {
+            let copy = &mut f.blocks[base as usize + i];
+            copy.insts.remove(k);
+            copy.pos.remove(k);
+        }
+        for &p in preds {
+            f.blocks[p].term = Term::Jump(base);
+        }
+        if !is_reducible(f) {
+            f.blocks.truncate(base as usize);
+            for &p in preds {
+                f.blocks[p].term = Term::Jump(*h as u32);
+            }
+            continue;
+        }
+        // the copies run as often as the redirected predecessors, and the originals less
+        let counted = preds.iter().all(|&p| f.blocks[p].count >= 0.0);
+        let taken: f32 = preds.iter().map(|&p| f.blocks[p].count.max(0.0)).sum();
+        for (i, &b) in path.chain.iter().enumerate() {
+            let was = f.blocks[b].count;
+            let copy = if !counted { -1.0 } else if was >= 0.0 { taken.min(was) } else { taken };
+            f.blocks[base as usize + i].count = copy;
+            if was >= 0.0 {
+                f.blocks[b].count = if counted { (was - copy).max(0.0) } else { was };
+            }
+        }
+        for &p in preds {
+            moved[p] = true;
+        }
+        *used += 1;
+        made += 1;
+    }
+    if made == 0 {
+        return false;
+    }
+    // each copy next to the block that enters it
+    relayout(f);
+    true
 }
 
 pub fn same_inst(a: &Inst, b: &Inst) -> bool {
@@ -5447,6 +5821,36 @@ pub fn noalias_roots(f: &Func, ndef: &[u32]) -> (Vec<u64>, Vec<u32>, Vec<u32>) {
     (root, captured, taint)
 }
 
+/// An instruction whose destination's non-null mark (`Func::nonnull`) fold_nonnull reads: a
+/// load, an add or a subtract.
+fn carries_nonnull(i: &Inst) -> bool {
+    matches!(i, Inst::Load(..) | Inst::LoadX(..) | Inst::IBin(IOp::Add | IOp::Sub, ..) | Inst::IBinI(IOp::Add | IOp::Sub, ..))
+}
+
+/// Value numbering made each `d` of `shared` a copy of `e`: e's mark stands only if d was
+/// marked too. A mark holds where the program takes that value as a reference or an in-bounds
+/// offset; hoisting may have put it on paths where only d's unmarked twin runs (LICM lifting a
+/// typed read out of one arm next to a raw read of the same word in the other).
+fn intersect_nonnull(f: &mut Func, shared: &[(VReg, VReg)]) {
+    if shared.is_empty() || f.nonnull.is_empty() {
+        return;
+    }
+    let mut marked = vec![false; f.vregs.len()];
+    for v in &f.nonnull {
+        marked[v.0 as usize] = true;
+    }
+    let mut dropped = false;
+    for &(d, e) in shared {
+        if !marked[d.0 as usize] && marked[e.0 as usize] {
+            marked[e.0 as usize] = false;
+            dropped = true;
+        }
+    }
+    if dropped {
+        f.nonnull.retain(|v| marked[v.0 as usize]);
+    }
+}
+
 /// Expressions local_cse keeps available along a dominator path (oldest forgotten first).
 const CSE_AVAIL: usize = 48;
 
@@ -5456,6 +5860,7 @@ pub fn local_cse(options: &relax_session::Options, f: &mut Func) -> bool {
     }
     // RELAX_OPT=-cseevict: a full table takes nothing new (bisection)
     let keep_full = crate::stats::opt_off(options, "-cseevict");
+    let mut shared: Vec<(VReg, VReg)> = Vec::new();
     let n = f.blocks.len();
     let nv = f.vregs.len();
     let mut uses = Vec::new();
@@ -5809,6 +6214,10 @@ pub fn local_cse(options: &relax_session::Options, f: &mut Func) -> bool {
                 // lane as an integer (sign-extended) and as an f32
                 if let Some((e, stored)) = st.avail.iter().find(|x| x.0 == key && f.vregs[x.1 .0 as usize] == f.vregs[d.0 as usize]).map(|x| (x.1, x.3 && x.2[1] == x.1)) {
                     if e != d {
+                        // (a stored value forwarded to a load is the loaded value itself)
+                        if !stored && carries_nonnull(&b.insts[k]) {
+                            shared.push((d, e));
+                        }
                         b.insts[k] = match (fx.fact[e.0 as usize], &b.insts[k]) {
                             // a narrow load of a value a store just wrote: the load reads only the
                             // stored low bytes, extended as the load says (the stored register may
@@ -5974,6 +6383,7 @@ pub fn local_cse(options: &relax_session::Options, f: &mut Func) -> bool {
             work.push(CseWork::Enter(ch, cs, edge, bi as u32));
         }
     }
+    intersect_nonnull(f, &shared);
     changed
 }
 
@@ -6037,6 +6447,7 @@ pub fn gvn_pure(f: &mut Func) -> bool {
     let mut marks: Vec<usize> = Vec::new();
     let (mut uses, mut defs) = (Vec::new(), Vec::new());
     let mut changed = false;
+    let mut shared: Vec<(VReg, VReg)> = Vec::new();
     // (block, entering): a block's values are dropped when it is left, after its subtree
     let mut work: Vec<(u32, bool)> = vec![(0, true)];
     while let Some((bi, enter)) = work.pop() {
@@ -6088,6 +6499,9 @@ pub fn gvn_pure(f: &mut Func) -> bool {
             let cls = vregs[d.0 as usize];
             match table.get(&(key, cls)) {
                 Some(&e) => {
+                    if carries_nonnull(&b.insts[k]) {
+                        shared.push((d, e));
+                    }
                     b.insts[k] = Inst::Mov(d, e);
                     leader[d.0 as usize] = e.0;
                     changed = true;
@@ -6102,6 +6516,7 @@ pub fn gvn_pure(f: &mut Func) -> bool {
             work.push((c, true));
         }
     }
+    intersect_nonnull(f, &shared);
     changed
 }
 
@@ -8735,7 +9150,7 @@ pub struct SlotScan {
     pub reads: Vec<u32>,
     /// end of the furthest byte read
     pub rd_end: Vec<i64>,
-    /// a copy into the slot's start from another slot's start: (block, inst, source slot)
+    /// a copy into the slot's start from a bounded range of another slot: (block, inst, source slot)
     pub whole: Vec<Option<(usize, usize, u32)>>,
     /// A ret slot escaping only into one call's arguments: (block, inst). `esc` stays
     /// conservative for the other passes; forwarding counts this call as a write.
@@ -8865,7 +9280,9 @@ pub fn slot_scan_inner(f: &Func, terminal_calls: bool) -> SlotScan {
                     if ds != NONE {
                         writes[ds as usize] += 1;
                         let ss = sl(*s);
-                        if vs[d.0 as usize].1 == 0 && *n <= f.slots[ds as usize].size && ss != NONE && ss != ds && vs[s.0 as usize].1 == 0 && f.slots[ss as usize].size >= *n {
+                        let off = vs[s.0 as usize].1;
+                        if vs[d.0 as usize].1 == 0 && *n <= f.slots[ds as usize].size && ss != NONE && ss != ds
+                            && off >= 0 && off <= i64::from(f.slots[ss as usize].size) - i64::from(*n) {
                             whole[ds as usize] = Some((bi, ii, ss));
                         }
                     }
@@ -9265,6 +9682,197 @@ mod tests {
         let before = g.blocks[0].insts.clone();
         assert!(!signed_mulhi(&mut g));
         assert_eq!(g.blocks[0].insts, before);
+    }
+
+    /// A rotated three-state loop, the tokenizer's shape: `b1` is the shared latch (`x = y`, end
+    /// test), `b2` the header (load, step, first test of the dispatch on `x`). State 0 goes to
+    /// 1 on byte 1, 1 to 2 on byte 2, 2 to 0 on byte 0; every other byte stays. Returns
+    /// (function, the arms of states 0, 1, 2, the blocks that stay in them, the transitions).
+    fn state_loop() -> (Func, [u32; 3], [u32; 3], [u32; 3]) {
+        let mut f = Func::new("states".into(), 0);
+        let (end, x, y, p, ch, done) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        f.params = vec![end];
+        f.rets = vec![Cls::I, Cls::I];
+        let blocks: Vec<u32> = (0..14).map(|_| f.block()).collect();
+        let [entry, latch, header, test1, exit] = [blocks[0], blocks[1], blocks[2], blocks[3], blocks[4]];
+        let arms = [blocks[5], blocks[6], blocks[7]];
+        let stays = [blocks[8], blocks[9], blocks[10]];
+        let leaves = [blocks[11], blocks[12], blocks[13]];
+        let put = |f: &mut Func, b: u32, insts: Vec<Inst>, term: Term| {
+            let b = &mut f.blocks[b as usize];
+            b.pos = vec![0; insts.len()];
+            b.insts = insts;
+            b.term = term;
+        };
+        let c = f.vreg(Cls::I);
+        put(&mut f, entry, vec![Inst::Iconst(x, 0), Inst::Iconst(p, 0), Inst::ICmp(Cond::Eq, false, c, p, end)], Term::Branch(c, exit, header));
+        put(&mut f, latch, vec![Inst::Mov(x, y), Inst::ICmp(Cond::Eq, false, done, p, end)], Term::Branch(done, exit, header));
+        let (d0, d1) = (f.vreg(Cls::I), f.vreg(Cls::I));
+        put(&mut f, header, vec![Inst::Load(Mem::Int(1, false), ch, p, 0), Inst::IBinI(IOp::Add, IntTy { bits: 64, signed: false }, p, p, 1), Inst::ICmpI(Cond::Eq, false, d0, x, 0)], Term::Branch(d0, arms[0], test1));
+        put(&mut f, test1, vec![Inst::ICmpI(Cond::Eq, false, d1, x, 1)], Term::Branch(d1, arms[1], arms[2]));
+        put(&mut f, exit, vec![], Term::Ret(vec![x, p]));
+        for k in 0..3 {
+            let e = f.vreg(Cls::I);
+            let leaving = [1, 2, 0][k];
+            put(&mut f, arms[k], vec![Inst::ICmpI(Cond::Eq, false, e, ch, leaving)], Term::Branch(e, leaves[k], stays[k]));
+            put(&mut f, stays[k], vec![Inst::Iconst(y, k as i64)], Term::Jump(latch));
+            put(&mut f, leaves[k], vec![Inst::Iconst(y, leaving)], Term::Jump(latch));
+        }
+        f.verify().unwrap();
+        (f, arms, stays, leaves)
+    }
+
+    /// Runs `state_loop`'s instructions over `input`.
+    fn run_states(f: &Func, input: &[u8]) -> Vec<i64> {
+        let mut r = vec![0i64; f.vregs.len()];
+        r[f.params[0].0 as usize] = input.len() as i64;
+        let (mut b, mut steps) = (0usize, 0);
+        loop {
+            for i in &f.blocks[b].insts {
+                let (d, v) = match *i {
+                    Inst::Iconst(d, k) => (d, k),
+                    Inst::Mov(d, a) => (d, r[a.0 as usize]),
+                    Inst::IBinI(IOp::Add, _, d, a, k) => (d, r[a.0 as usize] + k),
+                    Inst::ICmpI(c, sg, d, a, k) => (d, cmp_i(c, sg, r[a.0 as usize], k) as i64),
+                    Inst::ICmp(c, sg, d, a, o) => (d, cmp_i(c, sg, r[a.0 as usize], r[o.0 as usize]) as i64),
+                    Inst::Load(_, d, a, _) => (d, input[r[a.0 as usize] as usize] as i64),
+                    ref other => panic!("not in the test's loop: {other:?}"),
+                };
+                r[d.0 as usize] = v;
+            }
+            b = match f.blocks[b].term {
+                Term::Jump(t) => t,
+                Term::Branch(c, t, e) => if r[c.0 as usize] != 0 { t } else { e },
+                Term::Ret(ref vs) => return vs.iter().map(|v| r[v.0 as usize]).collect(),
+                ref other => panic!("not in the test's loop: {other:?}"),
+            } as usize;
+            steps += 1;
+            assert!(steps < 1000, "the loop ends");
+        }
+    }
+
+    #[test]
+    fn a_state_that_loops_on_itself_goes_back_to_its_arm_past_the_dispatch() {
+        // Why: a tokenizer's `st = Line` ran the latch, the header and the whole dispatch
+        // before reaching the line comment's arm again (match_tokens, 2.2x rustc).
+        let (before, arms, stays, leaves) = state_loop();
+        assert!(is_reducible(&before));
+        let mut f = before.clone();
+        for b in stays.iter().chain(&leaves) {
+            f.blocks[*b as usize].count = 10.0;
+        }
+        f.blocks[1].count = 60.0;
+        assert!(specialize_state_self_loops(&mut f));
+        f.verify().unwrap();
+        assert!(is_reducible(&f), "{}", f.dump());
+        // every input of up to 6 bytes: each state at the end of input, each transition
+        let mut input = Vec::new();
+        for len in 0..=6u32 {
+            for n in 0..4u32.pow(len) {
+                input.clear();
+                input.extend((0..len).map(|k| (n / 4u32.pow(k) % 4) as u8));
+                assert_eq!(run_states(&before, &input), run_states(&f, &input), "state and position at the end of {input:?}\n{}", f.dump());
+            }
+        }
+        // blocks are renumbered by the layout: found by what they hold
+        let find = |inst: &Inst| f.blocks.iter().position(|b| b.insts.contains(inst)).unwrap() as u32;
+        let dom = crate::dom::Dom::new(&f);
+        let jump = |b: u32| match f.blocks[b as usize].term {
+            Term::Jump(t) => t,
+            ref other => panic!("block {b} ends in {other:?}"),
+        };
+        let writes_state = |b: &Block| b.insts.iter().any(|i| matches!(i, Inst::Mov(..)));
+        // the latch: the end test `p == end`
+        let latch_of = |b: &Block| b.insts.iter().any(|i| matches!(i, Inst::ICmp(..)));
+        let original = (0..f.blocks.len() as u32).find(|&b| writes_state(&f.blocks[b as usize]) && f.blocks[b as usize].count == 30.0).expect("the shared latch keeps the other edges' count");
+        for k in 0..3 {
+            let arm = find(&before.blocks[arms[k] as usize].insts[0]);
+            let y = before.blocks[stays[k] as usize].insts[0].clone();
+            let (mut own, mut other) = (0, 0);
+            for (b, blk) in f.blocks.iter().enumerate() {
+                if blk.insts.as_slice() != [y.clone()] {
+                    continue;
+                }
+                let to = jump(b as u32);
+                if dom.before((arm, 0), (b as u32, 0)) {
+                    // the arm's own stay: the latch's copy, the header's copy, the arm
+                    own += 1;
+                    assert_ne!(to, original, "state {k}: its stay takes a copy");
+                    let copy = &f.blocks[to as usize];
+                    assert!(latch_of(copy) && copy.count == 10.0, "state {k}: the latch's copy runs as often as the stay");
+                    // states 0 and 1 are reached by their own test taken: the copy's `x = y`
+                    // writes what x holds. State 2 is the dispatch's default arm: nothing proves it
+                    assert_eq!(writes_state(copy), k == 2, "state {k}: the latch copy's write of the state");
+                    let Term::Branch(_, exit, head) = copy.term else { panic!("state {k}: the copy keeps the end test") };
+                    assert!(matches!(f.blocks[exit as usize].term, Term::Ret(_)), "state {k}: the copy's exit is the loop's, with x = y done");
+                    assert_eq!(jump(head), arm, "state {k}: the header's copy jumps to the arm, no dispatch");
+                } else {
+                    other += 1;
+                    assert_eq!(to, original, "state {k}: another state's edge to it keeps the dispatch");
+                }
+            }
+            assert_eq!((own, other), (1, 1), "state {k}: one stay in the arm, one transition into it from another");
+        }
+        // an arm that writes the state keeps the copy's write
+        let (mut rewritten, _, stays, _) = state_loop();
+        let (x, junk) = (VReg(1), VReg(5));
+        rewritten.blocks[stays[0] as usize].insts.insert(0, Inst::Mov(x, junk));
+        rewritten.blocks[stays[0] as usize].pos.insert(0, 0);
+        assert!(specialize_state_self_loops(&mut rewritten));
+        let copies = rewritten.blocks.iter().filter(|b| b.insts.iter().any(|i| matches!(i, Inst::ICmp(..))) && matches!(b.term, Term::Branch(..)));
+        // (the entry block has the end test too, after its constants)
+        assert_eq!(copies.filter(|b| !b.insts.iter().any(|i| matches!(i, Inst::Mov(..) | Inst::Iconst(..)))).count(), 1, "state 1's copy alone drops the write:\n{}", rewritten.dump());
+        // a header that may not be copied: nothing changes
+        let (mut fenced, ..) = state_loop();
+        fenced.blocks[2].insts.insert(0, Inst::Fence(AtomOrd::SeqCst, false));
+        fenced.blocks[2].pos.insert(0, 0);
+        assert!(!specialize_state_self_loops(&mut fenced), "a fence in the header: left alone");
+    }
+
+    #[test]
+    fn a_value_shared_with_an_unmarked_twin_loses_its_nonnull_mark() {
+        // Why: a loop read one word as `&u8` in one arm and as `*const u8` in the other. LICM
+        // lifted both reads, CSE made the raw one a copy of the typed one, and its null test
+        // folded: a null raw pointer read as non-null. The same holds for `p.add(n)` next to
+        // `p.wrapping_add(n)`.
+        let u64_ = IntTy { bits: 64, signed: false };
+        for load in [true, false] {
+            for twin_marked in [false, true] {
+                let mut f = Func::new("twins".into(), 0);
+                let (p, n, a, b, null) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+                f.params = vec![p, n];
+                f.rets = vec![Cls::I, Cls::I];
+                f.block();
+                let made = |d: VReg| if load { Inst::Load(Mem::Int(8, false), d, p, 0) } else { Inst::IBin(IOp::Add, u64_, d, p, n) };
+                f.blocks[0].insts = vec![made(a), made(b), Inst::ICmpI(Cond::Eq, false, null, b, 0)];
+                f.blocks[0].pos = vec![0; 3];
+                f.blocks[0].term = Term::Ret(vec![a, null]);
+                // (a reference parameter: the offsets' base)
+                f.nonnull = if twin_marked { vec![p, a, b] } else { vec![p, a] };
+                assert!(local_cse(&relax_session::Options::default(), &mut f), "load {load}: the twin is shared");
+                assert!(f.blocks[0].insts.contains(&Inst::Mov(b, a)), "load {load}:\n{}", f.dump());
+                assert_eq!(f.nonnull.contains(&a), twin_marked, "load {load}: the mark stands only with both");
+                fold_nonnull(&mut f);
+                assert_eq!(f.blocks[0].insts.iter().any(|i| matches!(i, Inst::ICmpI(..))), !twin_marked, "load {load}, twin marked {twin_marked}: the null test\n{}", f.dump());
+            }
+        }
+    }
+
+    #[test]
+    fn a_cycle_with_two_entries_is_not_reducible() {
+        let mut f = Func::new("two_entries".into(), 0);
+        let c = f.vreg(Cls::I);
+        f.params = vec![c];
+        for _ in 0..4 {
+            f.block();
+        }
+        f.blocks[0].term = Term::Branch(c, 1, 2);
+        f.blocks[1].term = Term::Jump(2);
+        f.blocks[2].term = Term::Branch(c, 1, 3);
+        f.blocks[3].term = Term::Ret(vec![]);
+        assert!(!is_reducible(&f));
+        f.blocks[0].term = Term::Jump(1);
+        assert!(is_reducible(&f), "one entry: a natural loop");
     }
 
     /// A bounds check in a loop of a function with cleanups: its panic call is an invoke (it

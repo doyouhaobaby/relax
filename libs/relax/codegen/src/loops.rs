@@ -71,10 +71,10 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
             Inst::ICmp(cc, s, d, i, m) if d == c => (cc, s, i, Ok(m)),
             _ => continue,
         };
-        // continue while i < n (true edge) or i != n; `i >= n` / `i == n` on the false edge
-        let lt = match (cond, cont_on_true) {
-            (Cond::Lt, true) | (Cond::Ge, false) => true,
-            (Cond::Ne, true) | (Cond::Eq, false) => false,
+        let test = match (cond, cont_on_true) {
+            (Cond::Lt, true) | (Cond::Ge, false) => Cond::Lt,
+            (Cond::Le, true) | (Cond::Gt, false) if !signed => Cond::Le,
+            (Cond::Ne, true) | (Cond::Eq, false) => Cond::Ne,
             _ => continue,
         };
         // n is not defined in the loop (loop invariant); i has one def here: i = i + 1, or
@@ -101,26 +101,32 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
         }
         // the increment's instructions (skipped in the unrolled copies)
         let mut inc: Vec<usize> = vec![idefs[0]];
-        let it = match b.insts[idefs[0]] {
-            Inst::IBinI(IOp::Add, it, d, a, 1) if d == iv && a == iv => it,
-            Inst::Mov(d, t) if d == iv => {
-                // t = iv + 1 defined once in this block before the Mov, used only by it
+        let (it, step) = match b.insts[idefs[0]] {
+            Inst::IBinI(IOp::Add, it, _, a, step @ 1..=16) if a == iv => (it, step),
+            // Rotated lookahead test: old = next; next = old + step. Keep the copy in
+            // each body since loads before it use the preceding iteration's old value.
+            Inst::IBinI(IOp::Add, it, _, old, step @ 1..=16) if idefs[0] > 0
+                && matches!(b.insts[idefs[0] - 1], Inst::Mov(d, s) if d == old && s == iv) => (it, step),
+            Inst::Mov(_, t) => {
                 match b.insts[..idefs[0]].iter().enumerate().rev().find(|(_, i)| {
-                    let mut d2 = false;
-                    for_defs(i, |x| d2 |= x == t);
-                    d2
+                    let mut defines = false;
+                    for_defs(i, |x| defines |= x == t);
+                    defines
                 }) {
-                    Some((ti, Inst::IBinI(IOp::Add, it, _, a, 1))) if *a == iv && ndef[t.0 as usize] == 1 && nuse[t.0 as usize] == 1 => {
+                    Some((ti, Inst::IBinI(IOp::Add, it, _, a, step @ 1..=16))) if *a == iv && ndef[t.0 as usize] == 1 && nuse[t.0 as usize] == 1 => {
                         inc.push(ti);
-                        *it
+                        (*it, *step)
                     }
                     _ => continue,
                 }
             }
             _ => continue,
         };
-        // != loops of narrower counters may wrap within the type: 64-bit only
-        if !lt && it.bits != 64 {
+        // An inequality sentinel is only guaranteed reachable at unit stride. For
+        // unsigned 64-bit ordered loops the entry guard proves iv + K*step <= bound,
+        // so no skipped increment can wrap. Keep the original loop for the tail.
+        if (test == Cond::Ne && (step != 1 || it.bits != 64))
+            || ((step != 1 || test == Cond::Le) && (it.bits != 64 || signed)) {
             continue;
         }
         // a single-def value read before its def in the block carries over from the previous
@@ -145,6 +151,7 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
             }
         }
         let k: i64 = if n <= 12 { 4 } else { 2 };
+        let span = k * step;
         let h = f.blocks.len() as u32;
         let pos = f.blocks[bi].term_pos;
         let body: Vec<(Inst, u64)> = f.blocks[bi].insts[..n - 1].iter().cloned().zip(f.blocks[bi].pos[..n - 1].iter().copied()).collect();
@@ -158,12 +165,12 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
         if let Err(kc) = bound {
             hi.push(Inst::Iconst(bvreg, kc));
         }
-        hi.push(Inst::ICmp(if lt { Cond::Lt } else { Cond::Ne }, signed, g1, iv, bvreg));
+        hi.push(Inst::ICmp(test, signed, g1, iv, bvreg));
         let hb = Block { insts: hi.clone(), pos: vec![pos; hi.len()], term: Term::Branch(g1, h + 1, bi as u32), term_pos: pos, count: -1.0 };
         // H2: n - i >= K (unsigned; i < n, so no wrap)
         let (rem, g2, lim) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
         // lim = n - K: U runs while i <= lim (n - i >= K here, so n - K does not overflow)
-        let h2i = vec![Inst::IBin(IOp::Sub, U64_TY, rem, bvreg, iv), Inst::IBinI(IOp::Sub, U64_TY, lim, bvreg, k), Inst::ICmpI(Cond::Ge, false, g2, rem, k)];
+        let h2i = vec![Inst::IBin(IOp::Sub, U64_TY, rem, bvreg, iv), Inst::IBinI(IOp::Sub, U64_TY, lim, bvreg, span), Inst::ICmpI(Cond::Ge, false, g2, rem, span)];
         let h2 = Block { insts: h2i.clone(), pos: vec![pos; h2i.len()], term: Term::Branch(g2, h + 2, bi as u32), term_pos: pos, count: -1.0 };
         // U: t_j = i + j up front; copy c of the body reads i as t_(c + increments so far);
         // the increments go; i += K; loop while n - i >= K
@@ -171,7 +178,7 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
         let mut ui: Vec<Inst> = Vec::new();
         let mut up: Vec<u64> = Vec::new();
         for j in 1..=k {
-            ui.push(Inst::IBinI(IOp::Add, U64_TY, tv[j as usize], iv, j));
+            ui.push(Inst::IBinI(IOp::Add, U64_TY, tv[j as usize], iv, j * step));
             up.push(pos);
         }
         // single-def temporaries get fresh names in every copy, so single-def passes (address
@@ -251,13 +258,13 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
             }
         }
         let g4 = f.vreg(Cls::I);
-        ui.push(Inst::IBinI(IOp::Add, it, iv, iv, k));
+        ui.push(Inst::IBinI(IOp::Add, it, iv, iv, span));
         ui.push(Inst::ICmp(Cond::Le, signed, g4, iv, lim));
         up.extend([pos, pos]);
         let ub = Block { insts: ui, pos: up, term: Term::Branch(g4, h + 2, h + 3), term_pos: pos, count: -1.0 };
         // HL: the rest (< K iterations) in B, or none
         let g3 = f.vreg(Cls::I);
-        let hl = vec![Inst::ICmp(if lt { Cond::Lt } else { Cond::Ne }, signed, g3, iv, bvreg)];
+        let hl = vec![Inst::ICmp(test, signed, g3, iv, bvreg)];
         let hlb = Block { insts: hl, pos: vec![pos], term: Term::Branch(g3, bi as u32, exit), term_pos: pos, count: -1.0 };
         // outside entries into B now enter H
         for pb in 0..nb0 {
@@ -1070,6 +1077,35 @@ fn lane_group(f: &Func, bi: usize, ndef: &[u32], nuse: &[u32], members: &[bool])
     None
 }
 
+/// Follow the four incoming scalar values back along their common entry path.
+fn uniform_lane_bits(f: &Func, preds: &[Vec<u32>], mut block: u32, accs: [VReg; 4]) -> Option<u32> {
+    let mut lanes = accs.map(Some);
+    let mut bits = None;
+    for _ in 0..f.blocks.len() {
+        for i in f.blocks[block as usize].insts.iter().rev() {
+            for lane in &mut lanes {
+                let Some(v) = *lane else { continue };
+                let mut defines = false;
+                for_defs(i, |d| defines |= d == v);
+                if defines {
+                    match *i {
+                        Inst::Mov(_, x) => *lane = Some(x),
+                        Inst::Fconst(_, b, false) if bits.is_none_or(|k| k == b as u32) => {
+                            bits = Some(b as u32);
+                            *lane = None;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            if lanes.iter().all(Option::is_none) { return bits; }
+        }
+        let [prev] = preds[block as usize].as_slice() else { break };
+        block = *prev;
+    }
+    None
+}
+
 fn apply_lane_group(f: &mut Func, head: u32, members: &[bool], preds: &[Vec<u32>], bi: usize, g: LaneGroup) {
     let pos = f.blocks[bi].pos[*g.gone.last().unwrap()];
     // the vector accumulator and the vector the group adds
@@ -1102,18 +1138,27 @@ fn apply_lane_group(f: &mut Func, head: u32, members: &[bool], preds: &[Vec<u32>
     b.insts = keep_insts;
     b.pos = keep_pos;
     // entering the loop: the accumulators into the vector
-    let mut enter = vec![Inst::VSplat(va, g.accs[0])];
-    for (l, a) in g.accs.iter().enumerate().skip(1) {
-        enter.push(Inst::VInsert(va, va, l as u8, *a));
-    }
     for &p in &preds[head as usize] {
-        if members[p as usize] {
-            continue;
-        }
-        let nb = f.blocks.len() as u32;
+        if members[p as usize] { continue; }
+        let enter = if let Some(bits) = uniform_lane_bits(f, preds, p, g.accs) {
+            vec![Inst::VConst(va, bits)]
+        } else {
+            let mut pack = vec![Inst::VSplat(va, g.accs[0])];
+            for (lane, &scalar) in g.accs.iter().enumerate().skip(1) {
+                pack.push(Inst::VInsert(va, va, lane as u8, scalar));
+            }
+            pack
+        };
         let tp = f.blocks[head as usize].term_pos;
-        f.blocks.push(Block { insts: enter.clone(), pos: vec![tp; enter.len()], term: Term::Jump(head), term_pos: tp, count: -1.0 });
-        f.blocks[p as usize].term.map_succs(|s| if s == head { nb } else { s });
+        if matches!(f.blocks[p as usize].term, Term::Jump(_)) {
+            let preheader = &mut f.blocks[p as usize];
+            preheader.pos.extend(std::iter::repeat(tp).take(enter.len()));
+            preheader.insts.extend(enter);
+        } else {
+            let nb = f.blocks.len() as u32;
+            f.blocks.push(Block { pos: vec![tp; enter.len()], insts: enter, term: Term::Jump(head), term_pos: tp, count: -1.0 });
+            f.blocks[p as usize].term.map_succs(|s| if s == head { nb } else { s });
+        }
     }
     // leaving it: back out of the vector on every exit edge
     let mut leave: Vec<Inst> = Vec::new();
@@ -1671,7 +1716,12 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
         for &b in &core {
             for sc in f.blocks[b as usize].term.succs() {
                 let sb = &f.blocks[sc as usize];
-                if !mm[sc as usize] && matches!(sb.term, Term::Unreachable) && sb.insts.len() <= 8 && !sb.insts.is_empty()
+                let panic_tail = match sb.term {
+                    Term::Unreachable => true,
+                    Term::Invoke(normal, _) => matches!(f.blocks[normal as usize].term, Term::Unreachable),
+                    _ => false,
+                };
+                if !mm[sc as usize] && panic_tail && sb.insts.len() <= 8 && !sb.insts.is_empty()
                     && preds[sc as usize].len() == 1
                     && m0[preds[sc as usize][0] as usize]
                     && !loops.iter().any(|(h2, _)| *h2 == sc)
@@ -1721,7 +1771,7 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
         // loaded Option's tag in the next block, which only the copies' constant loads fold).
         let h_exit: Vec<u32> = f.blocks[h as usize].term.succs().filter(|s| !m.get(*s as usize).copied().unwrap_or(false)).collect();
         let split_ok = !relax_backend::stats::opt_off(options, "-unrollmulti");
-        let early_exit = members.iter().any(|b| *b != h && !latches.contains(b) && {
+        let early_exit = core.iter().any(|b| *b != h && !latches.contains(b) && {
             let t = &f.blocks[*b as usize].term;
             let unwind = if let Term::Invoke(_, u) = *t { Some(u) } else { None };
             t.succs().any(|s| Some(s) != unwind && !(split_ok && h_exit.contains(&s)) && !m.get(s as usize).copied().unwrap_or(false))

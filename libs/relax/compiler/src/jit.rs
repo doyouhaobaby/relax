@@ -18794,6 +18794,10 @@ fn tier1_optimize(options: &crate::options::Options, func: &mut relax_backend::r
         relax_backend::passes::live_dce(func);
         relax_backend::passes::simplify(options, func, ro, cfg.imm, cfg.cse);
     }
+    // Discharge redundant bounds edges before the unroller classifies early exits.
+    if cfg.fold && relax_codegen::ranges::fold_ranges(options, func) {
+        relax_backend::passes::simplify(options, func, ro, cfg.imm, cfg.cse);
+    }
     // loops with a small constant trip count: fully unrolled (each copy's counter a constant);
     // a second round reaches the loop around an unrolled inner one
     let mut unrolled = false;
@@ -18850,10 +18854,6 @@ fn tier1_optimize(options: &crate::options::Options, func: &mut relax_backend::r
     // Rust min/max whose second operand is never NaN: one minss/maxss (bounding boxes)
     if cfg.fold {
         relax_codegen::opt::min_max_non_nan(options, func);
-    }
-    // compares value ranges decide (bounds checks of masked / branch-limited indices)
-    if cfg.fold && relax_codegen::ranges::fold_ranges(options, func) {
-        relax_backend::passes::simplify(options, func, ro, cfg.imm, cfg.cse);
     }
     // compares a small set of possible operand values decides (tuple `lt` through Ordering)
     if cfg.fold && !relax_backend::stats::opt_off(options, "-smallsets") && relax_codegen::opt::fold_small_sets(func) {
@@ -18930,6 +18930,9 @@ fn tier1_optimize(options: &crate::options::Options, func: &mut relax_backend::r
             relax_backend::passes::live_dce(func);
         }
         relax_backend::passes::addr_modes(func);
+        if relax_codegen::opt::fold_scaled_offsets(func) {
+            relax_backend::passes::dce(func);
+        }
         // results computed early for one later use move next to it (O3)
         relax_codegen::opt::sink_single_uses(func);
         // loads only one successor's region reads move into it (the scan loop's per-element
@@ -18958,6 +18961,15 @@ fn tier1_optimize(options: &crate::options::Options, func: &mut relax_backend::r
         if !relax_backend::stats::opt_off(options, "-latedce") {
             relax_backend::passes::live_dce(func);
         }
+    }
+    // a state machine's self-looping arms jump straight back to themselves through a copy of
+    // the loop's latch and header, past the dispatch (last: every loop pass has run, and the
+    // switch lowering of the back end sees the dispatch left for the other edges);
+    // RELAX_OPT=-selfstate off
+    if cfg.fold && cfg.layout && layout_for(options, name) && relax_backend::passes::self_state_on(options) && relax_backend::passes::specialize_state_self_loops(func) {
+        verify_pass(func, "specialize_state_self_loops");
+        // the copies' dispatch compare and other values only the skipped tests read
+        relax_backend::passes::live_dce(func);
     }
     if let Some(stats) = inline_stats.filter(|s| !s.remarks_only) { stats.report(name); }
     inlined

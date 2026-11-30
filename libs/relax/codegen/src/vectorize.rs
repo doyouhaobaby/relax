@@ -166,11 +166,20 @@ enum Lane {
     F32,
     /// 32-bit integers (wrapping operations)
     I32,
+    F64,
+    I64,
 }
 
 impl Lane {
+    fn of(m: Mem) -> Option<Self> {
+        Some(match m {
+            Mem::Int(1, false) => Lane::Byte, Mem::Int(4, _) => Lane::I32, Mem::F32 => Lane::F32,
+            Mem::Int(8, _) => Lane::I64, Mem::F64 => Lane::F64, _ => return None,
+        })
+    }
+
     fn bytes(self) -> i64 {
-        if self == Lane::Byte { 1 } else { 4 }
+        match self { Lane::Byte => 1, Lane::I32 | Lane::F32 => 4, Lane::I64 | Lane::F64 => 8 }
     }
 }
 
@@ -319,13 +328,9 @@ fn stream_maps(options: &relax_session::Options, f: &mut Func, only: Option<u32>
             // plan (including a folded retry) recorded the failed check with loop_refuse.
             continue;
         };
-        let span = if options.cpu.avx2 && p.kind != Lane::Byte { 32 } else { 16 };
-        let Some(checks) = legal(f, &mut p, span, &reach, &preds, &mut reads) else {
+        let shape = cost(options, &p);
+        let Some(checks) = legal(f, &mut p, shape.span, &reach, &preds, &mut reads) else {
             // legal recorded its failed check with loop_refuse.
-            continue;
-        };
-        let Some(shape) = cost(options, &p) else {
-            relax_backend::remark::loop_refuse("cost-shape");
             continue;
         };
         emit(f, p, checks, shape);
@@ -371,6 +376,7 @@ struct Checks {
 /// Vector width, elements per vector and element-to-byte shift for emission.
 struct Shape {
     pair: bool,
+    use_cursors: bool,
     span: i64,
     lanes: i64,
     shift: i64,
@@ -593,7 +599,7 @@ fn plan<'a>(f: &Func, head: u32, members: &'a [bool], preds: &[Vec<u32>], nonlin
                 // a re-extension of a 32-bit value keeps its low 32 bits
                 Inst::Conv(Conv::IntToInt(it), d, s) if store.is_none() && it.bits == 32 && matches!(sv[s.0 as usize], Sv::Lane(_)) && kind == Some(Lane::I32) => sv[d.0 as usize] = sv[s.0 as usize],
                 Inst::Load(m, d, p, off) if store.is_none() => {
-                    let k = match m { Mem::Int(1, false) => Lane::Byte, Mem::F32 => Lane::F32, Mem::Int(4, _) => Lane::I32, _ => refuse!(element_reason(m)) };
+                    let Some(k) = Lane::of(m) else { refuse!(element_reason(m)) };
                     if kind.is_some_and(|o| o != k) { refuse!("elem-mixed"); }
                     kind = Some(k);
                     let st = stream_at!(p, off);
@@ -627,6 +633,16 @@ fn plan<'a>(f: &Func, head: u32, members: &'a [bool], preds: &[Vec<u32>], nonlin
                         _ => VX::ShrSI(VW::S, k as u8),
                     };
                     wops.push(WOp::Un(o, x));
+                    sv[d.0 as usize] = Sv::Lane(wops.len() - 1);
+                }
+                Inst::FBin(op, true, d, a, b) if store.is_none() && kind == Some(Lane::F64) => {
+                    let (Sv::Lane(x), Sv::Lane(y)) = (sv[a.0 as usize], sv[b.0 as usize]) else { refuse!("operand-shape") };
+                    let op = match op {
+                        FOp::Add => VX::FAdd(VW::D, NanBits::Host), FOp::Sub => VX::FSub(VW::D, NanBits::Host),
+                        FOp::Mul => VX::FMul(VW::D, NanBits::Host), FOp::Div => VX::FDiv(VW::D, NanBits::Host),
+                        _ => refuse!(float_op_reason(op)),
+                    };
+                    wops.push(WOp::Bin(op, x, y));
                     sv[d.0 as usize] = Sv::Lane(wops.len() - 1);
                 }
                 Inst::FBin(op, false, d, a, b2) if store.is_none() && kind == Some(Lane::F32) => {
@@ -676,7 +692,7 @@ fn plan<'a>(f: &Func, head: u32, members: &'a [bool], preds: &[Vec<u32>], nonlin
                     sv[d.0 as usize] = Sv::Lane(wops.len() - 1);
                 }
                 Inst::Store(m, p, off, s) if store.is_none() => {
-                    let k = match m { Mem::Int(1, false) => Lane::Byte, Mem::F32 => Lane::F32, Mem::Int(4, _) => Lane::I32, _ => refuse!(element_reason(m)) };
+                    let Some(k) = Lane::of(m) else { refuse!(element_reason(m)) };
                     if kind != Some(k) { refuse!(if kind.is_none() { "no-load" } else { "elem-mixed" }); }
                     let st = stream_at!(p, off);
                     let Sv::Lane(w) = sv[s.0 as usize] else { refuse!("store-not-lane") };
@@ -854,15 +870,16 @@ fn legal(f: &Func, p: &mut Plan<'_>, span: i64, reach: &[bool], preds: &[Vec<u32
 }
 
 /// Choose today's vector width and entry threshold; every legal plan has a shape.
-fn cost(options: &relax_session::Options, p: &Plan<'_>) -> Option<Shape> {
+fn cost(options: &relax_session::Options, p: &Plan<'_>) -> Shape {
     let lanes = 16 / p.sz;
     let shift = p.sz.trailing_zeros() as i64;
     // AVX2 (x64): an iteration takes two vectors per stream, side by side, which pair256
     // makes one 256-bit vector; one vector more when that many elements are left
-    let pair = options.cpu.avx2 && p.kind != Lane::Byte;
+    let use_cursors = options.target.starts_with("aarch64-") && p.kind != Lane::Byte;
+    let pair = use_cursors || (options.target.starts_with("x86_64-") && options.cpu.avx2 && p.kind != Lane::Byte);
     // the bytes of a stream an iteration reads or writes
     let span = if pair { 32 } else { 16 };
-    Some(Shape { pair, span, lanes, shift })
+    Shape { pair, use_cursors, span, lanes, shift }
 }
 
 /// Build the guards and vector blocks, preserving scalar allocation and block order.
@@ -870,7 +887,7 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
     let Plan { head, members, slots, sv, loads, store: (dst, value), wops,
         zero_guards, end_guards, lt_guards, last, sz, counts, walkers, ivs, .. } = p;
     let Checks { tail } = checks;
-    let Shape { pair, span, lanes, shift } = shape;
+    let Shape { pair, use_cursors, span, lanes, shift } = shape;
     // entry: one guard's run length against a vector's elements, so a short run (the common
     // entry of a loop over a few elements) goes to the scalar loop after two instructions;
     // guard: every check (any one failing also leaves for the scalar loop); then the vector loop
@@ -1057,6 +1074,20 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
         init.push(Inst::IBin(IOp::Or, U64_TY, safe, far, same));
         init.push(Inst::IBin(IOp::And, U64_TY, ok, ok, safe));
     }
+    // AArch64 paired Q loads/stores need one base with two immediate offsets.
+    // Each indexed stream advances one element per scalar iteration (checked by plan).
+    let mut cursors = Vec::new();
+    if use_cursors {
+        for st in loads.iter().map(|x| x.0).chain(std::iter::once(dst)) {
+            let base = Stream { disp: 0, ..st };
+            if st.iv.is_some() && !cursors.iter().any(|&(s, _)| s == base) {
+                let start = eff_of(f, &mut init, base);
+                let cursor = f.vreg(Cls::I);
+                init.push(Inst::Mov(cursor, start));
+                cursors.push((base, cursor));
+            }
+        }
+    }
     // the invariant scalars and constants in every lane, made in `at`: each goes into a vector
     // once, however many operations read it (each copy would hold a register across the loop)
     let invariants = |f: &mut Func, at: &mut Vec<Inst>| -> Vec<Option<VReg>> {
@@ -1100,6 +1131,9 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
         let mut bases: Vec<(VReg, VReg, u8, VReg)> = Vec::new();
         let mut addr_of = |f: &mut Func, wide: &mut Vec<Inst>, st: Stream| -> VReg {
             let Some(iv) = st.iv else { return st.root };
+            if let Some(&(_, cursor)) = cursors.iter().find(|(base, _)| *base == Stream { disp: 0, ..st }) {
+                return cursor;
+            }
             if let Some(b) = bases.iter().find(|b| b.0 == st.root && b.1 == iv && b.2 == st.sh) {
                 return b.3;
             }
@@ -1144,6 +1178,7 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
             wide.push(Inst::VStore(a, (dst.disp + 16 * h as i64) as i32, vectors[value][h]));
         }
         let n = n as i64;
+        for &(_, cursor) in &cursors { wide.push(Inst::IBinI(IOp::Add, U64_TY, cursor, cursor, 16 * n)); }
         for &p in &walkers { wide.push(Inst::IBinI(IOp::Add, U64_TY, p, p, 16 * n)); }
         for &c in &counts { wide.push(Inst::IBinI(IOp::Sub, U64_TY, c, c, lanes * n)); }
         for &i in &ivs { wide.push(Inst::IBinI(IOp::Add, U64_TY, i, i, lanes * n)); }
