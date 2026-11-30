@@ -1,10 +1,24 @@
 //! Expansion of `#[relax_api]` (see relax-api for what the marks mean). The item is
 //! passed through unchanged; under the using crate's `host-shims` feature the expansion adds,
 //! next to it, the extern "C" wrappers and the `relax_api` link-section entries.
+//! The hint attributes ([`relax_hint_impl`]) only check their arguments ([`hints`]).
 
 use makepad_micro_proc_macro::proc_macro::{Delimiter, Group, Spacing, TokenStream, TokenTree};
 use makepad_micro_proc_macro::TokenBuilder;
 use std::collections::BTreeMap;
+
+pub mod hints;
+
+/// A hint attribute, `name` the attribute's own: the marked item as written. Arguments
+/// [`hints::parse_relax_hint_attr`] refuses panic, which the compiler reports as the attribute's
+/// error with this text. (Not a `compile_error!` before the item: in an impl or a trait Relax
+/// finds no macro of that name, and the text would be lost.)
+pub fn relax_hint_impl(name: &str, attr: TokenStream, item: TokenStream) -> TokenStream {
+    if let Err(e) = hints::parse_relax_hint_attr(&[name], &attr.to_string()) {
+        panic!("#[relax_api::{name}]: {e}");
+    }
+    item
+}
 
 /// The attribute: `attr` its arguments, `item` the marked item.
 pub fn relax_api_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -243,6 +257,12 @@ struct Sig {
     cfg: Vec<String>,
 }
 
+/// Whether an attribute's tokens are the op mark, `relax_api` or `relax_api::relax_api`. The
+/// crate's other attributes (`relax_api::pure`, ..) are not: they stay on the fn, to be expanded.
+fn is_op_mark(attr: &[TokenTree]) -> bool {
+    is_ident(attr.first(), "relax_api") && (!is_punct(attr.get(1), ':') || is_ident(attr.get(3), "relax_api"))
+}
+
 /// Parses a fn item from `toks[i..]` (attributes included); returns the sig and the index
 /// after the fn, plus the token range of its own `#[relax_api]` attribute(s) to strip.
 fn parse_fn(toks: &[TokenTree], start: usize) -> Option<(Sig, usize, Vec<(usize, usize)>)> {
@@ -253,7 +273,7 @@ fn parse_fn(toks: &[TokenTree], start: usize) -> Option<(Sig, usize, Vec<(usize,
     while is_punct(toks.get(i), '#') {
         if let Some(TokenTree::Group(g)) = toks.get(i + 1) {
             let inner: Vec<TokenTree> = g.stream().into_iter().collect();
-            if is_ident(inner.first(), "relax_api") {
+            if is_op_mark(&inner) {
                 marked = true;
                 if let Some(TokenTree::Group(a)) = inner.last().filter(|t| matches!(t, TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis)) {
                     mark_args = a.stream().into_iter().collect();
@@ -280,7 +300,7 @@ fn parse_fn(toks: &[TokenTree], start: usize) -> Option<(Sig, usize, Vec<(usize,
             Some(TokenTree::Punct(p)) if p.as_char() == '#' => {
                 if let Some(TokenTree::Group(g)) = toks.get(i + 1) {
                     let inner: Vec<TokenTree> = g.stream().into_iter().collect();
-                    if is_ident(inner.first(), "relax_api") {
+                    if is_op_mark(&inner) {
                         marked = true;
                         if let Some(TokenTree::Group(a)) = inner.last().filter(|t| matches!(t, TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis)) {
                             mark_args = a.stream().into_iter().collect();

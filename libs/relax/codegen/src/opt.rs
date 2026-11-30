@@ -2433,7 +2433,9 @@ pub fn promote_loop_memory(f: &mut Func) -> bool {
         return false;
     }
     let mut local_tried = Vec::new();
-    let mut changed = false;
+    // The native x86 JIT benefits from carrying these fields. On AArch64 the
+    // register copies on the loop's critical path cost more than the saved loads.
+    let mut changed = cfg!(target_arch = "x86_64") && !f.slots.is_empty() && promote_indexed_fields(f);
     let one = relax_backend::stats::opt_env_off("-promoteone");
     // per loop header: the parameters tried, and the fields and write-backs promoted so far
     let mut done: std::collections::HashMap<u32, (Vec<VReg>, usize, usize)> = std::collections::HashMap::new();
@@ -2456,6 +2458,158 @@ pub fn promote_loop_memory(f: &mut Func) -> bool {
         if !progressed {
             break;
         }
+    }
+    changed
+}
+
+/// Promote fields addressed by an outer loop's bounded index into a private array.
+/// Slot taint alone is insufficient: a mutable register can hold an unrelated
+/// pointer on a different edge. Require a single definition of the actual base,
+/// and prove the entire access in bounds before speculating a preheader load.
+fn promote_indexed_fields(f: &mut Func) -> bool {
+    if !f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::IBinI(IOp::Shl, _, _, _, 1..=6))) { return false; }
+    let (preds, loops) = natural_loops(f);
+    if loops.is_empty() { return false; }
+    let nv = f.vregs.len();
+    let mut defs = vec![None; nv];
+    let mut seen = vec![false; nv];
+    for p in &f.params { seen[p.0 as usize] = true; }
+    for (b, block) in f.blocks.iter().enumerate() {
+        for (k, i) in block.insts.iter().enumerate() {
+            for_defs(i, |v| {
+                let v = v.0 as usize;
+                defs[v] = (!seen[v]).then_some((b, k));
+                seen[v] = true;
+            });
+        }
+    }
+    let def = |v: VReg| defs[v.0 as usize].map(|(b,k)| &f.blocks[b].insts[k]);
+    let slot = |v| match def(v)? { Inst::SlotAddr(_, s) => Some(*s), _ => None };
+    // At a copy of the outer counter, its unique incoming edge may have
+    // checked the old value. No definition between compare and copy is allowed.
+    let upper = |v: VReg| -> Option<u64> {
+        let (b,k) = defs[v.0 as usize]?;
+        match f.blocks[b].insts[k] {
+            Inst::Iconst(_, n) => Some(n as u64),
+            Inst::IBinI(IOp::And, ty, _, _, mask) if ty.bits == 64 => Some(mask as u64),
+            Inst::Mov(_, src) if b != 0 && preds[b].len() == 1 => {
+                let from = &f.blocks[preds[b][0] as usize];
+                let Term::Branch(c, yes, no) = from.term else { return None };
+                let Inst::ICmpI(cc, false, d, x, n) = *from.insts.last()? else { return None };
+                if yes == no || d != c || d == src || x != src { return None; }
+                let mut modified = false;
+                for i in &f.blocks[b].insts[..k] { for_defs(i, |d| modified |= d == src); }
+                if modified { return None; }
+                match (cc, yes as usize == b) {
+                    (Cond::Lt, true) | (Cond::Ge, false) => (n as u64).checked_sub(1),
+                    (Cond::Le, true) | (Cond::Gt, false) => Some(n as u64),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
+    let mut bases = vec![None; nv]; // (slot, largest byte offset, dynamic)
+    let mut has_indexed_base = false;
+    for (v, base) in bases.iter_mut().enumerate() {
+        let r = VReg(v as u32);
+        if let Some(s) = slot(r) { *base = Some((s, 0, false)); continue; }
+        let Some(Inst::IBin(IOp::Add, ty, _, a, b)) = def(r) else { continue };
+        if ty.bits != 64 { continue; }
+        for (p, i) in [(*a, *b), (*b, *a)] {
+            let Some(s) = slot(p) else { continue };
+            let Some(Inst::IBinI(IOp::Shl, ty, _, x, sh @ 1..=6)) = def(i) else { continue };
+            if ty.bits != 64 { continue; }
+            if let Some(max) = upper(*x).and_then(|hi| hi.checked_mul(1 << sh)) {
+                *base = Some((s, max, true));
+                has_indexed_base = true;
+            }
+        }
+    }
+    if !has_indexed_base { return false; }
+    let Some((_, private)) = crate::vectorize::private_slots(f) else { return false };
+    let (pre, post, _) = dom_numbers(&idoms(f));
+    let dominates = |b: usize, h: usize| pre[b] <= pre[h] && post[h] <= post[b];
+    let mut changed = false;
+    for (h, body) in &loops {
+        if *h == 0 || loops.iter().any(|(other, _)| h != other && body[*other as usize]) { continue; }
+        let blocks: Vec<_> = (0..body.len()).filter(|&b| body[b]).collect();
+        let outside: Vec<_> = f.blocks.iter().enumerate().filter(|(b, block)| !body.get(*b).copied().unwrap_or(false) && block.term.succs().any(|s| s == *h)).map(|(b, _)| b as u32).collect();
+        if outside.is_empty() || outside.iter().any(|&b| !matches!(f.blocks[b as usize].term, Term::Jump(_) | Term::Branch(..))) { continue; }
+        let mut accesses = Vec::new();
+        let mut exits = Vec::new();
+        let mut safe = true;
+        for &bi in &blocks {
+            let b = &f.blocks[bi];
+            if !matches!(b.term, Term::Jump(_) | Term::Branch(..)) { safe = false; break; }
+            for e in b.term.succs() {
+                if e as usize >= body.len() { safe = false; break; }
+                if !body[e as usize] && !exits.contains(&e) { exits.push(e); }
+            }
+            for i in &b.insts {
+                match *i {
+                    Inst::Load(m, _, p, off) | Inst::Store(m, p, off, _) => {
+                        let Some((s, max, _)) = bases[p.0 as usize] else { safe = false; break };
+                        let end = i64::from(off) + i64::from(mem_size(m));
+                        if off < 0 || max.checked_add(end as u64).is_none_or(|n| n > u64::from(f.slots[s as usize].size))
+                            || !private[s as usize] { safe = false; break; }
+                        let write = matches!(i, Inst::Store(..));
+                        if !accesses.contains(&(s, p, off, m, write)) {
+                            if accesses.len() >= PROMOTE_MAX_FIELDS * 4 { safe = false; break; }
+                            accesses.push((s, p, off, m, write));
+                        }
+                    }
+                    Inst::LoadX(..) | Inst::VLoad(..) | Inst::VLoadX(..) | Inst::VGather(..) | Inst::VTbl(..) |
+                    Inst::StorageDead(..) => { safe = false; break; }
+                    _ if is_mem_effect(i) => { safe = false; break; }
+                    _ => {}
+                }
+            }
+            if !safe { break; }
+        }
+        if !safe || exits.is_empty() { continue; }
+        let mut fields = Vec::new();
+        for &(s, p, off, m, write) in &accesses {
+            if !write || !accesses.contains(&(s, p, off, m, false)) { continue; }
+            let Some((_, _, true)) = bases[p.0 as usize] else { continue };
+            let (b,_) = defs[p.0 as usize].unwrap();
+            let end = i64::from(off) + i64::from(mem_size(m));
+            if body[b] || !dominates(b, *h as usize) { continue; }
+            if accesses.iter().any(|&(other, q, o, t, _)| other == s &&
+                (p != q || (off != o || m != t) && i64::from(o) < end && i64::from(off) < i64::from(o) + i64::from(mem_size(t)))) { continue; }
+            if fields.len() == PROMOTE_MAX_FIELDS || (fields.len() + 1) * exits.len() > PROMOTE_MAX_WRITEBACKS { break; }
+            let cls = match m { Mem::Int(..) => Cls::I, Mem::F32 => Cls::F32, Mem::F64 => Cls::F64 };
+            fields.push((p, off, m, f.vreg(cls)));
+        }
+        if fields.is_empty() { continue; }
+        let edge = |f: &mut Func, target, insts: Vec<Inst>| {
+            let pos = f.blocks[target as usize].term_pos;
+            let b = f.blocks.len() as u32;
+            f.blocks.push(Block { pos: vec![pos; insts.len()], insts, term: Term::Jump(target), term_pos: pos, count: -1.0 });
+            b
+        };
+        let init = edge(f, *h, fields.iter().map(|&(p, o, m, r)| Inst::Load(m, r, p, o)).collect());
+        for b in outside { retarget(&mut f.blocks[b as usize].term, *h, init); }
+        for &b in &blocks {
+            for i in &mut f.blocks[b].insts {
+                if let Inst::Store(m, p, o, _) | Inst::Load(m, _, p, o) = *i {
+                    if let Some(&(_, _, _, r)) = fields.iter().find(|x| (x.0, x.1, x.2) == (p, o, m)) {
+                        *i = match *i {
+                            Inst::Load(_, d, ..) => Inst::Mov(d, r),
+                            Inst::Store(Mem::Int(w, signed), _, _, v) if w < 8 =>
+                                Inst::Conv(Conv::IntToInt(IntTy { bits: w * 8, signed }), r, v),
+                            Inst::Store(_, _, _, v) => Inst::Mov(r, v),
+                            _ => unreachable!(),
+                        };
+                    }
+                }
+            }
+        }
+        for t in exits {
+            let out = edge(f, t, fields.iter().map(|&(p, o, m, r)| Inst::Store(m, p, o, r)).collect());
+            for &b in &blocks { retarget(&mut f.blocks[b].term, t, out); }
+        }
+        changed = true;
     }
     changed
 }
@@ -6187,6 +6341,45 @@ mod tests {
         sroa_rejects(&mut f, SroaReject::KindMix);
     }
 
+    #[test]
+    fn indexed_field_aliases_and_exits() {
+        let (mut f, slot) = sroa_fixture(64);
+        let [index, other, run, stop, masked, bytes, base, x, y] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params.extend([index, other, run, stop]);
+        for _ in 0..4 { f.block(); }
+        f.blocks[0].insts.extend([
+            Inst::IBinI(IOp::And, U64, masked, index, 3),
+            Inst::IBinI(IOp::Shl, U64, bytes, masked, 4),
+            Inst::IBin(IOp::Add, U64, base, slot, bytes),
+        ]);
+        f.blocks[0].term = Term::Jump(1);
+        let word = Mem::Int(8, false);
+        f.blocks[1].insts.extend([Inst::Load(word, x, base, 0), Inst::Load(word, y, base, 8),
+            Inst::Store(word, base, 8, x), Inst::Store(word, base, 0, y)]);
+        f.blocks[1].term = Term::Branch(stop, 3, 2);
+        f.blocks[2].term = Term::Branch(run, 1, 4);
+        for b in [3,4] { f.blocks[b].term = Term::Ret(vec![]); }
+        sroa_prepare(&mut f);
+        for reject in 0..4 {
+            let mut g = f.clone();
+            match reject {
+                0 => g.blocks[2].insts.push(Inst::StoreX(word, slot, other, 3, 0, x)),
+                1 => g.blocks[3].insts.push(Inst::Call(Callee::Host(Sym { id: 1, off: 0 }), vec![slot], vec![])),
+                2 => g.blocks[2].insts.push(Inst::Store(word, base, 4, x)),
+                _ => g.blocks[0].insts[1] = Inst::Mov(masked, other), // no upper bound
+            }
+            sroa_prepare(&mut g);
+            assert!(!promote_indexed_fields(&mut g), "unsafe case {reject}");
+        }
+        assert!(promote_indexed_fields(&mut f));
+        assert!(f.blocks[1].insts.iter().all(|i| matches!(i, Inst::Mov(..))));
+        for exit in [3,4] {
+            let wb = f.blocks.iter().find(|b| matches!(b.term, Term::Jump(t) if t == exit)).unwrap();
+            assert_eq!(wb.insts.iter().filter(|i| matches!(i, Inst::Store(..))).count(), 2);
+        }
+        f.verify().unwrap();
+    }
+
     /// A loop's carried field through a `&mut` parameter lives in a register when the pointer is
     /// captured only after the loop (a block the header cannot be reached from: a live split body's
     /// patched path, its guards' slow calls given the closure's pointers), and stays in memory when the
@@ -9105,15 +9298,20 @@ pub fn fold_scaled_offsets(f: &mut Func) -> bool {
     changed
 }
 
+/// Normalize the bases of adjacent accesses before forming vector snapshots. This
+/// runs after addr_modes, so a materialised base shared by vector pairs stays shared.
+pub fn fold_offset_bases(options: &relax_session::Options, f: &mut Func) -> bool {
+    let changed = !opt_off(options, "-offbase") && fold_constant_bases(f);
+    let native_vectors = options.target.starts_with("aarch64-") || options.target.starts_with("x86_64-");
+    changed | (native_vectors && !options.no_vectorize && !opt_off(options, "-snapshots") && widen_snapshots(f))
+}
+
 /// A memory access through `p = q + k` (a single-def constant offset) reads `[q + k + off]`
 /// when q still holds its value there (defined once, or not redefined between in the block): an
 /// unrolled byte loop's `lea rsi,[r12+1]; movzx edx,byte [rsi-1]` per byte was left by
 /// fold_post_increments and flatten_step_chains; p then dies (the CRC loop of ogg parse_page:
 /// four leas per four bytes). Returns whether an access changed.
-pub fn fold_offset_bases(options: &relax_session::Options, f: &mut Func) -> bool {
-    if opt_off(options, "-offbase") {
-        return false;
-    }
+fn fold_constant_bases(f: &mut Func) -> bool {
     let nv = f.vregs.len();
     let mut ndef = vec![0u32; nv];
     for p in &f.params {
@@ -10449,18 +10647,7 @@ pub fn coalesce_slot_copies(f: &mut Func, prefix: bool) -> bool {
     any
 }
 
-/// Field-wise copies become one `Copy`: in one block, loads from one base whose values only go
-/// to stores at the same distance from another base, covering a contiguous byte range of at least
-/// 16 bytes, are one copy of that range at the last store (LLVM gets there with the SLP
-/// vectorizer and memcpyopt). A derived `Clone` of a struct of `Copy` fields (an app's reconcile
-/// `MirrorEntry`, 208 bytes: 49 scalar stores and as many loads) is copied in 16-byte moves, and
-/// the copy is what slot forwarding and coalescing join along. Kept apart: ranges that may
-/// overlap each other, a write in between that may touch either range, a read in between that
-/// may see the destination's bytes early, calls and other effects in between, and a base address
-/// redefined in between.
-pub fn merge_copy_runs(f: &mut Func) -> bool {
-    const NONE: u32 = u32::MAX;
-    let sc = slot_scan(f);
+fn copy_use_counts(f: &Func) -> Vec<u32> {
     let nv = f.vregs.len();
     let mut nuse = vec![0u32; nv];
     let mut tu = Vec::new();
@@ -10474,6 +10661,139 @@ pub fn merge_copy_runs(f: &mut Func) -> bool {
             nuse[v.0 as usize] += 1;
         }
     }
+    nuse
+}
+
+/// A contiguous series of integer loads followed by their stores is a snapshot, even
+/// when the caller supplied overlapping pointers. Keep *all* vector reads before the
+/// first write. A Copy would need a disjointness proof here.
+fn widen_snapshots(f: &mut Func) -> bool {
+    fn load(i: &Inst) -> Option<(VReg, VReg, i32, u8)> {
+        match *i {
+            Inst::Load(Mem::Int(w @ (1 | 2 | 4 | 8), _), v, base, off) => Some((v, base, off, w)),
+            _ => None,
+        }
+    }
+
+    let mut uses = Vec::new();
+    let mut changed = false;
+    for bi in 0..f.blocks.len() {
+        let mut edits = Vec::new();
+        let insts = &f.blocks[bi].insts;
+        for (st, i) in insts.iter().enumerate() {
+            let Inst::Store(Mem::Int(_, _), dst, dst_off, first) = *i else { continue };
+            if st < 2 || load(&insts[st - 1]).is_none() {
+                continue;
+            }
+            // Find the load read by the first store. Earlier unrelated loads can stay.
+            let Some(start) = (0..st)
+                .rev()
+                .take_while(|&j| matches!(insts[j], Inst::Load(Mem::Int(..), ..) | Inst::LoadX(Mem::Int(..), ..)))
+                .find(|&j| matches!(insts[j], Inst::Load(_, v, ..) | Inst::LoadX(_, v, ..) if v == first))
+            else {
+                continue;
+            };
+            let n = st - start;
+            if n < 2 || n > insts.len() - st {
+                continue;
+            }
+            let Some((_, src, _, _)) = load(&insts[start + 1]) else { continue };
+            // addr_modes can fold the first access of a materialised base into [a+b].
+            let first_load = match insts[start] {
+                Inst::LoadX(Mem::Int(w @ (1 | 2 | 4 | 8), _), v, a, b, 0, off) if start > 0 => {
+                    let Inst::IBin(IOp::Add, IntTy { bits: 64, .. }, d, x, y) = insts[start - 1] else { continue };
+                    if d != src || d == a || d == b || !((a, b) == (x, y) || (a, b) == (y, x)) {
+                        continue;
+                    }
+                    (v, src, off, w)
+                }
+                ref i => match load(i) {
+                    Some(field) => field,
+                    None => continue,
+                },
+            };
+            let src_off = first_load.2;
+            if uses.is_empty() {
+                uses = copy_use_counts(f);
+            }
+            let mut bytes = 0i32;
+            for k in 0..n {
+                let field = if k == 0 { Some(first_load) } else { load(&insts[start + k]) };
+                let Some((v, base, off, w)) = field else { break };
+                if base != src
+                    || src_off.checked_add(bytes) != Some(off)
+                    || v == src
+                    || v == dst
+                    || uses[v.0 as usize] != 1
+                    || !matches!(insts[st+k],
+                        Inst::Store(Mem::Int(width, _), db, doff, val)
+                        if width == w && db == dst && val == v && dst_off.checked_add(bytes) == Some(doff))
+                {
+                    break;
+                }
+                let Some(end) = bytes.checked_add(i32::from(w)) else { break };
+                bytes = end;
+                if k + 1 == n && bytes % 16 == 0 {
+                    edits.push((start, st, src, src_off, dst, dst_off, bytes));
+                }
+            }
+        }
+        if edits.is_empty() {
+            continue;
+        }
+        changed = true;
+        let mut old = std::mem::take(&mut f.blocks[bi].insts).into_iter();
+        let mut pos = std::mem::take(&mut f.blocks[bi].pos);
+        if !pos.is_empty() {
+            pos.resize(old.len(), 0);
+        }
+        let mut next = Vec::with_capacity(old.len());
+        let mut positions = Vec::with_capacity(pos.len());
+        let mut cursor = 0;
+        for (start, st, src, so, dst, doff, bytes) in edits {
+            next.extend(old.by_ref().take(start - cursor));
+            if !pos.is_empty() {
+                positions.extend_from_slice(&pos[cursor..start]);
+            }
+            let mut stores = Vec::new();
+            for off in (0..bytes).step_by(16) {
+                let v = f.vreg(Cls::V128);
+                next.push(Inst::VLoad(v, src, so + off));
+                stores.push(Inst::VStore(dst, doff + off, v));
+                if !pos.is_empty() {
+                    positions.push(pos[start]);
+                }
+            }
+            if !pos.is_empty() {
+                positions.resize(positions.len() + stores.len(), pos[st]);
+            }
+            next.extend(stores);
+            cursor = st + (st - start);
+            old.by_ref().nth(cursor - start - 1);
+        }
+        next.extend(old);
+        if !pos.is_empty() {
+            positions.extend_from_slice(&pos[cursor..]);
+        }
+        f.blocks[bi].insts = next;
+        f.blocks[bi].pos = positions;
+    }
+    changed
+}
+
+/// Field-wise copies become one `Copy`: in one block, loads from one base whose values only go
+/// to stores at the same distance from another base, covering a contiguous byte range of at least
+/// 16 bytes, are one copy of that range at the last store (LLVM gets there with the SLP
+/// vectorizer and memcpyopt). A derived `Clone` of a struct of `Copy` fields (an app's reconcile
+/// `MirrorEntry`, 208 bytes: 49 scalar stores and as many loads) is copied in 16-byte moves, and
+/// the copy is what slot forwarding and coalescing join along. Kept apart: ranges that may
+/// overlap each other, a write in between that may touch either range, a read in between that
+/// may see the destination's bytes early, calls and other effects in between, and a base address
+/// redefined in between.
+pub fn merge_copy_runs(f: &mut Func) -> bool {
+    const NONE: u32 = u32::MAX;
+    let sc = slot_scan(f);
+    let nuse = copy_use_counts(f);
     // (base, offset, length) of two accesses: may they share a byte?
     let place = |v: VReg| -> (u32, i64) { sc.vs[v.0 as usize] };
     let may_overlap = |a: VReg, ao: i64, al: i64, b: VReg, bo: i64, bl: i64| -> bool {

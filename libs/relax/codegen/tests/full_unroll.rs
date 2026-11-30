@@ -47,6 +47,7 @@ fn eval(f: &Func, args: &[u64]) -> (Vec<u64>, Vec<u64>) {
                 Inst::IBinI(IOp::Or, _, d, a, k) => r[d.0 as usize] = r[a.0 as usize] | k as u64,
                 Inst::IBin(IOp::Shl, _, d, a, c) => r[d.0 as usize] = r[a.0 as usize] << (r[c.0 as usize] & 63),
                 Inst::IBin(IOp::Or, _, d, a, c) => r[d.0 as usize] = r[a.0 as usize] | r[c.0 as usize],
+                Inst::ICmp(Cond::Lt, false, d, a, c) => r[d.0 as usize] = (r[a.0 as usize] < r[c.0 as usize]) as u64,
                 Inst::ICmp(Cond::Eq, _, d, a, c) => r[d.0 as usize] = (r[a.0 as usize] == r[c.0 as usize]) as u64,
                 Inst::ICmpI(Cond::Eq, _, d, a, k) => r[d.0 as usize] = (r[a.0 as usize] == k as u64) as u64,
                 Inst::ICmpI(Cond::Ne, _, d, a, k) => r[d.0 as usize] = (r[a.0 as usize] != k as u64) as u64,
@@ -423,5 +424,37 @@ fn cursor_loops_over_a_pointer_agree() {
         let want = (vec![seed.count_ones() as u64, seed], vec![]);
         assert_eq!(eval(&f, &[seed, 0x5000]), want, "seed {}", seed);
         assert_eq!(eval(&g, &[seed, 0x5000]), want, "seed {} unrolled", seed);
+    }
+}
+
+#[test]
+fn two_iteration_conditional_keeps_arm_and_tail() {
+    for early_exit in [false, true] {
+        let mut f = Func::new("conditional".into(), 0);
+        let [iv, mask, acc, bit, cond, tmp] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params.extend([iv, mask, acc]);
+        f.rets.extend([Cls::I, Cls::I]);
+        for _ in 0..5 { f.block(); }
+        f.blocks[0].term = Term::Jump(1);
+        push(&mut f, 1, Inst::IBin(IOp::Add, U64, bit, iv, mask));
+        push(&mut f, 1, Inst::IBinI(IOp::And, U64, bit, bit, 1));
+        f.blocks[1].term = Term::Branch(bit, if early_exit { 4 } else { 2 }, 3);
+        push(&mut f, 2, Inst::IBinI(IOp::Mul, U64, acc, acc, 7));
+        f.blocks[2].term = Term::Jump(3);
+        push(&mut f, 3, Inst::IBin(IOp::Add, U64, acc, acc, iv));
+        push(&mut f, 3, Inst::IBinI(IOp::Add, U64, tmp, iv, 1));
+        push(&mut f, 3, Inst::Mov(iv, tmp));
+        push(&mut f, 3, Inst::ICmpI(Cond::Lt, false, cond, iv, 11));
+        f.blocks[3].term = Term::Branch(cond, 1, 4);
+        f.blocks[4].term = Term::Ret(vec![iv, acc]);
+        let original = f.clone();
+        assert!(relax_codegen::loops::unroll_loops(&Default::default(), &mut f));
+        f.verify().unwrap();
+        for start in [0, 1, 7, 10, 11, 12, u64::MAX] {
+            for mask in [0, 1] {
+                let args = [start, mask, 3];
+                assert_eq!(eval(&f, &args), eval(&original, &args), "start {start}, mask {mask}, break {early_exit}");
+            }
+        }
     }
 }

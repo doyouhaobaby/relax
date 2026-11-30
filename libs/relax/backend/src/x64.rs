@@ -1768,7 +1768,8 @@ impl<'a> Gen<'a> {
         let (at, end, over) = crate::frame::slot_layout(self.f, (self.saved + self.al.spill_bytes as i32) as i64, !crate::stats::opt_off(options, "-slotcolor"), true);
         let at: Vec<i64> = at.iter().map(|&x| x - self.saved as i64).collect();
         self.slot_off.extend(at.iter().map(|&x| x as i32));
-        self.slot_pos = crate::frame::slot_addr_positions(self.f, &at);
+        // (without slots no value is a slot address)
+        self.slot_pos = if self.f.slots.is_empty() { vec![i64::MIN; self.f.vregs.len()] } else { crate::frame::slot_addr_positions(self.f, &at) };
         let mut off = (end - self.saved as i64) as i32;
         off = (off + 7) / 8 * 8;
         // a storage aligned above rbp's 16 (laid out with room for it): its aligned address,
@@ -7365,7 +7366,10 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
         zero_above: Vec::new(),
         switch_in_range: Vec::new(),
         copy_reg: std::collections::HashMap::new(),
-        fconsts: {
+        // (a function without a float constant has an empty table)
+        fconsts: if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Fconst(..)))) {
+            Default::default()
+        } else {
             let mut nd: std::collections::HashMap<u32, (u32, u64, bool)> = std::collections::HashMap::new();
             for b in &f.blocks {
                 for i in &b.insts {

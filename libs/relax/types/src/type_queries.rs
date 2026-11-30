@@ -7,12 +7,13 @@ pub(crate) mod place_types;
 use crate::types::AliasTyKind;
 use crate::types::AliasTy;
 use crate::fxhash::HashSet;
-use crate::program::{DefId, Program};
+use crate::program::{DefId, DefKind, Program};
 use crate::query::{Fingerprint, QueryEngine, QueryError, QueryId, QueryTable};
 use crate::tcx::{Tcx, TypingEnv};
 use crate::types::{TyId, TyKind};
 use std::hash::{Hash, Hasher};
 use crate::const_eval::{ConstEvalKey, ErrorHandled, EvalToValTreeResult};
+use crate::ast::ItemKind;
 use crate::consts::GenericArg;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -285,6 +286,15 @@ impl QueryCx {
         let entries = retired.cached_len();
         let _ = crate::run_threads::spawn("run-solver-free", move || drop(retired));
         (values, entries)
+    }
+
+    /// Drops the stored type checks of the fns `done` names that nothing reads again
+    /// (`Tcx::release_checked_bodies`). A body something holds, or one with errors or missed
+    /// files (checked again, it would say another thing), is kept.
+    fn release_bodies(&self, done: &dyn Fn(DefId) -> bool) -> usize {
+        self.typeck.retire(&|&d, v| {
+            std::sync::Arc::strong_count(&v.1) > 1 || !v.1.errors.is_empty() || !v.1.deferred_misses.is_empty() || !done(d)
+        })
     }
 
     pub fn register_crates(&mut self, count: usize) {
@@ -829,6 +839,34 @@ impl Tcx {
         (Providers { tcx: self, prog }).typeck_unstored(def)
     }
 
+    /// The typeck roots whose stored body is read after their own check: the owners of anonymous
+    /// constants, whose passes ask the owner's body what it typed.
+    pub fn body_holders(prog: &Program) -> crate::fxhash::HashSet<DefId> {
+        (0..prog.defs.len() as u32).map(DefId)
+            .filter(|&d| prog.def(d).kind == DefKind::AnonConst)
+            .map(|d| crate::borrowck::body::root_owner(prog, d))
+            .collect()
+    }
+
+    /// Releases the stored type checks of crate `krate`'s fns once their checks are over (their
+    /// expression and pattern types, resolutions, adjustments and closure tables: most of what a
+    /// check holds). A body another definition's check reads stays: a constant's, a static's or
+    /// a `const fn`'s (evaluated), one that defines the hidden type of an opaque (`impl Trait`,
+    /// `async`, a type alias's) and the owners in `holders` (`body_holders`). Signatures, ADT,
+    /// trait and impl tables, constant values and hidden types are other queries' and stay. A
+    /// body asked for again is checked again. Returns how many were released.
+    ///
+    /// Safe beside other crates' checks: only values nothing holds go.
+    pub fn release_checked_bodies(&self, prog: &Program, krate: u32, holders: &crate::fxhash::HashSet<DefId>) -> usize {
+        self.queries.release_bodies(&|d| {
+            let def = prog.def(d);
+            def.krate == krate && matches!(def.kind, DefKind::Fn | DefKind::AssocFn) && !holders.contains(&d)
+                && prog.opaque_types_defined_by.get(&d).is_none_or(|o| o.is_empty())
+                // (read from the AST: a query here would run under the table's lock)
+                && { let ast = &prog.files[def.file as usize].ast; matches!(ast.item(def.item).kind, ItemKind::Fn(sig, _, _) if !ast.fn_sig(sig).konst) }
+        })
+    }
+
     /// typeck's value of `def` when the query holds it now (nothing is checked).
     pub fn typeck_peek(&self, prog: &Program, def: DefId) -> Option<std::sync::Arc<crate::typeck::Body>> {
         let def = typeck_root_def_id(prog, def);
@@ -1054,6 +1092,38 @@ mod tests {
             assert_eq!(tcx.dcx.err_count(), 1);
         }
         tcx.dcx.flush_delayed();
+    }
+
+    #[test]
+    fn release_drops_the_checked_fn_bodies_nothing_reads_again() {
+        let (prog, tcx, user) = crate::borrowck::mir_source_tests::load_source("#![no_std]
+            const fn width() -> usize { 2 }
+            fn plain(x: u8) -> u8 { x }
+            fn held(a: [u8; 1 + 1]) -> [u8; 2] { let b: [u8; 2] = a; b }
+            fn opaque() -> impl Copy { 1u8 }
+            fn broken() -> u8 { false }
+            const LEN: usize = width();", 2021, "release");
+        let all: Vec<DefId> = ["width", "plain", "held", "opaque", "broken", "LEN"].iter().map(|n| {
+            (0..prog.defs.len()).map(|i| DefId(i as u32)).find(|&d| prog.def(d).krate == user && prog.name(d) == *n).unwrap()
+        }).collect();
+        let checked: Vec<Vec<String>> = all.iter().map(|&d| tcx.typeck(&prog, d).errors.to_vec()).collect();
+        assert_eq!(checked.iter().map(Vec::len).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 0], "{checked:?}");
+        let holders = Tcx::body_holders(&prog);
+        assert!(holders.contains(&all[2]), "the owner of an anonymous constant (an array length)");
+        let krate = user;
+        assert_eq!(tcx.release_checked_bodies(&prog, krate + 1, &holders), 0, "another crate's release");
+        let plain = tcx.typeck(&prog, all[1]);
+        assert_eq!(tcx.release_checked_bodies(&prog, krate, &holders), 0, "a body something holds stays");
+        drop(plain);
+        assert_eq!(tcx.release_checked_bodies(&prog, krate, &holders), 1);
+        let kept: Vec<bool> = all.iter().map(|&d| tcx.typeck_peek(&prog, d).is_some()).collect();
+        // only `plain` goes: the const fn, the anonymous constant's owner, the opaque's definer,
+        // the body with an error and the constant stay
+        assert_eq!(kept, [true, false, true, true, true, true]);
+        assert!(tcx.fn_sig(&prog, all[1]).is_some(), "its signature stays");
+        // asked for again, it is checked again
+        let again = tcx.typeck(&prog, all[1]);
+        assert!(again.errors.is_empty() && again.ret == tcx.tys.u8_, "{:?}", again.errors);
     }
 
     #[test]

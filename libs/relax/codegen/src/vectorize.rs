@@ -1,8 +1,315 @@
-//! Stream-map loop vectorisation: planning, legality, cost and emission.
+//! Stream-map loop vectorisation and packing independent straight-line f64 expressions.
 
 use crate::loops::{head_pos, U64_TY};
 use relax_backend::regalloc::{for_defs, for_uses};
 use relax_backend::rir::*;
+use std::collections::{HashMap, HashSet};
+
+/// One operation per lane, in the scalar operand order. In particular MinLt and
+/// MinNum are different on unordered inputs. No reassociation or contraction.
+fn double_op(i: &Inst) -> Option<(VX, VReg, VReg, VReg)> {
+    use {NanBits::Host, VW::D};
+    Some(match *i {
+        Inst::FBin(op, true, d, a, b) => (
+            match op {
+                FOp::Add => VX::FAdd(D, Host),
+                FOp::Sub => VX::FSub(D, Host),
+                FOp::Mul => VX::FMul(D, Host),
+                FOp::Div => VX::FDiv(D, Host),
+                FOp::Min => VX::FMinNum(D),
+                FOp::Max => VX::FMaxNum(D),
+                FOp::MinLt => VX::FMinLt(D),
+                FOp::MaxGt => VX::FMaxGt(D),
+            },
+            d,
+            a,
+            b,
+        ),
+        Inst::FUnary(op, true, d, a) => (
+            match op {
+                FUn::Abs => VX::FAbs(D),
+                FUn::Sqrt => VX::FSqrt(D, Host),
+                FUn::Neg => VX::FNeg(D),
+                _ => return None,
+            },
+            d,
+            a,
+            a,
+        ),
+        _ => return None,
+    })
+}
+
+fn double_constant(v: VReg, insts: &[Inst], defs: &HashMap<VReg, usize>) -> Option<u64> {
+    match *insts.get(*defs.get(&v)?)? {
+        Inst::Fconst(_, bits, true) => Some(bits),
+        _ => None,
+    }
+}
+
+type Lanes = (VReg, VReg);
+struct DoubleTree {
+    // Children precede their parent. Leaves read the original scalar registers.
+    nodes: Vec<(Lanes, Option<(VX, usize, usize)>)>,
+    cached: HashMap<Lanes, usize>,
+}
+
+impl DoubleTree {
+    fn collect(&mut self, pair: Lanes, insts: &[Inst], defs: &HashMap<VReg, usize>) -> Option<usize> {
+        if let Some(&idx) = self.cached.get(&pair) {
+            return Some(idx);
+        }
+        // Bound speculative work per seed, including the depth before the first leaf.
+        if self.cached.len() == 96 {
+            return None;
+        }
+        self.cached.insert(pair, usize::MAX);
+        let op = |v| defs.get(&v).and_then(|&i| double_op(&insts[i]));
+        let node = match (op(pair.0), op(pair.1)) {
+            (Some((x, _, a, b)), Some((y, _, c, d))) if x == y && pair.0 != pair.1 => {
+                let left = self.collect((a, c), insts, defs)?;
+                let right = if x.arity() == 1 { left } else { self.collect((b, d), insts, defs)? };
+                Some((x, left, right))
+            }
+            _ => None,
+        };
+        let idx = self.nodes.len();
+        self.nodes.push((pair, node));
+        self.cached.insert(pair, idx);
+        Some(idx)
+    }
+
+    /// Every scalar instruction removed belongs exclusively to this pair of trees.
+    /// Shared subexpressions within the same pair are computed once; an outside
+    /// consumer or a dependence through a scalar leaf keeps the original trees.
+    fn profitable(&self, uses: &[u32], defs: &HashMap<VReg, usize>, insts: &[Inst]) -> bool {
+        let mut removed = HashSet::new();
+        let mut reads = HashMap::<VReg, u32>::new();
+        let mut inputs = HashSet::new();
+        let mut overhead = 4; // two 64-bit extracts and bit casts
+        for &((lo, hi), node) in &self.nodes {
+            if node.is_some() {
+                for v in [lo, hi] {
+                    if !removed.insert(v) {
+                        return false;
+                    }
+                    for_uses(&insts[defs[&v]], |r| *reads.entry(r).or_default() += 1);
+                }
+            } else {
+                inputs.extend([lo, hi]);
+                let constant = double_constant(lo, insts, defs);
+                overhead += if lo == hi || constant.is_some() && constant == double_constant(hi, insts, defs) { 2 } else { 4 };
+            }
+        }
+        let &(roots, _) = self.nodes.last().unwrap();
+        let ops = removed.len() / 2;
+        ops >= 6
+            && ops > overhead
+            && removed.is_disjoint(&inputs)
+            && removed.iter().all(|&v| v == roots.0 || v == roots.1 || uses[v.0 as usize] == *reads.get(&v).unwrap_or(&0))
+    }
+
+    fn emit(&self, f: &mut Func, insts: &[Inst], defs: &HashMap<VReg, usize>) -> Vec<Inst> {
+        let mut out = Vec::new();
+        let mut vectors = Vec::new();
+        for &((lo, hi), node) in &self.nodes {
+            let v = f.vreg(Cls::V128);
+            if let Some((op, a, b)) = node {
+                out.push(Inst::VX(op, v, vectors[a], vectors[b]));
+            } else {
+                let constant = |v| double_constant(v, insts, defs);
+                let bits = |f: &mut Func, s, out: &mut Vec<Inst>| {
+                    let r = f.vreg(Cls::I);
+                    out.push(match constant(s) {
+                        Some(n) => Inst::Iconst(r, n as i64),
+                        None => Inst::Conv(Conv::FToBits(true), r, s),
+                    });
+                    r
+                };
+                let k = constant(lo);
+                if lo == hi || (k.is_some() && k == constant(hi)) {
+                    if let Some(n) = k.filter(|&n| n as u32 == (n >> 32) as u32) {
+                        out.push(Inst::VConst(v, n as u32));
+                    } else {
+                        let a = bits(f, lo, &mut out);
+                        out.push(Inst::VX(VX::Splat(VW::D), v, a, a));
+                    }
+                } else {
+                    let (a, b) = (bits(f, lo, &mut out), bits(f, hi, &mut out));
+                    let t = f.vreg(Cls::V128);
+                    out.push(Inst::VX(VX::FromLo64, t, a, a));
+                    out.push(Inst::VX(VX::Insert(VW::D, 1), v, t, b));
+                }
+            }
+            vectors.push(v);
+        }
+        let ((lo, hi), _) = *self.nodes.last().unwrap();
+        let v = *vectors.last().unwrap();
+        for (lane, dst) in [lo, hi].into_iter().enumerate() {
+            let bits = f.vreg(Cls::I);
+            out.push(Inst::VX(VX::Extract(VW::D, lane as u8), bits, v, v));
+            out.push(Inst::Conv(Conv::BitsToF(true), dst, bits));
+        }
+        out
+    }
+}
+
+/// Schedule complete tree pairs at the later root, before either scalar result is observed.
+fn plan_double_region(
+    f: &mut Func,
+    region: &[Inst],
+    uses: &[u32],
+    start: usize,
+    removed_at: &mut [bool],
+    insert: &mut HashMap<usize, Vec<Inst>>,
+) {
+    let mut defs = HashMap::new();
+    let mut first_use = HashMap::new();
+    let mut seeds = Vec::new();
+    let mut local_uses = HashMap::<VReg, u32>::new();
+    // RIR registers are mutable. Within a region we require a single version:
+    // no repeated definition and no read of the incoming version before a definition.
+    let mut unique = true;
+    for (i, inst) in region.iter().enumerate() {
+        for_uses(inst, |v| {
+            first_use.entry(v).or_insert(i);
+            *local_uses.entry(v).or_default() += 1;
+        });
+        for_defs(inst, |v| unique &= defs.insert(v, i).is_none() && !first_use.contains_key(&v));
+        if let Inst::FBin(_, true, _, a, b) = *inst {
+            if a != b {
+                seeds.push((a, b));
+            }
+        }
+    }
+    if !unique {
+        return;
+    }
+    // A common scalar consumer provides a pair; independent live-outs with
+    // the same operation (e.g. two returned coordinates) also provide one.
+    let mut live_out = HashMap::new();
+    for inst in region {
+        if let Some((op, d, _, _)) = double_op(inst) {
+            if uses[d.0 as usize] > *local_uses.get(&d).unwrap_or(&0) {
+                if let Some(prev) = live_out.insert(op, d) {
+                    seeds.push((prev, d));
+                }
+            }
+        }
+    }
+    for (lo, hi) in seeds.into_iter().rev() {
+        let (Some(&a), Some(&b)) = (defs.get(&lo), defs.get(&hi)) else { continue };
+        let at = a.max(b);
+        if removed_at[a]
+            || removed_at[b]
+            || first_use.get(&lo).is_some_and(|&u| u <= at)
+            || first_use.get(&hi).is_some_and(|&u| u <= at)
+        {
+            continue;
+        }
+        let (Some((x, ..)), Some((y, ..))) = (double_op(&region[a]), double_op(&region[b])) else { continue };
+        if x != y {
+            continue;
+        }
+        let mut tree = DoubleTree { nodes: Vec::new(), cached: HashMap::new() };
+        if tree.collect((lo, hi), region, &defs).is_none() || !tree.profitable(uses, &defs, region) {
+            continue;
+        }
+        let removed: Vec<_> = tree.nodes.iter().filter(|n| n.1.is_some()).flat_map(|&((l, h), _)| [defs[&l], defs[&h]]).collect();
+        if removed.iter().any(|&i| removed_at[i]) {
+            continue;
+        }
+        insert.insert(start + at, tree.emit(f, region, &defs));
+        for i in removed {
+            removed_at[i] = true;
+        }
+    }
+}
+
+fn pack_double_trees(f: &mut Func) -> bool {
+    // Avoid allocating any per-register tables for ordinary integer or short FP blocks.
+    let candidates: Vec<_> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.insts.iter().filter(|i| double_op(i).is_some()).take(12).count() == 12)
+        .map(|(i, _)| i)
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    let mut uses = vec![0u32; f.vregs.len()];
+    let mut slots = vec![None; f.vregs.len()];
+    let mut seen = vec![false; f.vregs.len()];
+    for &v in &f.params {
+        seen[v.0 as usize] = true;
+    }
+    for b in &f.blocks {
+        for i in &b.insts {
+            for_uses(i, |v| uses[v.0 as usize] += 1);
+            for_defs(i, |v| {
+                let vi = v.0 as usize;
+                slots[vi] = match *i {
+                    Inst::SlotAddr(_, s) if !seen[vi] => Some(f.slots[s as usize].size),
+                    _ => None,
+                };
+                seen[vi] = true;
+            });
+        }
+        let mut regs = Vec::new();
+        relax_backend::regalloc::term_uses(&b.term, &mut regs);
+        for v in regs {
+            uses[v.0 as usize] += 1;
+        }
+    }
+    let mut changed = false;
+    for bi in candidates {
+        let old = std::mem::take(&mut f.blocks[bi].insts);
+        let mut removed_at = vec![false; old.len()];
+        let mut insert = HashMap::new();
+        // Only fixed, in-bounds reads of known stack slots can occur between trees.
+        // No stores (including atomics), FP environment operations, calls or traps.
+        let barrier = |i: &Inst| match *i {
+            Inst::Load(Mem::F64, _, base, off) => !slots[base.0 as usize].is_some_and(|n| off >= 0 && off as u64 + 8 <= n as u64),
+            Inst::SlotAddr(..) | Inst::Fconst(_, _, true) => false,
+            _ => double_op(i).is_none(),
+        };
+        let mut start = 0;
+        while start < old.len() {
+            let end = start + old[start..].iter().position(&barrier).unwrap_or(old.len() - start);
+            let region = &old[start..end];
+            if region.len() >= 12 {
+                plan_double_region(f, region, &uses, start, &mut removed_at[start..end], &mut insert);
+            }
+            start = end + 1;
+        }
+        if insert.is_empty() {
+            f.blocks[bi].insts = old;
+            continue;
+        }
+        changed = true;
+        let b = &mut f.blocks[bi];
+        let mut pos = std::mem::take(&mut b.pos);
+        if !pos.is_empty() {
+            pos.resize(old.len(), 0);
+        }
+        for (i, inst) in old.into_iter().enumerate() {
+            if let Some(ops) = insert.remove(&i) {
+                if !pos.is_empty() {
+                    b.pos.resize(b.pos.len() + ops.len(), pos[i]);
+                }
+                b.insts.extend(ops);
+            }
+            if !removed_at[i] {
+                b.insts.push(inst);
+                if !pos.is_empty() {
+                    b.pos.push(pos[i]);
+                }
+            }
+        }
+    }
+    changed
+}
 
 /// Record the failed check without changing the planner's result.
 macro_rules! refuse {
@@ -149,6 +456,10 @@ enum Sv {
     Addr(VReg, i64),
     /// a 32-bit constant (its low 32 bits)
     K(u32),
+    Double(u64),
+    /// The active counter plus an invariant row index, before byte scaling.
+    Row(VReg, VReg, i64),
+    RowScaled(VReg, VReg, i64, u8),
     /// `(root + off) << shift`: a counter scaled to bytes
     Scaled(VReg, i64, u8),
     /// the address `base + ((counter + off) << shift)` of an indexed stream: (base, counter, off bytes, shift)
@@ -213,6 +524,9 @@ enum WOp {
     Splat(VReg),
     /// a 32-bit constant in every lane
     Const(u32),
+    Double(u64),
+    /// Per-lane conversion of the integer counter, including its scalar offset.
+    Index(VReg, i64, IntTy),
     /// lanes of the mask (first) picking the second's lane, else the third's
     Sel(usize, usize, usize),
     /// the lanes of a computed vector read as another kind (a float's bits)
@@ -235,7 +549,8 @@ enum Wt {
 /// The lane kind of widened value `k` of a loop of `kind` elements.
 fn wtype(wops: &[WOp], vregs: &[Cls], kind: Lane, k: usize) -> Wt {
     match wops[k] {
-        WOp::Load(_) => if kind == Lane::F32 { Wt::F } else { Wt::I },
+        WOp::Index(..) | WOp::Double(_) => Wt::F,
+        WOp::Load(_) => if matches!(kind, Lane::F32 | Lane::F64) { Wt::F } else { Wt::I },
         WOp::Bin(VX::FCmp(..), ..) => Wt::M,
         WOp::Bin(..) => Wt::F,
         WOp::Int(VX::ICmp(..), ..) => Wt::M,
@@ -246,7 +561,7 @@ fn wtype(wops: &[WOp], vregs: &[Cls], kind: Lane, k: usize) -> Wt {
         WOp::Int(..) => Wt::I,
         WOp::Un(VX::FNeg(_) | VX::FAbs(_) | VX::FSqrt(..), _) => Wt::F,
         WOp::Un(..) => Wt::I,
-        WOp::Splat(r) => if vregs[r.0 as usize] == Cls::F32 { Wt::F } else { Wt::I },
+        WOp::Splat(r) => if matches!(vregs[r.0 as usize], Cls::F32 | Cls::F64) { Wt::F } else { Wt::I },
         WOp::Const(_) => Wt::Any,
         WOp::Sel(_, a, b) => match wtype(wops, vregs, kind, a) {
             Wt::Any => wtype(wops, vregs, kind, b),
@@ -273,14 +588,20 @@ fn wtype(wops: &[WOp], vregs: &[Cls], kind: Lane, k: usize) -> Wt {
 /// lanes also compare, blend, and read a float's bits; a body that branches only to pick values
 /// is widened as a copy with those branches folded into selects.
 pub(crate) fn vectorize_stream_maps(options: &relax_session::Options, f: &mut Func) -> bool {
-    stream_maps(options, f, None)
+    let mut changed = stream_maps(options, f, None);
+    if options.target.starts_with("aarch64-") || options.target.starts_with("x86_64-") {
+        if !relax_backend::stats::opt_off(options, "-f64slp") {
+            changed |= pack_double_trees(f);
+        }
+    }
+    changed
 }
 
 /// The stream-map vectoriser over every loop of `f`, or (`only`) over the loop at that head alone:
 /// a copy whose value branches were folded, tried without a remark of its own (its checks and
 /// verdict go to the remark of the loop it came from).
 fn stream_maps(options: &relax_session::Options, f: &mut Func, only: Option<u32>) -> bool {
-    if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Store(Mem::Int(1, false) | Mem::Int(4, _) | Mem::F32, ..)))) {
+    if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Store(Mem::Int(1, false) | Mem::Int(4, _) | Mem::F32 | Mem::F64, ..)))) {
         return false;
     }
     let reach = relax_backend::regalloc::reachable(f);
@@ -356,6 +677,7 @@ struct Plan<'a> {
     kind: Lane,
     loads: Vec<(Stream, usize)>,
     store: (Stream, usize),
+    row: Option<VReg>,
     wops: Vec<WOp>,
     zero_guards: Vec<(VReg, i64)>,
     end_guards: Vec<(VReg, i64, VReg, i64)>,
@@ -450,7 +772,15 @@ fn plan<'a>(f: &Func, head: u32, members: &'a [bool], preds: &[Vec<u32>], nonlin
     for &v in &roots {
         sv[v.0 as usize] = Sv::Addr(v, 0);
     }
+    // A pure grid fill first uses the counter as data, before any load could set
+    // the lane width. Its destination supplies that type. Mixed widths still fail.
+    let grid_kind = chain.iter().flat_map(|&b| &f.blocks[b as usize].insts).find_map(|i| match i {
+        Inst::Store(m @ (Mem::F32 | Mem::F64), ..) => Lane::of(*m),
+        _ => None,
+    });
     let mut kind: Option<Lane> = None;
+    let mut row = None;
+    let mut row_addr = None;
     // zero tests (a counter reaching zero, a pointer being null): (root, offset from its entry value)
     let mut zero_guards: Vec<(VReg, i64)> = Vec::new();
     // equality tests of two inputs: (a, offset, b, offset)
@@ -481,20 +811,24 @@ fn plan<'a>(f: &Func, head: u32, members: &'a [bool], preds: &[Vec<u32>], nonlin
     // computed vector of that kind, a loop-invariant scalar or a constant (numbers only)
     macro_rules! lane_of {
         ($v:expr, $t:expr) => {{
-            let cls = if $t == Wt::F { Cls::F32 } else { Cls::I };
+            let cls = if $t != Wt::F { Cls::I } else if kind == Some(Lane::F64) { Cls::F64 } else { Cls::F32 };
             let k = match sv[$v.0 as usize] {
                 Sv::Lane(k) => k,
                 Sv::Addr(r, 0) if $t != Wt::M && roots.contains(&r) && f.vregs[r.0 as usize] == cls => {
                     wops.push(WOp::Splat(r));
                     wops.len() - 1
                 }
-                Sv::K(c) if $t != Wt::M => {
+                Sv::Double(c) if cls == Cls::F64 => {
+                    wops.push(WOp::Double(c));
+                    wops.len() - 1
+                }
+                Sv::K(c) if $t != Wt::M && cls != Cls::F64 => {
                     wops.push(WOp::Const(c));
                     wops.len() - 1
                 }
                 _ => refuse!("operand-shape"),
             };
-            let t = wtype(&wops, &f.vregs, Lane::F32, k);
+            let t = wtype(&wops, &f.vregs, kind.unwrap(), k);
             if t != $t && !(t == Wt::Any && $t != Wt::M) { refuse!("operand-lane-type"); }
             k
         }};
@@ -544,6 +878,10 @@ fn plan<'a>(f: &Func, head: u32, members: &'a [bool], preds: &[Vec<u32>], nonlin
                     sv[d.0 as usize] = Sv::Addr(r, off);
                 }
                 Inst::IBinI(IOp::Shl, it, d, s, k @ 1..=3) if it == U64_TY => {
+                    if let Sv::Row(iv, bias, off) = sv[s.0 as usize] {
+                        sv[d.0 as usize] = Sv::RowScaled(iv, bias, off, k as u8);
+                        continue;
+                    }
                     let Sv::Addr(r, off) = sv[s.0 as usize] else { refuse!("addr-not-affine") };
                     if !roots.contains(&r) { refuse!("addr-not-root"); }
                     sv[d.0 as usize] = Sv::Scaled(r, off, k as u8);
@@ -557,6 +895,21 @@ fn plan<'a>(f: &Func, head: u32, members: &'a [bool], preds: &[Vec<u32>], nonlin
                     let Some(disp) = off.checked_mul(1 << sh) else { refuse!("addr-overflow") };
                     if !roots.contains(&base) || base == iv { refuse!(if !roots.contains(&base) { "addr-not-root" } else { "addr-index-alias" }); }
                     sv[d.0 as usize] = Sv::Ptr(base, iv, disp, sh);
+                }
+                Inst::IBin(IOp::Add, it, d, a, b) if it == U64_TY && grid_kind.is_some() => {
+                    match (sv[a.0 as usize], sv[b.0 as usize]) {
+                        (Sv::Addr(iv, off), Sv::Addr(bias, 0)) if defined[iv.0 as usize] && !defined[bias.0 as usize] =>
+                            sv[d.0 as usize] = Sv::Row(iv, bias, off),
+                        (Sv::Addr(bias, 0), Sv::Addr(iv, off)) if defined[iv.0 as usize] && !defined[bias.0 as usize] =>
+                            sv[d.0 as usize] = Sv::Row(iv, bias, off),
+                        (Sv::Addr(base, 0), Sv::RowScaled(iv, bias, off, sh)) |
+                        (Sv::RowScaled(iv, bias, off, sh), Sv::Addr(base, 0)) if row_addr.is_none() => {
+                            let Some(disp) = off.checked_mul(1 << sh) else { refuse!("addr-overflow") };
+                            row_addr = Some((d, bias));
+                            sv[d.0 as usize] = Sv::Ptr(base, iv, disp, sh);
+                        }
+                        _ => refuse!("addr-index-shape"),
+                    }
                 }
                 Inst::ICmp(c @ (Cond::Lt | Cond::Ge), sg, d, a, b2) => {
                     let Term::Branch(cv, t, e) = block.term else { refuse!("guard-not-branch") };
@@ -596,6 +949,16 @@ fn plan<'a>(f: &Func, head: u32, members: &'a [bool], preds: &[Vec<u32>], nonlin
                 }
                 Inst::Iconst(d, k) if store.is_none() => sv[d.0 as usize] = Sv::K(k as u32),
                 Inst::Fconst(d, bits, false) if store.is_none() => sv[d.0 as usize] = Sv::K(bits as u32),
+                Inst::Fconst(d, bits, true) if store.is_none() => sv[d.0 as usize] = Sv::Double(bits),
+                Inst::Conv(Conv::IntToF(it, double), d, a) if store.is_none() => {
+                    let lane = if double { Lane::F64 } else { Lane::F32 };
+                    if grid_kind != Some(lane) || kind.is_some_and(|k| k != lane) { refuse!("elem-mixed"); }
+                    let Sv::Addr(iv, off) = sv[a.0 as usize] else { refuse!("index-conversion") };
+                    if off < 0 || !matches!(it.bits, 8 | 16 | 32 | 64) { refuse!("index-domain"); }
+                    kind = Some(lane);
+                    wops.push(WOp::Index(iv, off, it));
+                    sv[d.0 as usize] = Sv::Lane(wops.len() - 1);
+                }
                 // a re-extension of a 32-bit value keeps its low 32 bits
                 Inst::Conv(Conv::IntToInt(it), d, s) if store.is_none() && it.bits == 32 && matches!(sv[s.0 as usize], Sv::Lane(_)) && kind == Some(Lane::I32) => sv[d.0 as usize] = sv[s.0 as usize],
                 Inst::Load(m, d, p, off) if store.is_none() => {
@@ -603,6 +966,7 @@ fn plan<'a>(f: &Func, head: u32, members: &'a [bool], preds: &[Vec<u32>], nonlin
                     if kind.is_some_and(|o| o != k) { refuse!("elem-mixed"); }
                     kind = Some(k);
                     let st = stream_at!(p, off);
+                    if row_addr.is_some() { refuse!("row-address-use"); }
                     wops.push(WOp::Load(st));
                     loads.push((st, wops.len() - 1));
                     sv[d.0 as usize] = Sv::Lane(wops.len() - 1);
@@ -635,18 +999,18 @@ fn plan<'a>(f: &Func, head: u32, members: &'a [bool], preds: &[Vec<u32>], nonlin
                     wops.push(WOp::Un(o, x));
                     sv[d.0 as usize] = Sv::Lane(wops.len() - 1);
                 }
-                Inst::FBin(op, true, d, a, b) if store.is_none() && kind == Some(Lane::F64) => {
-                    let (Sv::Lane(x), Sv::Lane(y)) = (sv[a.0 as usize], sv[b.0 as usize]) else { refuse!("operand-shape") };
-                    let op = match op {
-                        FOp::Add => VX::FAdd(VW::D, NanBits::Host), FOp::Sub => VX::FSub(VW::D, NanBits::Host),
-                        FOp::Mul => VX::FMul(VW::D, NanBits::Host), FOp::Div => VX::FDiv(VW::D, NanBits::Host),
-                        _ => refuse!(float_op_reason(op)),
+                Inst::FBin(_, true, ..) | Inst::FUnary(_, true, ..) if store.is_none() && kind == Some(Lane::F64) => {
+                    let Some((op, d, a, b)) = double_op(i) else { refuse!("op-f64"); };
+                    let x = lane_of!(a, Wt::F);
+                    let w = if matches!(i, Inst::FUnary(..)) { WOp::Un(op, x) } else {
+                        let y = lane_of!(b, Wt::F);
+                        WOp::Bin(op, x, y)
                     };
-                    wops.push(WOp::Bin(op, x, y));
+                    wops.push(w);
                     sv[d.0 as usize] = Sv::Lane(wops.len() - 1);
                 }
                 Inst::FBin(op, false, d, a, b2) if store.is_none() && kind == Some(Lane::F32) => {
-                    let o = match op { FOp::Add => VX::FAdd(VW::S, NanBits::Host), FOp::Sub => VX::FSub(VW::S, NanBits::Host), FOp::Mul => VX::FMul(VW::S, NanBits::Host), FOp::Div => VX::FDiv(VW::S, NanBits::Host), FOp::MinLt => VX::FMinLt(VW::S), FOp::MaxGt => VX::FMaxGt(VW::S), _ => refuse!(float_op_reason(op)) };
+                    let o = match op { FOp::Add => VX::FAdd(VW::S, NanBits::Host), FOp::Sub => VX::FSub(VW::S, NanBits::Host), FOp::Mul => VX::FMul(VW::S, NanBits::Host), FOp::Div => VX::FDiv(VW::S, NanBits::Host), FOp::Min => VX::FMinNum(VW::S), FOp::Max => VX::FMaxNum(VW::S), FOp::MinLt => VX::FMinLt(VW::S), FOp::MaxGt => VX::FMaxGt(VW::S) };
                     let (x, y) = (lane_of!(a, Wt::F), lane_of!(b2, Wt::F));
                     wops.push(WOp::Bin(o, x, y));
                     sv[d.0 as usize] = Sv::Lane(wops.len() - 1);
@@ -697,6 +1061,10 @@ fn plan<'a>(f: &Func, head: u32, members: &'a [bool], preds: &[Vec<u32>], nonlin
                     let st = stream_at!(p, off);
                     let Sv::Lane(w) = sv[s.0 as usize] else { refuse!("store-not-lane") };
                     if k == Lane::F32 && !matches!(wtype(&wops, &f.vregs, k, w), Wt::F | Wt::Any) { refuse!("store-lane-type"); }
+                    if let Some((addr, bias)) = row_addr {
+                        if addr != p || !matches!(sv[p.0 as usize], Sv::Ptr(..)) || !loads.is_empty() { refuse!("row-address-use"); }
+                        row = Some(bias);
+                    }
                     store = Some((st, w));
                 }
                 Inst::SlotAddr(d, _) if slots.iter().any(|s| s.0 == d) => {}
@@ -708,12 +1076,12 @@ fn plan<'a>(f: &Func, head: u32, members: &'a [bool], preds: &[Vec<u32>], nonlin
         if store.is_some() && b != *chain.last().unwrap() { refuse!("store-not-last"); }
     }
     let (Some((dst, value)), Some(kind)) = (store, kind) else { refuse!("no-store") };
-    if loads.is_empty() { refuse!("no-load"); }
+    if loads.is_empty() && !wops.iter().any(|w| matches!(w, WOp::Index(..))) { refuse!("no-load"); }
     relax_backend::remark::loop_stage(2);
     let sz = kind.bytes();
     let mut p = Plan {
         head, nv, chain, members, roots, slots, defined, inputs, definitions, sv, kind,
-        loads, store: (dst, value), wops, zero_guards, end_guards, lt_guards,
+        loads, store: (dst, value), row, wops, zero_guards, end_guards, lt_guards,
         before_last, last, sz, counts: Vec::new(), walkers: Vec::new(), ivs: Vec::new(),
     };
     let streams: Vec<Stream> = p.loads.iter().map(|x| x.0).chain(std::iter::once(dst)).collect();
@@ -764,6 +1132,11 @@ fn plan<'a>(f: &Func, head: u32, members: &'a [bool], preds: &[Vec<u32>], nonlin
             }),
         }
     }
+    if p.wops.iter().any(|w| match *w {
+        WOp::Index(v, ..) => !p.ivs.contains(&v),
+        WOp::Splat(v) => p.defined[v.0 as usize],
+        _ => false,
+    }) { refuse!("recurrence-value"); }
     // a zero test of a counter or a pointer: fine; of an invariant it is a loop that never ends
     // or exits at once. Offsets: a counter is tested after its steps (<= 0), a pointer ahead
     for &(r, o) in &p.zero_guards {
@@ -790,6 +1163,14 @@ fn plan<'a>(f: &Func, head: u32, members: &'a [bool], preds: &[Vec<u32>], nonlin
                 _ if oa < 0 => "guard-lt-offset",
                 _ => "guard-lt-bound",
             }); }
+    }
+    // A very short load-fed double map cannot amortize a runtime alias guard
+    // and a scalar broadcast. In particular a four-element upper bound gives
+    // at most one pair of vectors, even with an initial counter of zero.
+    if kind == Lane::F64 && p.loads.iter().any(|(s, _)| *s != dst)
+        && p.wops.iter().any(|w| matches!(w, WOp::Splat(_)))
+        && p.lt_guards.iter().any(|&(_, _, bound, _)| matches!(bound, Bound::Imm(0..=4))) {
+        refuse!("short-broadcast-map");
     }
     if p.counts.is_empty() && p.end_guards.is_empty() && p.lt_guards.is_empty() { refuse!("guard-unbounded"); }
     relax_backend::remark::loop_stage(4);
@@ -876,7 +1257,7 @@ fn cost(options: &relax_session::Options, p: &Plan<'_>) -> Shape {
     // AVX2 (x64): an iteration takes two vectors per stream, side by side, which pair256
     // makes one 256-bit vector; one vector more when that many elements are left
     let use_cursors = options.target.starts_with("aarch64-") && p.kind != Lane::Byte;
-    let pair = use_cursors || (options.target.starts_with("x86_64-") && options.cpu.avx2 && p.kind != Lane::Byte);
+    let pair = !p.loads.is_empty() && (use_cursors || (options.target.starts_with("x86_64-") && options.cpu.avx2 && p.kind != Lane::Byte));
     // the bytes of a stream an iteration reads or writes
     let span = if pair { 32 } else { 16 };
     Shape { pair, use_cursors, span, lanes, shift }
@@ -884,7 +1265,7 @@ fn cost(options: &relax_session::Options, p: &Plan<'_>) -> Shape {
 
 /// Build the guards and vector blocks, preserving scalar allocation and block order.
 fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
-    let Plan { head, members, slots, sv, loads, store: (dst, value), wops,
+    let Plan { head, members, slots, sv, loads, store: (mut dst, value), row, wops,
         zero_guards, end_guards, lt_guards, last, sz, counts, walkers, ivs, .. } = p;
     let Checks { tail } = checks;
     let Shape { pair, use_cursors, span, lanes, shift } = shape;
@@ -1023,6 +1404,14 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
     }
     let enough = f.vreg(Cls::I);
     and_ok(f, &mut init, ok, Inst::ICmpI(Cond::Ge, false, enough, trip, lanes));
+    // Factor an invariant row index into the destination base once, in modular
+    // byte arithmetic. Only the original scalar loop observes the unadjusted base.
+    if let Some(bias) = row {
+        let (bytes, base) = (f.vreg(Cls::I), f.vreg(Cls::I));
+        init.push(Inst::IBinI(IOp::Shl, U64_TY, bytes, bias, i64::from(dst.sh)));
+        init.push(Inst::IBin(IOp::Add, U64_TY, base, dst.root, bytes));
+        dst.root = base;
+    }
     // the address of each stream's first element
     let mut eff: Vec<(Stream, VReg)> = Vec::new();
     let mut eff_scaled: Vec<(VReg, u8, VReg)> = Vec::new();
@@ -1055,7 +1444,7 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
     };
     // A store into a private stack slot and a load from any other pointer (or a load from
     // one and a store elsewhere) never overlap: no check between them
-    let private = private_slots(f);
+    let private = (!loads.is_empty()).then(|| private_slots(f)).flatten();
     let apart = |a: VReg, b: VReg| private.as_ref().is_some_and(|(der, private)| {
         let of = |v: VReg| der.get(v.0 as usize).copied().unwrap_or(u32::MAX);
         let (x, y) = (of(a), of(b));
@@ -1095,6 +1484,7 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
         for (k, w) in wops.iter().enumerate() {
             let made = match *w {
                 WOp::Splat(r) => wops[..k].iter().position(|x| matches!(*x, WOp::Splat(q) if q == r)),
+                WOp::Double(c) => wops[..k].iter().position(|x| matches!(*x, WOp::Double(d) if d == c)),
                 WOp::Const(c) => wops[..k].iter().position(|x| matches!(*x, WOp::Const(d) if d == c)),
                 _ => continue,
             };
@@ -1102,17 +1492,97 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
                 Some(j) => inv[j].expect("made before"),
                 None => {
                     let v = f.vreg(Cls::V128);
-                    at.push(match *w {
+                    let splat = match *w {
+                        WOp::Double(_) | WOp::Splat(_) if sz == 8 => {
+                            let bits = f.vreg(Cls::I);
+                            let src = match *w {
+                                WOp::Double(c) => Inst::Iconst(bits, c as i64),
+                                WOp::Splat(r) => Inst::Conv(Conv::FToBits(true), bits, r),
+                                _ => unreachable!(),
+                            };
+                            at.push(src);
+                            Inst::VX(VX::Splat(VW::D), v, bits, bits)
+                        }
                         WOp::Splat(r) => Inst::VSplat(v, r),
                         WOp::Const(c) => Inst::VConst(v, c),
                         _ => unreachable!(),
-                    });
+                    };
+                    at.push(splat);
                     v
                 }
             });
         }
         inv
     };
+    // An exact integer progression can also be stepped in floating point. Check the
+    // converted type and mantissa before making any floats. Leave headroom for the
+    // unused high lanes of the last update (also for a pair with only one vector left).
+    let chunks = if pair { 2 } else { 1 };
+    let step = chunks * lanes;
+    let mut index_init = Vec::new();
+    let mut indices = Vec::new();
+    let mut increment = None;
+    for (k, w) in wops.iter().enumerate() {
+        let WOp::Index(iv, off, it) = *w else { continue };
+        let double = sz == 8;
+        let exact = if double { 1u64 << 52 } else { 1u64 << 24 };
+        let int_max = u64::MAX >> (64 - it.bits + u8::from(it.signed));
+        let limit = exact.min(int_max) as i64 - (step - 1);
+        // Avoid overflow even for an offset near i64::MAX. Both comparisons
+        // are unsigned: negative starts and wrapped endpoints take the scalar loop.
+        if off > limit {
+            init.push(Inst::Iconst(ok, 0));
+        } else {
+            let last = limit - off;
+            if !lt_guards.iter().any(|&(r, _, bound, _)| r == iv && matches!(bound, Bound::Imm(n) if (0..=last).contains(&n))) {
+                let (in_range, upper, left, fits) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+                and_ok(f, &mut init, ok, Inst::ICmpI(Cond::Le, false, in_range, iv, last));
+                init.push(Inst::Iconst(upper, last));
+                init.push(Inst::IBin(IOp::Sub, U64_TY, left, upper, iv));
+                and_ok(f, &mut init, ok, Inst::ICmp(Cond::Le, false, fits, trip, left));
+            }
+        }
+        let mut values = Vec::new();
+        for h in 0..chunks {
+            let mut v = f.vreg(Cls::V128);
+            for lane in 0..lanes {
+                let delta = off.wrapping_add(h * lanes + lane);
+                let idx = if delta == 0 { iv } else {
+                    let idx = f.vreg(Cls::I);
+                    index_init.push(Inst::IBinI(IOp::Add, U64_TY, idx, iv, delta));
+                    idx
+                };
+                let x = f.vreg(if double { Cls::F64 } else { Cls::F32 });
+                // The guarded integers fit in a signed word even for an unsigned source.
+                index_init.push(Inst::Conv(Conv::IntToF(I64, double), x, idx));
+                let out = if lane == 0 { v } else { f.vreg(Cls::V128) };
+                if double {
+                    let bits = f.vreg(Cls::I);
+                    index_init.push(Inst::Conv(Conv::FToBits(true), bits, x));
+                    index_init.push(if lane == 0 { Inst::VX(VX::FromLo64, out, bits, bits) }
+                        else { Inst::VX(VX::Insert(VW::D, 1), out, v, bits) });
+                } else {
+                    index_init.push(if lane == 0 { Inst::VSplat(out, x) }
+                        else { Inst::VInsert(out, v, lane as u8, x) });
+                }
+                v = out;
+            }
+            values.push(v);
+        }
+        if indices.is_empty() { indices.resize(wops.len(), None); }
+        indices[k] = Some(values);
+        increment.get_or_insert_with(|| {
+            let inc = f.vreg(Cls::V128);
+            if double {
+                let bits = f.vreg(Cls::I);
+                index_init.push(Inst::Iconst(bits, (step as f64).to_bits() as i64));
+                index_init.push(Inst::VX(VX::Splat(VW::D), inc, bits, bits));
+            } else {
+                index_init.push(Inst::VConst(inc, (step as f32).to_bits()));
+            }
+            inc
+        });
+    }
     // a vector iteration of `n` vectors per stream (the n vectors of a value made one after
     // another, each operation's in a row) over the invariants `inv` (None: its own, made
     // first), stepping the streams by as many elements; per iteration the addresses of the
@@ -1157,6 +1627,10 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
                 vectors.push(vec![v; n]);
                 continue;
             }
+            if let Some(Some(values)) = indices.get(k) {
+                vectors.push(values[..n].to_vec());
+                continue;
+            }
             let vs: Vec<VReg> = (0..n).map(|_| f.vreg(Cls::V128)).collect();
             for (h, &v) in vs.iter().enumerate() {
                 match *w {
@@ -1168,7 +1642,7 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
                     WOp::Un(o, a) => wide.push(Inst::VX(o, v, vectors[a][h], vectors[a][h])),
                     WOp::Sel(m, a, b2) => wide.push(Inst::VSel(v, vectors[m][h], vectors[a][h], vectors[b2][h])),
                     WOp::Same(a, _) => wide.push(Inst::Mov(v, vectors[a][h])),
-                    WOp::Splat(_) | WOp::Const(_) => unreachable!("made once ahead"),
+                    WOp::Splat(_) | WOp::Const(_) | WOp::Double(_) | WOp::Index(..) => unreachable!("made once ahead"),
                 }
             }
             vectors.push(vs);
@@ -1178,6 +1652,12 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
             wide.push(Inst::VStore(a, (dst.disp + 16 * h as i64) as i32, vectors[value][h]));
         }
         let n = n as i64;
+        if let Some(inc) = increment.filter(|_| n == chunks) {
+            let add = VX::FAdd(if sz == 8 { VW::D } else { VW::S }, NanBits::Host);
+            for &v in indices.iter().flatten().flatten() {
+                wide.push(Inst::VX(add, v, v, inc));
+            }
+        }
         for &(_, cursor) in &cursors { wide.push(Inst::IBinI(IOp::Add, U64_TY, cursor, cursor, 16 * n)); }
         for &p in &walkers { wide.push(Inst::IBinI(IOp::Add, U64_TY, p, p, 16 * n)); }
         for &c in &counts { wide.push(Inst::IBinI(IOp::Sub, U64_TY, c, c, lanes * n)); }
@@ -1258,6 +1738,11 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
     if let Some(term) = tail_term {
         made.push((tested, term));
     }
+    let ready = if index_init.is_empty() { at } else {
+        let ready = at + made.len() as u32;
+        made.push((index_init, Term::Jump(at)));
+        ready
+    };
     // the slots' addresses, made again ahead of the vector code
     for &(d, sl) in &slots {
         let a = f.vreg(Cls::I);
@@ -1272,7 +1757,7 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
         }
     }
     f.blocks.push(Block { pos: vec![pos; pre.len()], insts: pre, term: Term::Branch(long, guard, head), term_pos: pos, count: -1.0 });
-    f.blocks.push(Block { pos: vec![pos; init.len()], insts: init, term: Term::Branch(ok, at, head), term_pos: pos, count: -1.0 });
+    f.blocks.push(Block { pos: vec![pos; init.len()], insts: init, term: Term::Branch(ok, ready, head), term_pos: pos, count: -1.0 });
     for (insts, term) in made {
         f.blocks.push(Block { pos: vec![pos; insts.len()], insts, term, term_pos: pos, count: -1.0 });
     }
@@ -1284,11 +1769,15 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
 /// its address (and what is computed from it) goes only into loads', stores' and copies'
 /// addresses and pure arithmetic -- never stored, returned, mixed with another slot's, a call's
 /// argument or an effect's operand. None when the derivation does not settle.
-fn private_slots(f: &Func) -> Option<(Vec<u32>, Vec<bool>)> {
+pub(crate) fn private_slots(f: &Func) -> Option<(Vec<u32>, Vec<bool>)> {
     let (der, esc) = crate::opt::slot_derivation(f)?;
     let mut private: Vec<bool> = esc.iter().map(|e| !e).collect();
     for b in &f.blocks {
         for i in &b.insts {
+            if let Inst::VStore(_, _, v) | Inst::VStoreX(_, _, _, _, v) = i {
+                // A vector can publish packed address bits just like a scalar store.
+                if let Some(p) = private.get_mut(der[v.0 as usize] as usize) { *p = false; }
+            }
             let access = matches!(i, Inst::Store(..) | Inst::StoreX(..) | Inst::VStore(..) | Inst::VStoreX(..) | Inst::Copy(..));
             if access || !relax_backend::passes::is_mem_effect(i) {
                 continue;
@@ -1500,3 +1989,40 @@ fn fold_value_branches(f: &mut Func, head: u32, members: &[bool]) -> bool {
     folded
 }
 
+
+#[cfg(test)]
+mod double_tree_tests {
+    use super::*;
+
+    #[test]
+    fn pack_independent_arithmetic_only() {
+        for (dependent, store) in [(false, false), (true, false), (false, true)] {
+            let mut f = Func::new("double_tree".into(), 0);
+            let (x, y, p) = (f.vreg(Cls::F64), f.vreg(Cls::F64), f.vreg(Cls::I));
+            f.params.extend([x, y, p]);
+            f.block();
+            let mut result = Vec::new();
+            for input in [x, y] {
+                let mut v = if dependent && input == y { result[0] } else { input };
+                for _ in 0..6 {
+                    for op in [FUn::Sqrt, FUn::Abs] {
+                        let d = f.vreg(Cls::F64);
+                        f.blocks[0].insts.push(Inst::FUnary(op, true, d, v));
+                        v = d;
+                    }
+                }
+                result.push(v);
+                if store && input == x {
+                    f.blocks[0].insts.push(Inst::Store(Mem::F64, p, 0, v));
+                }
+            }
+            let d = f.vreg(Cls::F64);
+            f.blocks[0].insts.push(Inst::FBin(FOp::Sub, true, d, result[0], result[1]));
+            f.blocks[0].term = Term::Ret(vec![d]);
+            f.rets.push(Cls::F64);
+            assert_eq!(pack_double_trees(&mut f), !dependent && !store);
+            let packed = f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::VX(VX::FSqrt(VW::D, NanBits::Host), ..))).count();
+            assert_eq!(packed, if dependent || store { 0 } else { 6 });
+        }
+    }
+}

@@ -97,3 +97,42 @@ fn a_write_of_the_source_or_a_read_of_the_destination_in_between_keeps_the_field
         assert_eq!(copies(&g), 0, "{:?}:\n{}", b, g.dump());
     }
 }
+
+#[test]
+fn vector_snapshots_read_every_byte_before_writing() {
+    let options = relax_session::Options::default();
+    for (bytes, width) in [(16, 1), (32, 2), (48, 4), (64, 8)] {
+        let mut f = Func::new("snapshot".into(), 0);
+        let (p, idx, base, dst) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        f.params.extend([p, idx, dst]);
+        f.block();
+        push(&mut f, 0, Inst::IBin(IOp::Add, U64, base, p, idx));
+        let mut words = Vec::new();
+        let m = Mem::Int(width, false);
+        for off in (0..bytes).step_by(width as usize) {
+            let v = f.vreg(Cls::I);
+            words.push((off, v));
+            push(&mut f, 0, if off == 0 { Inst::LoadX(m, v, p, idx, 0, off) } else { Inst::Load(m, v, base, off) });
+        }
+        for (off, v) in words {
+            push(&mut f, 0, Inst::Store(m, dst, off, v));
+        }
+        let mut barrier = f.clone();
+        let middle = 1 + (bytes / i32::from(width)) as usize;
+        barrier.blocks[0].insts.insert(middle, Inst::Fence(AtomOrd::SeqCst, true));
+        barrier.blocks[0].pos.insert(middle, 1);
+        assert!(!opt::fold_offset_bases(&options, &mut barrier));
+        assert!(opt::fold_offset_bases(&options, &mut f));
+        let chunks = bytes as usize / 16;
+        let accesses = &f.blocks[0].insts[1..];
+        assert_eq!(accesses.len(), 2 * chunks);
+        for k in 0..chunks {
+            let Inst::VLoad(v, b, o) = accesses[k] else {
+                panic!("load {k}");
+            };
+            assert_eq!((b, o), (base, 16 * k as i32));
+            assert!(matches!(accesses[chunks+k],Inst::VStore(d,off,r) if (d,off,r) == (dst,o,v)));
+        }
+        assert_eq!(f.blocks[0].pos.len(), f.blocks[0].insts.len());
+    }
+}

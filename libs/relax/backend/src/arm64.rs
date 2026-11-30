@@ -1351,7 +1351,8 @@ impl<'a> Gen<'a> {
         // the Splash VM's O3 opcode() had 1749 slots, 515 in use); slots whose lifetimes cannot
         // overlap share it (frame::slot_layout)
         let (slot_fp, mut off, over) = crate::frame::slot_layout_aligned(self.f, self.saved + self.al.spill_bytes as i64, !crate::stats::opt_off(options, "-slotcolor"), if crate::stats::opt_off(options, "-a64slotalign") { |_| 1 } else { a64_slot_align }, true);
-        self.slot_pos = crate::frame::slot_addr_positions(self.f, &slot_fp);
+        // (without slots no value is a slot address)
+        self.slot_pos = if self.f.slots.is_empty() { vec![i64::MIN; self.f.vregs.len()] } else { crate::frame::slot_addr_positions(self.f, &slot_fp) };
         // a storage aligned above fp's 16 (laid out with room for it): its aligned address, made
         // once by the prologue, in a cell every address of its slots loads (fp offsets for now)
         let mut cell_fp = vec![-1i64; slot_fp.len()];
@@ -5512,6 +5513,37 @@ fn split_zero_compares(f: &Func) -> Option<Func> {
     g
 }
 
+/// What a function holds of what the emitter's zero analyses look for (`zero_sources`).
+#[derive(Default)]
+struct ZeroSources {
+    /// an integer cast or a byte / bit reverse: what reads passes::zero_above
+    casts: bool,
+    /// a zero vector, a FromLo64 or an f32 load (zero_vectors)
+    vectors: bool,
+    /// an integer or float +0 constant (zero_values, with zero_vectors' vectors)
+    constants: bool,
+    /// a float +0 constant (zero_compare_consts)
+    float_constants: bool,
+}
+
+/// One scan for all of them.
+fn zero_sources(f: &Func) -> ZeroSources {
+    let mut s = ZeroSources::default();
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        match i {
+            Inst::Conv(Conv::IntToInt(_), ..) | Inst::IBit(BitOp::Bswap | BitOp::Rev, ..) => s.casts = true,
+            Inst::VConst(_, 0) | Inst::VX(VX::FromLo64, ..) | Inst::Load(Mem::F32, ..) | Inst::LoadX(Mem::F32, ..) => s.vectors = true,
+            Inst::Iconst(_, 0) => s.constants = true,
+            Inst::Fconst(_, 0, _) => {
+                s.constants = true;
+                s.float_constants = true;
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
 /// Per vreg: defined exactly once, as an all-zero vector (VConst 0, or FromLo64 of a vreg defined
 /// once as the constant 0)
 /// (and, per vreg, defined once by an f32 load)
@@ -6103,10 +6135,14 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
         long,
         tbz: tbz && !long,
     };
-    g.zero_above = crate::passes::zero_above(options, g.f, &g.low_only);
-    (g.zero_vec, g.f32_load) = zero_vectors(g.f);
-    g.zero_val = zero_values(g.f, &g.zero_vec);
-    g.zero_cmp = zero_compare_consts(g.f);
+    // the per-value zero analyses, each only where the function holds what it looks for (most
+    // hold none, and a table of falses says that)
+    let seek = zero_sources(g.f);
+    let nv = g.f.vregs.len();
+    g.zero_above = if seek.casts { crate::passes::zero_above(options, g.f, &g.low_only) } else { vec![0; nv] };
+    (g.zero_vec, g.f32_load) = if seek.vectors { zero_vectors(g.f) } else { (vec![false; nv], vec![false; nv]) };
+    g.zero_val = if seek.vectors || seek.constants { zero_values(g.f, &g.zero_vec) } else { vec![false; nv] };
+    g.zero_cmp = if seek.float_constants { zero_compare_consts(g.f) } else { vec![false; nv] };
     if env.opt_regs || g.f.full {
         g.copy_reg = regalloc::copy_reuse(options, g.f, &g.al);
     }

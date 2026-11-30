@@ -150,6 +150,78 @@ fn run() {
     println!("{}", c.index);
 }
 
+// A local array's fields written before and inside a branch and read after it, while other
+// stores go through a pointer parameter (passes::forward_diamond_slots): against the same steps
+// with every read hidden behind black_box.
+#[inline(never)]
+fn bounce(p: &mut [(f32, f32); 16], v: &mut [(f32, f32); 16], dt: f32) -> f32 {
+    let mut q = *v;
+    let mut e = 0.0f32;
+    for i in 0..16 {
+        q[i].0 += dt;
+        q[i].1 += dt * -9.81;
+        p[i].0 += q[i].0 * dt;
+        p[i].1 += q[i].1 * dt;
+        if p[i].1 < 0.0 {
+            p[i].1 = -p[i].1;
+            q[i].1 = -q[i].1 * 0.9;
+        }
+        e += q[i].0 * q[i].0 + q[i].1 * q[i].1;
+    }
+    *v = q;
+    e
+}
+#[inline(never)]
+fn bounce_hidden(p: &mut [(f32, f32); 16], v: &mut [(f32, f32); 16], dt: f32) -> f32 {
+    let mut e = 0.0f32;
+    for i in 0..16 {
+        v[i] = (black_box(v[i].0) + dt, black_box(v[i].1) + dt * -9.81);
+        p[i].0 += black_box(v[i].0) * dt;
+        p[i].1 += black_box(v[i].1) * dt;
+        if black_box(p[i].1) < 0.0 {
+            p[i].1 = -black_box(p[i].1);
+            v[i].1 = -black_box(v[i].1) * 0.9;
+        }
+        let (x, y) = black_box(v[i]);
+        e += x * x + y * y;
+    }
+    e
+}
+// both arms write, one only part of what was stored before the branch
+#[inline(never)]
+fn arms(c: bool, i: usize, x: u32, y: u32, out: &mut u64) -> u64 {
+    let mut a = [[0u32; 2]; 4];
+    a[i & 3] = [x, y];
+    *out = x as u64;
+    if c {
+        a[i & 3][1] = x ^ y;
+        *out += 1;
+    } else {
+        a[i & 3][0] = y.wrapping_add(1);
+    }
+    a[i & 3][0] as u64 | (a[i & 3][1] as u64) << 32
+}
+
+#[test]
+fn branch_joins_read_what_both_paths_stored() {
+    let start: [(f32, f32); 16] = std::array::from_fn(|i| (i as f32, 0.25 + (i % 3) as f32 * 0.5));
+    let (mut p, mut v) = (start, [(1.0f32, 0.0f32); 16]);
+    let (mut p2, mut v2) = (p, v);
+    for step in 0..4000 {
+        let a = bounce(black_box(&mut p), &mut v, 0.01);
+        let b = bounce_hidden(&mut p2, &mut v2, 0.01);
+        assert_eq!(a.to_bits(), b.to_bits(), "step {step}");
+    }
+    assert_eq!(format!("{p:?}{v:?}"), format!("{p2:?}{v2:?}"));
+    let mut out = 0;
+    for n in 0..20_000u32 {
+        let (c, x, y) = (n & 1 != 0, n.wrapping_mul(0x9e37_79b9), n.rotate_left(7));
+        let want = if c { [x, x ^ y] } else { [y.wrapping_add(1), y] };
+        assert_eq!(arms(c, black_box(n as usize), x, y, &mut out), want[0] as u64 | (want[1] as u64) << 32, "{n}");
+        assert_eq!(out, x as u64 + c as u64);
+    }
+}
+
 #[test]
 fn loop_fields_stay_correct() {
     run();
@@ -157,4 +229,68 @@ fn loop_fields_stay_correct() {
 
 fn main() {
     run();
+}
+
+#[inline(never)]
+fn update_voices(stop: usize, seed: usize) -> [[u64; 2]; 4] {
+    let mut voices = [[3u64, 7u64]; 4];
+    for v in 0..4 {
+        for i in 0..7 {
+            let [a, b] = voices[v];
+            voices[v][0] = a.rotate_left(9) ^ b;
+            if i == stop { break; }
+            voices[v][1] = b.wrapping_add(a ^ seed as u64);
+        }
+    }
+    voices
+}
+
+#[inline(never)]
+fn indexed_aliases(mode: usize, index: usize) -> u64 {
+    let mut a = [0u64; 4];
+    let v = index & 3;
+    for i in 0..5 {
+        a[v] = a[v].rotate_left(11) ^ 0x1234;
+        match mode {
+            0 => a[(v + i) & 3] ^= 0x55,
+            1 => black_box(&mut a)[v] ^= 0x55,
+            _ => {
+                // The aligned 32-bit write covers half of the 64-bit field.
+                let half = (&mut a[v] as *mut u64).cast::<u32>();
+                unsafe { *half ^= 0x55; }
+            }
+        }
+    }
+    a[v]
+}
+
+#[test]
+fn indexed_fields_on_break() {
+    let mut hash = 0u64;
+    for stop in 0..9 {
+        let expected = {
+            let (mut a, mut b) = (3u64, 7u64);
+            for i in 0..7 {
+                let old = a;
+                a = a.rotate_left(9) ^ b;
+                if i == stop { break; }
+                b = b.wrapping_add(old ^ 11);
+            }
+            [a, b]
+        };
+        let got = update_voices(black_box(stop), 11);
+        assert_eq!(got, [expected; 4]);
+        hash = hash.rotate_left(5) ^ got[3][0] ^ got[3][1];
+    }
+    for mode in 0..3 {
+        let mut expected = 0u64;
+        for i in 0..5 {
+            expected = expected.rotate_left(11) ^ 0x1234;
+            if mode != 0 || i % 4 == 0 { expected ^= if mode == 2 && cfg!(target_endian = "big") { 0x55 << 32 } else { 0x55 }; }
+        }
+        let got = indexed_aliases(black_box(mode), black_box(2));
+        assert_eq!(got, expected);
+        hash = hash.rotate_left(7) ^ got;
+    }
+    println!("voices {hash:016x}");
 }

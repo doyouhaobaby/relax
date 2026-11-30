@@ -278,6 +278,121 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
         f.blocks.push(hlb);
         changed = true;
     }
+    // Larger pairs paid for the duplicated conditional body on AArch64.
+    let body_limit = if options.target.starts_with("aarch64-") { 48 } else { 28 };
+    changed | unroll_conditional_loops(f, nb0, body_limit)
+}
+
+/// A rotated counted loop with one optional arm. Keep the arm and all its effects
+/// in each copy. Only omit a latch comparison when two unit steps fit below
+/// the exclusive bound. The original do-while handles short entries and the tail.
+fn unroll_conditional_loops(f: &mut Func, original: usize, body_limit: usize) -> bool {
+    let mut changed = false;
+    let reach = relax_backend::regalloc::reachable(f);
+    let preds = relax_backend::regalloc::preds_of(f, &reach);
+    let mut touched = vec![false; f.blocks.len()];
+    for head in 1..original {
+        let Term::Branch(_, a, b) = f.blocks[head].term else { continue };
+        if !reach[head] || a == b { continue; }
+        let shape = [(a, b), (b, a)].into_iter().find(|&(arm, latch)| {
+            arm as usize != head && latch as usize != head && (arm as usize) < original
+                && (latch as usize) < original && preds[arm as usize] == [head as u32]
+                && matches!(f.blocks[arm as usize].term, Term::Jump(n) if n == latch)
+                && preds[latch as usize].len() == 2
+                && matches!(f.blocks[latch as usize].term, Term::Branch(_, yes, no) if yes == head as u32 || no == head as u32)
+        });
+        let (members, latch) = if let Some((arm, latch)) = shape {
+            (vec![head as u32, arm, latch], latch)
+        } else {
+            // A two-block body can leave through a break in the head. Preserve
+            // that edge in every copy, even the first of a complete pair.
+            let latch = [a, b].into_iter().find(|&n| (n as usize) < original && n as usize != head
+                && preds[n as usize] == [head as u32]
+                && matches!(f.blocks[n as usize].term, Term::Branch(_, y, z) if y == head as u32 || z == head as u32));
+            let Some(latch) = latch else { continue };
+            if a as usize == head || b as usize == head { continue; }
+            (vec![head as u32, latch], latch)
+        };
+        let outside: Vec<_> = preds[head].iter().copied().filter(|p| *p != latch).collect();
+        if members.iter().chain(&outside).any(|&b| touched[b as usize]) { continue; }
+        if outside.is_empty() || outside.iter().any(|p| !matches!(f.blocks[*p as usize].term, Term::Jump(_) | Term::Branch(..))) { continue; }
+        let blocks = || members.iter().map(|&b| &f.blocks[b as usize]);
+        if blocks().map(|b| b.insts.len()).sum::<usize>() > body_limit ||
+            blocks().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Call(..))) { continue; }
+        let lb = &f.blocks[latch as usize];
+        let Term::Branch(c, yes, no) = lb.term else { continue };
+        let exit = if yes == head as u32 { no } else { yes };
+        if members.contains(&exit) { continue; }
+        let expected = if yes == head as u32 { Cond::Lt } else { Cond::Ge };
+        let (iv, bound) = match lb.insts.last() {
+            Some(Inst::ICmpI(cc, false, d, iv, k)) if *d == c && *cc == expected && *k as u64 >= 2 => (*iv, Err(*k)),
+            Some(Inst::ICmp(cc, false, d, iv, n)) if *d == c && *cc == expected => (*iv, Ok(*n)),
+            _ => continue,
+        };
+        // The increment must execute on both paths. Nothing else, including a
+        // multi-result instruction, may change either operand of the latch test.
+        let mut steps = 0;
+        let mut valid = true;
+        for &b in &members {
+            let insts = &f.blocks[b as usize].insts;
+            for (k, i) in insts.iter().enumerate() {
+                for_defs(i, |d| {
+                    if bound == Ok(d) { valid = false; }
+                    if d == iv {
+                        let unit = |i: &Inst, result| matches!(i, Inst::IBinI(IOp::Add, ty, d, v, 1) if *ty == U64_TY && *d == result && *v == iv);
+                        let copied = matches!(i, Inst::Mov(_, tmp) if k > 0 && unit(&insts[k - 1], *tmp));
+                        if (b == latch || b == head as u32) && (unit(i, iv) || copied) {
+                            steps += 1;
+                        } else { valid = false; }
+                    }
+                });
+            }
+        }
+        if !valid || steps != 1 { continue; }
+        // The skipped compare's result can be live on a later iteration or at
+        // exit. Define it to its proven value on the first back edge and compute
+        // the original compare at the dedicated tail test.
+        let pos = lb.term_pos;
+        let entry = f.blocks.len() as u32;
+        let first = entry + 1;
+        let second = first + members.len() as u32;
+        let tail = second + members.len() as u32;
+        let (limit, enough) = (f.vreg(Cls::I), f.vreg(Cls::I));
+        let mut init = Vec::new();
+        match bound {
+            Err(k) => init.push(Inst::Iconst(limit, k.wrapping_sub(1))),
+            Ok(n) => {
+                let (sub, nonzero) = (f.vreg(Cls::I), f.vreg(Cls::I));
+                init.push(Inst::IBinI(IOp::Sub, U64_TY, sub, n, 1));
+                init.push(Inst::ICmpI(Cond::Ne, false, nonzero, n, 0));
+                init.push(Inst::Sel(limit, nonzero, sub, n));
+            }
+        }
+        init.push(Inst::ICmp(Cond::Lt, false, enough, iv, limit));
+        let cmp = f.blocks[latch as usize].insts.last().unwrap().clone();
+        f.blocks.push(Block { pos: vec![pos; init.len()], insts: init, term: Term::Branch(enough, first, head as u32), term_pos: pos, count: -1.0 });
+        for start in [first, second] {
+            for &b in &members {
+                let mut copy = f.blocks[b as usize].clone();
+                if b == latch {
+                    let last = copy.insts.last_mut().unwrap();
+                    *last = Inst::Iconst(c, i64::from(yes == head as u32));
+                    copy.term = if start == first { Term::Jump(second) } else {
+                        copy.insts.push(Inst::ICmp(Cond::Lt, false, enough, iv, limit));
+                        copy.pos.push(pos);
+                        Term::Branch(enough, first, tail)
+                    };
+                } else {
+                    copy.term.map_succs(|s| members.iter().position(|&b| b == s).map_or(s, |k| start + k as u32));
+                }
+                f.blocks.push(copy);
+            }
+        }
+        f.blocks.push(Block { insts: vec![cmp], pos: vec![pos], term: Term::Branch(c, yes, no), term_pos: pos, count: -1.0 });
+        for &b in members.iter().chain(&outside) { touched[b as usize] = true; }
+        for p in outside { f.blocks[p as usize].term.map_succs(|s| if s == head as u32 { entry } else { s }); }
+        changed = true;
+    }
     changed
 }
 
@@ -2085,7 +2200,8 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
             t += 1;
             // up to 4 trips; a small body (the copies fold: `i & 1` selects, `for i in 0..8` over
             // a matrix's corners) up to 8
-            if t > if size <= 64 { 9 } else { 5 } {
+            let trips = if in_latch { t } else { t - 1 };
+            if t > if size <= 64 { 9 } else { 5 } && !(trips <= 12 && trips * (all - members.len()) <= 160) {
                 if tr {
                     eprintln!("  trip count too large for a body of {} insts", size);
                 }

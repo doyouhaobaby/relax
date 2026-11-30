@@ -23,6 +23,33 @@ use crate::tcx::Tcx;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+/// The bodies each crate of a check has left; the last one releases the crate's stored type
+/// checks (`Tcx::release_checked_bodies`).
+struct CrateRelease {
+    left: Vec<std::sync::atomic::AtomicUsize>,
+    holders: crate::fxhash::HashSet<crate::program::DefId>,
+    released: std::sync::atomic::AtomicUsize,
+}
+
+impl CrateRelease {
+    fn new(prog: &crate::program::Program, owners: impl Iterator<Item = crate::program::DefId>) -> CrateRelease {
+        let mut left = vec![0usize; prog.crates.len()];
+        for d in owners { left[prog.def(d).krate as usize] += 1; }
+        CrateRelease { left: left.into_iter().map(Into::into).collect(), holders: crate::tcx::Tcx::body_holders(prog), released: Default::default() }
+    }
+
+    /// Body `d`'s check is over (each once).
+    fn body_checked(&self, prog: &crate::program::Program, tcx: &crate::tcx::Tcx, d: crate::program::DefId) {
+        use std::sync::atomic::Ordering::AcqRel;
+        let krate = prog.def(d).krate;
+        if self.left[krate as usize].fetch_sub(1, AcqRel) == 1 {
+            self.released.fetch_add(tcx.release_checked_bodies(prog, krate, &self.holders), AcqRel);
+        }
+    }
+
+    fn released(&self) -> usize { self.released.load(std::sync::atomic::Ordering::Acquire) }
+}
+
 /// Why a check stores no body verdict: the reasons of `met` that hold, in order. None: it
 /// stores them.
 fn bodies_refusal(met: &[(bool, &str)]) -> Option<String> {
@@ -2384,9 +2411,14 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
     let t_par = t_check.elapsed();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut outcomes: Vec<(usize, Outcome)> = Vec::new();
+    // a crate's stored type checks go with its last body (release_checked_bodies): everything after
+    // the bodies reads their facts, and a workspace check held every crate's to its end. Not where
+    // something compiles or collects from them afterwards.
+    let release = (!compile && subjects_mode() == 0 && !options.post_mono).then(|| CrateRelease::new(&u.prog, fns.iter().map(|f| f.0.owner)));
+    let recomputed = crate::query::RECOMPUTED_VALUES.load(std::sync::atomic::Ordering::Relaxed);
     {
         let results = relax_session::sync::Mutex::new(Vec::with_capacity(fns.len()));
-        let (fns, next, results, check_one) = (&fns, &next, &results, &check_one);
+        let (fns, next, results, check_one, release) = (&fns, &next, &results, &check_one, &release);
         std::thread::scope(|sc| {
             for w in 0..jobs {
                 std::thread::Builder::new().name(format!("run-check-ty-{}", w)).stack_size(256 << 20).spawn_scoped(sc, move || { let _z = crate::zone_alloc::compiler_thread();
@@ -2395,6 +2427,10 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some((owner, generic)) = fns.get(i) else { break };
                         local.push((i, check_one(owner, *generic, true)));
+                        if let Some(release) = release {
+                            let uu = unsafe { &*(upn as *const Unit) };
+                            release.body_checked(&uu.prog, &uu.tcx, owner.owner);
+                        }
                         // return the allocator's free pages as the check goes (a large app held 4.6 GB),
                         // and the cache mappings' resident pages (pack::release_resident)
                         if i % 20_000 == 19_999 { crate::memstat::trim(); crate::pack::release_resident(); }
@@ -2440,6 +2476,11 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
         }
     }
     let mut seeds = Vec::new();
+    if let Some(release) = release.as_ref().filter(|_| options.verbose) {
+        // (checked again: a pass asked for a released body, which costs its check once more)
+        eprintln!("relax check: released {} checked bodies as their crates finished, {} checked again", release.released(),
+            crate::query::RECOMPUTED_VALUES.load(std::sync::atomic::Ordering::Relaxed) - recomputed);
+    }
     // rustc: an item whose body failed its checks (borrowck included) is tainted: it is never evaluated
     let mut tainted: std::collections::HashSet<crate::program::DefId> = std::collections::HashSet::new();
     for (i, mut o) in outcomes {

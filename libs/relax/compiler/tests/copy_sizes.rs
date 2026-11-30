@@ -78,3 +78,39 @@ fn enum_payload_push_and_replace() {
     enum_moves::<144>(seed);
     enum_moves::<200>(seed);
 }
+
+macro_rules! snapshot {
+    ($name:ident; $($word:ident @ $index:literal),+) => {
+        #[inline(never)]
+        unsafe fn $name(src: *const u64, dst: *mut u64) {
+            $(let $word = src.add($index).read_unaligned();)+
+            $(dst.add($index).write_unaligned($word);)+
+        }
+    };
+}
+
+snapshot!(two_words; a@0, b@1);
+snapshot!(four_words; a@0, b@1, c@2, d@3);
+snapshot!(six_words; a@0, b@1, c@2, d@3, e@4, f@5);
+snapshot!(eight_words; a@0, b@1, c@2, d@3, e@4, f@5, g@6, h@7);
+
+#[test]
+fn overlapping_record_snapshots() {
+    let copies: [(usize, unsafe fn(*const u64, *mut u64)); 4] =
+        [(16, two_words), (32, four_words), (48, six_words), (64, eight_words)];
+    for (n, copy) in copies {
+        for dst in [1, 9, 17, 81] {
+            let mut bytes = [0u8; 148];
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(173);
+            }
+            let mut expected = bytes;
+            expected.copy_within(9..9 + n, dst);
+            let p = bytes.as_mut_ptr();
+            unsafe {
+                copy(p.add(9).cast(), p.add(dst).cast());
+            }
+            assert_eq!(bytes, expected, "snapshot of {n} bytes to offset {dst}");
+        }
+    }
+}

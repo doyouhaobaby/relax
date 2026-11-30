@@ -724,3 +724,52 @@ fn neon_safe_in_target_feature_fn() {
     assert_eq!((lanes, crc, product, lane), (0x0909_0909_0909_0909, r, 9, 8), "vdup/vshl/vadd, __crc32b, vmull_p64, vaddq/vgetq_lane");
     println!("neon safe in target_feature fn: ok");
 }
+
+// Both lanes of the packed tree keep exactly the operand order of the scalar reference.
+#[inline(always)]
+fn double_tree(x: f64, y: f64) -> f64 {
+    let a = (x + y) * (x - y);
+    let b = (a.abs().sqrt() + y.abs()) / (x.abs() + 1.0);
+    let c = (b * x - y).abs().min(b + x).max(x - b);
+    ((c + b) * x - y) / (b + 1.0)
+}
+
+#[inline(never)]
+fn scalar_tree(x: f64, y: f64) -> f64 {
+    double_tree(x, y)
+}
+
+#[inline(never)]
+fn paired_trees(x: f64, y: f64, z: f64, w: f64) -> f64 {
+    double_tree(x, y) - double_tree(z, w)
+}
+
+#[test]
+fn strict_paired_doubles() {
+    let cases = [
+        0,
+        1 << 63,
+        1,
+        (1 << 63) + 1,
+        f64::INFINITY.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+        0x7ff8_0000_0001_2345,
+        0x7ff0_0000_0001_2345,
+        f64::MAX.to_bits(),
+        0.375f64.to_bits(),
+    ];
+    let mut checksum = 0u64;
+    for bits in cases {
+        let x = std::hint::black_box(f64::from_bits(bits));
+        for i in 0..4 {
+            let mut inputs = [0.25, 1.75, -0.5, 4.];
+            inputs[i] = x;
+            let [a, b, c, d] = inputs;
+            let got = paired_trees(a, b, c, d).to_bits();
+            let expected = (scalar_tree(a, b) - scalar_tree(c, d)).to_bits();
+            assert_eq!(got, expected, "input {bits:x}, position {i}");
+            checksum = checksum.rotate_left(7) ^ got;
+        }
+    }
+    println!("paired doubles {checksum:016x}");
+}

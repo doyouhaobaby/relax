@@ -5225,6 +5225,19 @@ fn remat_on(options: &relax_session::Options) -> bool {
 /// around its whole body would otherwise build every constant of every arm per call).
 /// Returns the rewritten copy, or None when there is nothing to do.
 pub fn hoist_loop_consts(f: &Func, fits: &dyn Fn(&Inst) -> bool, floats: bool, near: bool, freq: Option<&[f32]>) -> Option<Func> {
+    // without an edge back there is no loop (loop_depths), and all that is left is a constant
+    // operand becoming an immediate: nothing without both a constant and an operation to take one
+    if f.blocks.iter().enumerate().all(|(bi, b)| b.term.succs().all(|t| t as usize > bi)) {
+        let (mut constant, mut taker) = (false, false);
+        let found = f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            constant |= matches!(i, Inst::Iconst(..));
+            taker |= matches!(i, Inst::IBin(..) | Inst::ICmp(..));
+            constant && taker
+        });
+        if !found {
+            return None;
+        }
+    }
     let reach = reachable(f);
     let nv = f.vregs.len();
     let mut ndef = vec![0u32; nv];
@@ -5408,6 +5421,9 @@ const DEPTH_CAP: u32 = 5;
 /// accesses `[p + off]` after it -- for targets whose indexed form takes no displacement (arm64
 /// otherwise adds base and index again for each). Returns the rewritten copy, or None.
 pub fn share_index_bases(f: &Func) -> Option<Func> {
+    if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::LoadX(..) | Inst::StoreX(..) | Inst::VLoadX(..) | Inst::VStoreX(..)))) {
+        return None;
+    }
     let mut g: Option<Func> = None;
     for bi in 0..f.blocks.len() {
         let b = &f.blocks[bi];

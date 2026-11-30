@@ -53,6 +53,48 @@ fn has(errors: &[String], item: &str, code: &str) -> bool {
     errors.iter().any(|e| e.split_once(": ").is_some_and(|(path, rest)| (path == item || path.ends_with(&format!("::{item}"))) && rest.starts_with(code)))
 }
 
+/// A trait method with no body defines the hidden type of none of its `impl Trait`s: checking it
+/// reports nothing, and leaves no error behind that no diagnostic shows (such a one made a check
+/// store no body verdict). A body that defines one wrongly is still refused: a free fn's, a
+/// default method's, an impl method's.
+#[test]
+fn a_required_trait_method_with_impl_trait_reports_nothing() {
+    let (prog, tcx, user) = load("#![no_std]
+        use core::iter::Iterator;
+        pub trait Items {
+            fn items(&self) -> impl Iterator<Item = usize>;
+            fn nested(&self) -> impl Iterator<Item = impl Copy>;
+            async fn later(&self) -> usize;
+            fn count(&self) -> usize { self.items().count() }
+        }
+        pub struct S;
+        impl Items for S {
+            fn items(&self) -> impl Iterator<Item = usize> { core::iter::empty::<usize>() }
+            fn nested(&self) -> impl Iterator<Item = impl Copy> { core::iter::empty::<u8>() }
+            async fn later(&self) -> usize { 1 }
+        }
+        pub fn total<T: Items>(t: &T) -> usize { t.items().count() + t.nested().count() + t.count() }");
+    let found = errors_of(&prog, &tcx, user);
+    assert!(found.is_empty(), "{found:?}");
+    assert!(!tcx.dcx.has_errors(), "an error no diagnostic of the check shows");
+    let wrong = errors("#![no_std]
+        use core::iter::Iterator;
+        pub fn free() -> impl Iterator<Item = usize> { core::iter::empty::<u8>() }
+        pub trait Items {
+            fn items(&self) -> impl Iterator<Item = usize>;
+            fn defaulted(&self) -> impl Iterator<Item = usize> { core::iter::empty::<u8>() }
+        }
+        pub struct S;
+        impl Items for S {
+            fn items(&self) -> impl Iterator<Item = usize> { core::iter::empty::<u8>() }
+        }");
+    // (a body's error names its file before its code; an impl method's path has an empty segment)
+    for item in ["repro::free", "repro::Items::defaulted", "repro::::items"] {
+        assert!(wrong.iter().any(|e| e.starts_with(&format!("{item}: ")) && e.contains(": E0271:")), "{item}: {wrong:?}");
+    }
+    assert_eq!(wrong.len(), 3, "{wrong:?}");
+}
+
 #[test]
 fn an_inherited_check_failure_names_its_first_cause() {
     // The missing field type is already an error at collection; check the body that reads it too.

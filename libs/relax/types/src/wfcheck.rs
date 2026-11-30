@@ -851,8 +851,14 @@ pub mod obligations {
                     let bounds = tcx.explicit_item_bounds(prog, a).to_vec();
                     errors.extend(with_wfcx_of(prog, tcx, a, did, |w| for b in &bounds { w.clause_obligations(b, item.lo) }));
                 }
-                if def.kind != DefKind::ForeignFn { errors.extend(check_opaque_cycles(prog, tcx, did, item.lo)); }
-                if matches!(item.kind, ItemKind::Fn(sig, _, _) if ast.fn_sig(sig).asyncness) { errors.extend(check_async_recursion(prog, tcx, did, item.lo)); }
+                // both checks type-check the fn, which a required trait method (no body) has nothing
+                // for: it defines the hidden type of none of its opaques (an impl or a default
+                // body does), and rustc's check_item_type skips them. Typed here, each opaque
+                // reported "item does not constrain the opaque type" into a body no one reads,
+                // which left the session with an error no diagnostic showed.
+                let has_body = matches!(&item.kind, ItemKind::Fn(sig, body, _) if body.is_some() || ast.fn_sig(*sig).lazy_body.is_some());
+                if def.kind != DefKind::ForeignFn && has_body { errors.extend(check_opaque_cycles(prog, tcx, did, item.lo)); }
+                if has_body && matches!(item.kind, ItemKind::Fn(sig, _, _) if ast.fn_sig(sig).asyncness) { errors.extend(check_async_recursion(prog, tcx, did, item.lo)); }
                 errors
             }
             DefKind::Impl => {

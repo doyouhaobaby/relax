@@ -605,3 +605,79 @@ fn paired_stream_tails() {
         for i in 0..n { assert_eq!(sums[i+1].to_bits(), (7.0 + doubles[i+2]).to_bits()); }
     }
 }
+
+#[inline(never)]
+fn grid_f64(out: &mut [f64], n: usize, bias: f64) {
+    for i in 0..n {
+        let x = i as f64 + bias;
+        out[i] = x.abs().sqrt().max(x).min(bias);
+    }
+}
+
+#[inline(never)]
+fn grid_f32(out: &mut [f32], n: usize, bias: f32) {
+    for i in 0..n {
+        let x = i as f32 + bias;
+        out[i] = x.abs().sqrt().max(x).min(bias);
+    }
+}
+
+#[inline(never)]
+fn grid_indices_f64(mut dst: &mut [f64], mut i: u64, end: u64) {
+    while i < end {
+        let Some((first, rest)) = dst.split_first_mut() else { break };
+        *first = i.wrapping_add(3) as f64;
+        dst = rest;
+        i += 1;
+    }
+}
+
+#[inline(never)]
+fn grid_indices_f32<const SIGNED: bool>(mut dst: &mut [f32], mut i: u64, end: u64) {
+    while i < end {
+        let Some((first, rest)) = dst.split_first_mut() else { break };
+        *first = if SIGNED { (i as i64) as f32 } else { i.wrapping_add(3) as f32 };
+        dst = rest;
+        i += 1;
+    }
+}
+
+#[test]
+fn load_free_grid_tails() {
+    let mut hash = 0u64;
+    for n in [0, 1, 2, 3, 25] {
+        for b in [0.0f64, -0.0, 1.5, f64::from_bits(1), f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let a = if b.to_bits() == 1 { f32::from_bits(1) } else { b as f32 };
+            let mut doubles = [13.0; 26];
+            let mut singles = [13.0; 26];
+            grid_f64(&mut doubles, n, black_box(b));
+            grid_f32(&mut singles, n, black_box(a));
+            for i in 0..26 {
+                let x = black_box(i as f64) + b;
+                let y = black_box(i as f32) + a;
+                let d = if i < n { x.abs().sqrt().max(x).min(b) } else { 13.0 };
+                let s = if i < n { y.abs().sqrt().max(y).min(a) } else { 13.0 };
+                assert_eq!(doubles[i].to_bits(), d.to_bits());
+                assert_eq!(singles[i].to_bits(), s.to_bits());
+                hash = hash.rotate_left(9) ^ doubles[i].to_bits() ^ singles[i].to_bits() as u64;
+            }
+        }
+    }
+    for start in [0, (1 << 24) - 8, (1 << 24) + 1, (1 << 52) - 8,
+        (1 << 53) - 8, (1 << 53) + 1, i64::MAX as u64 - 8, u64::MAX - 25] {
+        let mut d = [0.0; 25];
+        let mut s = [0.0; 25];
+        grid_indices_f64(&mut d, black_box(start), start + 25);
+        let mut signed = [0.0; 25];
+        grid_indices_f32::<false>(&mut s, black_box(start), start + 25);
+        grid_indices_f32::<true>(&mut signed, black_box(start), start + 25);
+        for j in 0..25 {
+            let i = black_box(start + j as u64);
+            assert_eq!(d[j].to_bits(), (i.wrapping_add(3) as f64).to_bits());
+            assert_eq!(s[j].to_bits(), (i.wrapping_add(3) as f32).to_bits());
+            assert_eq!(signed[j].to_bits(), ((i as i64) as f32).to_bits());
+            hash = hash.rotate_left(9) ^ d[j].to_bits() ^ u64::from(s[j].to_bits());
+        }
+    }
+    println!("grid {hash:016x}");
+}

@@ -84,6 +84,7 @@ pub mod tar;
 pub mod image;
 pub mod why;
 pub mod waits;
+pub mod hints;
 
 pub mod scc;
 

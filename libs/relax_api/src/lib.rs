@@ -38,6 +38,11 @@
 //! wrapper and one [`Entry`] in the `relax_api` link section; [`entries`] reads them all back. The
 //! loader is not built for the web (its `platforms`), so the feature is never on for wasm32.
 //! Nothing generated is checked in.
+//!
+//! Apart from the boundary marks, the crate holds Relax's *hints* ([`hint`]): attributes such as
+//! `#[relax_api::devirt]` or, after `use relax_api as relax;`, `#[relax::simd(fast)]`, and
+//! [`assume`]. rustc builds a hinted item exactly as written, on every target; an unknown hint or
+//! argument is a compile error under rustc and Relax alike.
 
 // thread-locals take no pthread key each on Android (libs/thread_local)
 #[macro_use(thread_local)]
@@ -49,6 +54,25 @@ pub use relax_api_macro::relax_api;
 /// under the using crate's `host-shims` feature. Lifetimes are instantiated as `'static`.
 /// Its typed [`OptionListed`] markers are emitted on every target, without that feature.
 pub use relax_api_macro::option_layouts;
+/// The hint attributes ([`hint`]).
+pub use relax_api_macro::{cold_stub, devirt, escape_free, hot_loop, no_alias, pure, relax_hint, runtime_const, simd, simd_fast, specialize};
+
+/// Hints to Relax's optimizer. Each attribute goes where rustc takes an attribute macro: an item,
+/// or an item of an impl or trait (not an expression, a block, a `let` or a field). It leaves the
+/// item as written. A hint never changes what a correct program does.
+pub mod hint {
+    pub use crate::assume;
+    pub use relax_api_macro::{cold_stub, devirt, escape_free, hot_loop, no_alias, pure, relax_hint, runtime_const, simd, simd_fast, specialize};
+}
+
+/// States that `cond` holds here, for Relax's optimizer. A debug build panics when it does not;
+/// a release build does nothing (the argument is still evaluated). This is a safe fn, so a false
+/// condition is never undefined behaviour: nothing may remove a safety check on its word alone.
+#[inline(always)]
+#[track_caller]
+pub const fn assume(cond: bool) {
+    debug_assert!(cond, "relax_api::assume: the condition does not hold");
+}
 
 /// One Option the crate lists or a marked item spells, read by the Option-entry guard
 /// on every target (`check --boundary options`). This marker has no runtime cost.

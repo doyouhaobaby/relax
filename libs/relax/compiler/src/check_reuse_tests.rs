@@ -726,6 +726,8 @@ fn generic_parameters_in_constants_are_rustcs_errors_once() {
 }
 
 const APP_CHILD: &str = "RELAX_CHECK_APP_CHILD";
+/// `app_check_child` checks every workspace crate.
+const APP_WORKSPACE: &str = "RELAX_CHECK_APP_WORKSPACE";
 const TARGET_CHILD: &str = "RELAX_CHECK_TARGET_CHILD";
 
 /// In a child (APP_CHILD names the workspace folder): `makepad check app_pkg` there, as the command
@@ -737,7 +739,10 @@ fn app_check_child() {
     std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
     std::env::set_current_dir(&dir).unwrap();
     let sess = std::sync::Arc::new(crate::Session::default());
-    let code = crate::run::cmd_run(&sess, &["--verbose".to_string(), "--check".to_string(), "app_pkg".to_string()]);
+    let mut args = vec!["--verbose".to_string(), "--check".to_string()];
+    if std::env::var_os(APP_WORKSPACE).is_some() { args.push("--workspace".to_string()); }
+    args.push("app_pkg".to_string());
+    let code = crate::run::cmd_run(&sess, &args);
     eprintln!("app child exit {code}");
 }
 
@@ -1069,8 +1074,13 @@ impl AppAndDep {
     }
 
     /// (exit code, stderr)
-    fn check(&self) -> (i32, String) {
-        let out = crate::test_child::output(std::process::Command::new(std::env::current_exe().unwrap())
+    fn check(&self) -> (i32, String) { self.check_of(false) }
+
+    /// `check`, of every workspace crate when `workspace` (`--workspace`).
+    fn check_of(&self, workspace: bool) -> (i32, String) {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        if workspace { command.env(APP_WORKSPACE, "1"); } else { command.env_remove(APP_WORKSPACE); }
+        let out = crate::test_child::output(command
             .args(["--exact", "check_reuse_tests::app_check_child", "--nocapture", "--test-threads=1", "--format=terse"])
             .env(APP_CHILD, self.0.join("ws")).env("RELAX_CACHE_DIR", self.0.join("cache"))
             .env_remove("RELAX_LINT_FLAGS").env_remove("RELAX_WORKSPACE").env_remove("RELAX_CACHE").env_remove("RELAX_CHECK_EAGER"));
@@ -1153,6 +1163,52 @@ fn an_unchecked_dependency_is_keyed_by_its_interface() {
     }
 }
 
+/// A workspace check releases each crate's checked bodies as the crate finishes and asks for none
+/// of them again, though the crate above reads the one below: its generic and const fns, the
+/// hidden types behind its `impl Trait` and `async fn` returns, array lengths in its bodies. The
+/// diagnostics are those a check holding every body reports: the lint of the crate below, and an
+/// error only the crate below's types show.
+#[test]
+fn a_workspace_check_releases_finished_crates_bodies() {
+    if std::env::var_os(CHILD).is_some() || std::env::var_os(EARLY_CHILD).is_some() || std::env::var_os(APP_CHILD).is_some() || std::env::var_os(TARGET_CHILD).is_some() { return; }
+    let dep = "pub const fn width() -> usize { 3 }\n\
+        pub fn twice<T: Copy>(t: T) -> [T; 2] { [t; 2] }\n\
+        pub fn shown() -> impl core::fmt::Debug + Send { 1u32 }\n\
+        pub fn plain(x: usize) -> usize { x + 1 }\n\
+        pub async fn later(x: u32) -> u32 { x + 1 }\n\
+        pub fn sized() -> usize { let a: [u8; width() + 1] = [0; 4]; let unused = 1; a.len() }\n\
+        pub trait Items { fn items(&self) -> impl Iterator<Item = usize>; }\n\
+        pub struct S;\n\
+        impl Items for S { fn items(&self) -> impl Iterator<Item = usize> { core::iter::empty() } }\n";
+    let app = |tail: &str| format!("fn needs_send<T: Send>(_: T) {{}}\n\
+        pub fn top() -> usize {{ let a: [u8; dep::width()] = [0; 3]; needs_send(dep::shown()); needs_send(dep::later(1)); \
+        dep::plain(dep::twice(a.len()).len()) + dep::sized() + dep::Items::items(&dep::S).count() }}\n{tail}");
+    let ws = AppAndDep::new("release", &app(""), dep);
+    // the dependency a member of the workspace, beside the app
+    ws.write("ws/Cargo.toml", "[workspace]\nmembers = [\"app\", \"dep\"]\nresolver = \"2\"\n");
+    ws.write("ws/app/Cargo.toml", "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n[dependencies]\ndep = { path = \"../dep\" }\n");
+    ws.write("ws/dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n");
+    ws.write("ws/dep/lib.rs", dep);
+    // (released, checked again)
+    let released = |stderr: &str| {
+        let line = stderr.lines().find_map(|l| l.strip_prefix("relax check: released ")?.split_once(" checked bodies as their crates finished, "))
+            .unwrap_or_else(|| panic!("no release line: {stderr}"));
+        (line.0.parse::<usize>().unwrap(), line.1.split(' ').next().unwrap().parse::<usize>().unwrap())
+    };
+    let clean = ws.check_of(true);
+    assert_eq!(clean.0, 0, "{}", clean.1);
+    assert!(clean.1.contains("2 crates type- and borrow-checked"), "both crates are checked: {}", clean.1);
+    let (gone, again) = released(&clean.1);
+    // each crate's one fn that nothing reads again (`dep::plain`, `needs_send`): the others are
+    // const, define a hidden type or own an array length
+    assert_eq!((gone, again), (2, 0), "released {gone}, checked again {again}: {}", clean.1);
+    assert!(clean.1.contains("unused variable: `unused`"), "the dependency's lint: {}", clean.1);
+    ws.write("ws/app/lib.rs", &app("pub fn wrong() -> u32 { dep::twice(1u8)[0] }\n"));
+    let wrong = ws.check_of(true);
+    assert!(wrong.0 != 0 && wrong.1.contains("E0308"), "{}", wrong.1);
+    assert_eq!(released(&wrong.1).1, 0, "{}", wrong.1);
+}
+
 /// A check keeps the earlier checks' verdicts when its dependencies are many: each has an
 /// interface table in the store, and an edit undone finds the verdict of before it.
 #[test]
@@ -1178,6 +1234,30 @@ fn many_unchecked_dependencies_keep_the_earlier_verdicts() {
     ws.write("ws/app/lib.rs", &app(1));
     let r = ws.check();
     assert_eq!((r.0, unchanged_crates(&r.1)), (0, 1), "the first edit undone finds the first check's verdict: {}", r.1);
+}
+
+/// A trait method with no body that returns `impl Trait` leaves the check's bodies storable: an
+/// edit of one body replays the others'. (Checking such a method once reported an error no
+/// diagnostic showed, and the check then stored no body verdict at all.)
+#[test]
+fn a_required_trait_method_with_impl_trait_keeps_body_verdicts() {
+    if std::env::var_os(CHILD).is_some() || std::env::var_os(EARLY_CHILD).is_some() || std::env::var_os(APP_CHILD).is_some() || std::env::var_os(TARGET_CHILD).is_some() { return; }
+    let app = |n: u32| format!("pub trait Items {{\n    fn items(&self) -> impl Iterator<Item = usize>;\n    async fn later(&self) -> usize;\n}}\n\
+        pub struct S;\n\
+        impl Items for S {{\n    fn items(&self) -> impl Iterator<Item = usize> {{ core::iter::empty() }}\n    async fn later(&self) -> usize {{ 1 }}\n}}\n\
+        pub fn total() -> usize {{ S.items().count() }}\npub fn kept() -> u32 {{ dep::value() }}\npub fn edited() -> u32 {{ {n} }}\n");
+    let ws = AppAndDep::new("rpitit", &app(1), "pub fn value() -> u32 { 7 }\n");
+    let cold = ws.check();
+    assert_eq!(cold.0, 0, "{}", cold.1);
+    assert!(!cold.1.contains("body verdicts not stored"), "{}", cold.1);
+    ws.write("ws/app/lib.rs", &app(2));
+    let edit = ws.check();
+    assert_eq!(edit.0, 0, "{}", edit.1);
+    assert!(replayed_bodies(&edit.1) >= 2, "the other bodies replay: {}", edit.1);
+    // an impl method that returns another type is still refused
+    ws.write("ws/app/lib.rs", &app(2).replace("core::iter::empty()", "core::iter::empty::<u8>()"));
+    let wrong = ws.check();
+    assert!(wrong.0 != 0 && wrong.1.contains("E0271"), "{}", wrong.1);
 }
 
 /// The first check of a program with a `#[global_allocator]` stores std's verdicts and its
