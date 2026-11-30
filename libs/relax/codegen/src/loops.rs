@@ -280,13 +280,13 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
     }
     // Larger pairs paid for the duplicated conditional body on AArch64.
     let body_limit = if options.target.starts_with("aarch64-") { 48 } else { 28 };
-    changed | unroll_conditional_loops(f, nb0, body_limit)
+    changed | unroll_conditional_loops(f, nb0, body_limit, options.target.starts_with("x86_64-"))
 }
 
 /// A rotated counted loop with one optional arm. Keep the arm and all its effects
 /// in each copy. Only omit a latch comparison when two unit steps fit below
 /// the exclusive bound. The original do-while handles short entries and the tail.
-fn unroll_conditional_loops(f: &mut Func, original: usize, body_limit: usize) -> bool {
+fn unroll_conditional_loops(f: &mut Func, original: usize, body_limit: usize, x64: bool) -> bool {
     let mut changed = false;
     let reach = relax_backend::regalloc::reachable(f);
     let preds = relax_backend::regalloc::preds_of(f, &reach);
@@ -317,8 +317,16 @@ fn unroll_conditional_loops(f: &mut Func, original: usize, body_limit: usize) ->
         if members.iter().chain(&outside).any(|&b| touched[b as usize]) { continue; }
         if outside.is_empty() || outside.iter().any(|p| !matches!(f.blocks[*p as usize].term, Term::Jump(_) | Term::Branch(..))) { continue; }
         let blocks = || members.iter().map(|&b| &f.blocks[b as usize]);
-        if blocks().map(|b| b.insts.len()).sum::<usize>() > body_limit ||
-            blocks().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Call(..))) { continue; }
+        if blocks().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Call(..))) { continue; }
+        let size = blocks().map(|b| b.insts.len()).sum::<usize>();
+        if size > body_limit {
+            // Forwarded fields add copies to an optional arm and its join.
+            // Charge the x64 pair for the work left after copy coalescing and
+            // constant rematerialisation. Keep the existing larger-body ceiling.
+            if !x64 || size > 48 || blocks().flat_map(|b| &b.insts)
+                .filter(|i| !matches!(i, Inst::Mov(..) | Inst::SlotAddr(..) | Inst::Iconst(..) | Inst::Fconst(..) | Inst::ICmpI(..)))
+                .count() > body_limit { continue; }
+        }
         let lb = &f.blocks[latch as usize];
         let Term::Branch(c, yes, no) = lb.term else { continue };
         let exit = if yes == head as u32 { no } else { yes };
