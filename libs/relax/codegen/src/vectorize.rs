@@ -59,7 +59,8 @@ struct DoubleTree {
 }
 
 impl DoubleTree {
-    fn collect(&mut self, pair: Lanes, insts: &[Inst], defs: &HashMap<VReg, usize>) -> Option<usize> {
+    fn collect(&mut self, pair: Lanes, insts: &[Inst], defs: &HashMap<VReg, usize>, loads: &HashMap<VReg, VReg>) -> Option<usize> {
+        let pair = (*loads.get(&pair.0).unwrap_or(&pair.0), *loads.get(&pair.1).unwrap_or(&pair.1));
         if let Some(&idx) = self.cached.get(&pair) {
             return Some(idx);
         }
@@ -71,8 +72,8 @@ impl DoubleTree {
         let op = |v| defs.get(&v).and_then(|&i| double_op(&insts[i]));
         let node = match (op(pair.0), op(pair.1)) {
             (Some((x, _, a, b)), Some((y, _, c, d))) if x == y && pair.0 != pair.1 => {
-                let left = self.collect((a, c), insts, defs)?;
-                let right = if x.arity() == 1 { left } else { self.collect((b, d), insts, defs)? };
+                let left = self.collect((a, c), insts, defs, loads)?;
+                let right = if x.arity() == 1 { left } else { self.collect((b, d), insts, defs, loads)? };
                 Some((x, left, right))
             }
             _ => None,
@@ -162,6 +163,7 @@ impl DoubleTree {
 fn plan_double_region(
     f: &mut Func,
     region: &[Inst],
+    slots: &[Option<(u32, u32)>],
     uses: &[u32],
     start: usize,
     removed_at: &mut [bool],
@@ -201,6 +203,20 @@ fn plan_double_region(
             }
         }
     }
+    // Only nontrapping reads of fixed stack fields can enter this store-free region.
+    // Two reads of the same field provide one scalar input to every packed tree.
+    let mut fields = HashMap::new();
+    let mut loads = HashMap::new();
+    for inst in region {
+        if let Inst::Load(Mem::F64, d, base, off) = *inst {
+            if let Some((slot, _)) = slots[base.0 as usize] {
+                let first = *fields.entry((slot, off)).or_insert(d);
+                if first != d {
+                    loads.insert(d, first);
+                }
+            }
+        }
+    }
     for (lo, hi) in seeds.into_iter().rev() {
         let (Some(&a), Some(&b)) = (defs.get(&lo), defs.get(&hi)) else { continue };
         let at = a.max(b);
@@ -216,7 +232,7 @@ fn plan_double_region(
             continue;
         }
         let mut tree = DoubleTree { nodes: Vec::new(), cached: HashMap::new() };
-        if tree.collect((lo, hi), region, &defs).is_none() || !tree.profitable(uses, &defs, region) {
+        if tree.collect((lo, hi), region, &defs, &loads).is_none() || !tree.profitable(uses, &defs, region) {
             continue;
         }
         let removed: Vec<_> = tree.nodes.iter().filter(|n| n.1.is_some()).flat_map(|&((l, h), _)| [defs[&l], defs[&h]]).collect();
@@ -254,7 +270,7 @@ fn pack_double_trees(f: &mut Func) -> bool {
             for_defs(i, |v| {
                 let vi = v.0 as usize;
                 slots[vi] = match *i {
-                    Inst::SlotAddr(_, s) if !seen[vi] => Some(f.slots[s as usize].size),
+                    Inst::SlotAddr(_, s) if !seen[vi] => Some((s, f.slots[s as usize].size)),
                     _ => None,
                 };
                 seen[vi] = true;
@@ -274,7 +290,7 @@ fn pack_double_trees(f: &mut Func) -> bool {
         // Only fixed, in-bounds reads of known stack slots can occur between trees.
         // No stores (including atomics), FP environment operations, calls or traps.
         let barrier = |i: &Inst| match *i {
-            Inst::Load(Mem::F64, _, base, off) => !slots[base.0 as usize].is_some_and(|n| off >= 0 && off as u64 + 8 <= n as u64),
+            Inst::Load(Mem::F64, _, base, off) => !slots[base.0 as usize].is_some_and(|(_, size)| off >= 0 && off as u64 + 8 <= size as u64),
             Inst::SlotAddr(..) | Inst::Fconst(_, _, true) => false,
             _ => double_op(i).is_none(),
         };
@@ -283,7 +299,7 @@ fn pack_double_trees(f: &mut Func) -> bool {
             let end = start + old[start..].iter().position(&barrier).unwrap_or(old.len() - start);
             let region = &old[start..end];
             if region.len() >= 12 {
-                plan_double_region(f, region, &uses, start, &mut removed_at[start..end], &mut insert);
+                plan_double_region(f, region, &slots, &uses, start, &mut removed_at[start..end], &mut insert);
             }
             start = end + 1;
         }
@@ -2786,6 +2802,45 @@ fn fold_value_branches(f: &mut Func, head: u32, members: &[bool]) -> bool {
 #[cfg(test)]
 mod double_tree_tests {
     use super::*;
+
+    #[test]
+    fn repeated_stack_field_is_one_packed_input() {
+        for (off, write) in [(0, false), (8, false), (0, true)] {
+            let mut f = Func::new("stack_input".into(), 0);
+            let slot = f.slot(16, 8);
+            let [p, q] = std::array::from_fn(|_| f.vreg(Cls::I));
+            let x = f.vreg(Cls::F64);
+            f.params.push(x);
+            f.block();
+            f.blocks[0].insts.extend([Inst::SlotAddr(p, slot), Inst::Store(Mem::F64, p, 0, x), Inst::Store(Mem::F64, p, 8, x)]);
+            let mut roots = vec![];
+            for (base, off) in [(p, 0), (q, off)] {
+                let mut v = f.vreg(Cls::F64);
+                if base == q {
+                    if write {
+                        f.blocks[0].insts.push(Inst::Store(Mem::F64, p, 0, roots[0]));
+                    }
+                    f.blocks[0].insts.push(Inst::SlotAddr(q, slot));
+                }
+                f.blocks[0].insts.push(Inst::Load(Mem::F64, v, base, off));
+                for _ in 0..12 {
+                    let d = f.vreg(Cls::F64);
+                    f.blocks[0].insts.push(Inst::FUnary(FUn::Sqrt, true, d, v));
+                    v = d;
+                }
+                roots.push(v);
+            }
+            let d = f.vreg(Cls::F64);
+            f.blocks[0].insts.push(Inst::FBin(FOp::Sub, true, d, roots[0], roots[1]));
+            f.blocks[0].term = Term::Ret(vec![d]);
+            f.rets.push(Cls::F64);
+            f.blocks[0].pos = vec![0; f.blocks[0].insts.len()];
+            f.verify().unwrap();
+            assert_eq!(pack_double_trees(&mut f), !write);
+            f.verify().unwrap();
+            assert_eq!(f.blocks[0].insts.iter().any(|i| matches!(i, Inst::VX(VX::Splat(VW::D), ..))), off == 0 && !write);
+        }
+    }
 
     #[test]
     fn pack_independent_arithmetic_only() {

@@ -2685,6 +2685,13 @@ pub fn promote_loop_memory(f: &mut Func) -> bool {
     // The native x86 JIT benefits from carrying these fields. On AArch64 the
     // register copies on the loop's critical path cost more than the saved loads.
     let mut changed = cfg!(target_arch = "x86_64") && !f.slots.is_empty() && promote_indexed_fields(f);
+    // The forwarding copies can split an AArch64 store pair into two stores
+    // and two FP moves on the hot path. Keep its paired loads/stores together.
+    if cfg!(target_arch = "x86_64") && share_indexed_slot_addresses(f) {
+        local_copy_prop(f);
+        forward_diamond_slots(f);
+        changed = true;
+    }
     let one = relax_backend::stats::opt_env_off("-promoteone");
     // per loop header: the parameters tried, and the fields and write-backs promoted so far
     let mut done: std::collections::HashMap<u32, (Vec<VReg>, usize, usize)> = std::collections::HashMap::new();
@@ -2706,6 +2713,61 @@ pub fn promote_loop_memory(f: &mut Func) -> bool {
         }
         if !progressed {
             break;
+        }
+    }
+    changed
+}
+
+/// A diamond can rebuild the same address for its store and both subsequent loads.
+/// Use the pointer computed alongside the index so private-slot forwarding can
+/// recognize the two paths. Only address arithmetic is shared.
+fn share_indexed_slot_addresses(f: &mut Func) -> bool {
+    if f.slots.is_empty() || !f.blocks.iter().any(|b| matches!(b.term, Term::Branch(..))
+        && b.insts.iter().any(|i| matches!(i, Inst::Store(..)))) {
+        return false;
+    }
+    let mut defs = vec![None; f.vregs.len()];
+    let mut seen = vec![false; f.vregs.len()];
+    for p in &f.params { seen[p.0 as usize] = true; }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (k, inst) in b.insts.iter().enumerate() {
+            for_defs(inst, |v| {
+                let v = v.0 as usize;
+                defs[v] = (!seen[v]).then_some((bi, k));
+                seen[v] = true;
+            });
+        }
+    }
+    let mut leaders = std::collections::HashMap::new();
+    let mut other = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (k, inst) in b.insts.iter().enumerate() {
+            let Inst::IBin(IOp::Add, ty, dst, a, z) = *inst else { continue };
+            if ty.bits != 64 || defs[dst.0 as usize].is_none() { continue; }
+            for (base, index) in [(a, z), (z, a)] {
+                let (Some((sb, sk)), Some((ib, ik))) = (defs[base.0 as usize], defs[index.0 as usize]) else { continue };
+                if sb != bi || sk >= k { continue; }
+                let Inst::SlotAddr(_, slot) = b.insts[sk] else { continue };
+                if ib == bi && ik < k {
+                    // Every execution that changes the index recomputes this pointer.
+                    leaders.entry((slot, index)).or_insert((bi, dst));
+                } else if ib != bi {
+                    other.push((bi, k, dst, (slot, index)));
+                }
+                break;
+            }
+        }
+    }
+    if leaders.is_empty() || other.is_empty() { return false; }
+    let (pre, post, _) = dom_numbers(&idoms(f));
+    let mut changed = false;
+    for (b, k, dst, key) in other {
+        if let Some(&(head, src)) = leaders.get(&key) {
+            if pre[b] != u32::MAX && pre[head] < pre[b] && post[b] <= post[head]
+                && (!f.nonnull.contains(&src) || f.nonnull.contains(&dst)) {
+                f.blocks[b].insts[k] = Inst::Mov(dst, src);
+                changed = true;
+            }
         }
     }
     changed
@@ -6823,6 +6885,37 @@ mod instcombine_tests {
         f.blocks[2].term = Term::Ret(vec![result]);
         positions(&mut f);
         (f, result)
+    }
+
+    #[test]
+    fn indexed_slot_forwarding_keeps_clobbered_addresses_and_values() {
+        for (changed_index, aliased) in [(false, false), (true, false), (false, true)] {
+            let mut f = Func::new("indexed_field".into(), 0);
+            let slot = f.slot(16, 8);
+            let [arg, condition, index, base, p, again, q, result] = std::array::from_fn(|_| f.vreg(Cls::I));
+            f.params.extend([arg, condition]);
+            f.rets.push(Cls::I);
+            for _ in 0..3 { f.block(); }
+            let mem = Mem::Int(8, false);
+            f.blocks[0].insts = vec![
+                Inst::IBinI(IOp::And, U64, index, arg, 8), Inst::SlotAddr(base, slot),
+                Inst::IBin(IOp::Add, U64, p, base, index), Inst::Store(mem, p, 0, arg),
+            ];
+            f.blocks[0].term = Term::Branch(condition, 1, 2);
+            if changed_index { f.blocks[1].insts.push(Inst::Iconst(index, 0)); }
+            if aliased {
+                f.blocks[1].insts.push(Inst::Store(Mem::Int(1, false), p, 0, condition));
+            }
+            f.blocks[1].term = Term::Jump(2);
+            f.blocks[2].insts = vec![Inst::SlotAddr(again, slot), Inst::IBin(IOp::Add, U64, q, again, index), Inst::Load(mem, result, q, 0)];
+            f.blocks[2].term = Term::Ret(vec![result]);
+            positions(&mut f);
+            f.verify().unwrap();
+            assert_eq!(share_indexed_slot_addresses(&mut f), !changed_index);
+            local_copy_prop(&mut f);
+            assert_eq!(forward_diamond_slots(&mut f), !changed_index && !aliased);
+            f.verify().unwrap();
+        }
     }
 
     #[test]

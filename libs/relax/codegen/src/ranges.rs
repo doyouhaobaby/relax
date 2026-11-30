@@ -1088,6 +1088,15 @@ fn thread_decided(f: &mut Func, ed: &Edges) -> bool {
 /// `i` into a constant, then applies its definitions to the state. Returns whether `i` changed.
 fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>) -> bool {
     let mut changed = false;
+    // A narrowing conversion is an identity when the full source value fits
+    // in the nonnegative part of the destination. This includes comparisons
+    // materialized as narrow enum discriminants.
+    if let Inst::Conv(Conv::IntToInt(to), d, src) = *i {
+        if st.get(src.0).is_some_and(|r| r.hi <= nat_max(to)) {
+            *i = Inst::Mov(d, src);
+            changed = true;
+        }
+    }
     let division = match *i {
         Inst::IBinI(op @ (IOp::Div | IOp::Rem), it, d, x, k) => Some((op, it, d, x, k as u64)),
         Inst::IBin(op @ (IOp::Div | IOp::Rem), it, d, x, y) => st.get(y.0)
@@ -1314,6 +1323,18 @@ mod tests {
         assert_eq!(decide(Cond::Eq, false, a, konst(40000)), Some(false));
         // signed compares only of natural intervals
         assert_eq!(decide(Cond::Lt, true, R { lo: 0, hi: u64::MAX }, konst(3)), None);
+    }
+
+    #[test]
+    fn narrowing_requires_a_representable_source() {
+        let (src, dst) = (VReg(0), VReg(1));
+        for (signed, hi, keep_value) in [(true, 1, true), (true, 127, true), (true, 128, false), (false, 255, true), (false, 256, false)] {
+            let mut state = State::default();
+            state.rng.insert(src.0, R { lo: 0, hi });
+            let mut i = Inst::Conv(Conv::IntToInt(IntTy { bits: 8, signed }), dst, src);
+            assert_eq!(step(&mut state, &mut i, &HashMap::default()), keep_value);
+            assert_eq!(matches!(i, Inst::Mov(d, s) if d == dst && s == src), keep_value);
+        }
     }
 
     #[test]
