@@ -84,7 +84,105 @@ fn strict_dot(a: &[f32], b: &[f32], n: usize, mut acc: f32) -> f32 {
     acc
 }
 
+#[relax_api::simd(fast)]
+#[inline(never)]
+fn min_f32(a: &[f32], mut best: f32) -> f32 {
+    for i in 0..a.len() {
+        let x = a[i];
+        best = if x < best { x } else { best };
+    }
+    best
+}
+#[relax_api::simd(fast)]
+#[inline(never)]
+fn max_f64(a: &[f64], mut best: f64) -> f64 {
+    for i in 0..a.len() {
+        best = best.max(a[i]);
+    }
+    best
+}
+#[relax_api::simd(fast)]
+#[inline(never)]
+fn minmax_f32(a: &[f32], mut lo: f32, mut hi: f32) -> (f32, f32) {
+    for i in 0..a.len() {
+        let x = a[i];
+        lo = lo.min(x);
+        hi = if hi < x { x } else { hi };
+    }
+    (lo, hi)
+}
+
+#[relax_api::simd(fast)]
+#[inline(never)]
+fn max_f32(a: &[f32], mut best: f32) -> f32 {
+    for &x in a {
+        best = if x > best { x } else { best };
+    }
+    best
+}
+
+#[relax_api::simd(fast)]
+#[inline(never)]
+fn min_f64(a: &[f64], mut best: f64) -> f64 {
+    for &x in a {
+        best = best.min(x);
+    }
+    best
+}
+
+#[inline(never)]
+fn strict_min(a: f32, b: f32) -> f32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+#[relax_api::simd(fast)]
+#[inline(never)]
+fn fast_min(a: f32, b: f32) -> f32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn check_extrema() {
+    let a: Vec<_> = (0..4097).map(|i| ((i * 83 + 7) % 997) as f32 - 492.5).collect();
+    let d: Vec<_> = a.iter().map(|&x| x as f64).collect();
+    for n in [0, 1, 2, 3, 5, 17, 4097] {
+        let (a, d) = (&a[..n], &d[..n]);
+        for (low, high) in [(17.25, -3.0), (-900.0, 900.0)] {
+            let (mut lo, mut hi) = (low, high);
+            for &v in a {
+                if v < lo {
+                    lo = v;
+                }
+                if v > hi {
+                    hi = v;
+                }
+            }
+            assert_eq!(min_f32(a, low), lo);
+            assert_eq!(max_f32(a, high), hi);
+            assert_eq!(min_f64(d, low as f64), lo as f64);
+            assert_eq!(max_f64(d, high as f64), hi as f64);
+            assert_eq!(minmax_f32(a, low, high), (lo, hi));
+        }
+    }
+    let nan = f32::from_bits(0x7fc0_0123);
+    for (a, b, want) in [(0.0, -0.0, -0.0), (-0.0, 0.0, 0.0), (nan, 1.0, 1.0), (1.0, nan, nan)] {
+        assert_eq!(strict_min(black_box(a), black_box(b)).to_bits(), want.to_bits());
+    }
+    assert_eq!(fast_min(black_box(-1.0), 7.0), -1.0);
+    let d = [f64::NAN, -3.0, f64::NAN, 4.0, -1.0, 2.0, f64::NAN, 1.0, 0.0];
+    assert_eq!(min_f64(&d, black_box(f64::NAN)), -3.0);
+    assert_eq!(max_f64(&d, black_box(-10.0)), 4.0);
+}
+
 fn check_results() -> u64 {
+    check_extrema();
     let mut strict_bits = 0u64;
     let a: Vec<_> = (0..1025).map(|i| (i % 23 + 1) as f32 / 27.0).collect();
     let b: Vec<_> = (0..1025).map(|i| (i % 37 + 1) as f32 / 31.0).collect();

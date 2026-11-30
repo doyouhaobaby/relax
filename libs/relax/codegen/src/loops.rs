@@ -426,6 +426,7 @@ pub(crate) fn head_pos(f: &Func, head: usize) -> u64 {
 pub fn vectorize_reductions(options: &relax_session::Options, f: &mut Func) -> bool {
     let fast = crate::opt::simd_fast(f);
     let mut changed = fast && crate::opt::fast_float_folds(f);
+    if fast { changed |= crate::opt::fast_minmax_selects(f); }
     if !vectorize_on(options) {
         return changed | (fast && crate::opt::contract_fast_products(options, f));
     }

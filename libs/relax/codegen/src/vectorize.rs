@@ -512,13 +512,35 @@ enum Bound {
     Imm(i64),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reduction { Add, Sub, Min, Max }
+
+impl Reduction {
+    fn vector(self, width: VW, arm: bool) -> VX {
+        match self {
+            Self::Add => VX::FAdd(width, NanBits::Host),
+            Self::Sub => VX::FSub(width, NanBits::Host),
+            Self::Min if arm => VX::FMinNum(width),
+            Self::Max if arm => VX::FMaxNum(width),
+            Self::Min => VX::FMinLt(width),
+            Self::Max => VX::FMaxGt(width),
+        }
+    }
+
+    fn horizontal(self) -> FOp {
+        match self { Self::Add | Self::Sub => FOp::Add, Self::Min => FOp::MinLt, Self::Max => FOp::MaxGt }
+    }
+
+    fn extremum(self) -> bool { matches!(self, Self::Min | Self::Max) }
+}
+
 /// One operation of a widened body.
 #[derive(Clone, Copy)]
 enum WOp {
     /// a vector load of a stream
     Load(Stream),
     SumInput,
-    SumUpdate(usize, bool, usize), // accumulator, subtract, expression
+    SumUpdate(usize, usize), // accumulator, expression
     Bin(VX, usize, usize),
     Int(VX, usize, usize),
     Un(VX, usize),
@@ -657,7 +679,7 @@ fn stream_maps(options: &relax_session::Options, f: &mut Func, only: Option<u32>
             // legal recorded its failed check with loop_refuse.
             continue;
         };
-        emit(f, p, checks, shape);
+        emit(options, f, p, checks, shape);
         for (done, member) in transformed.iter_mut().zip(&members) { *done |= *member; }
         reads = None;
         changed = true;
@@ -680,7 +702,7 @@ struct Plan<'a> {
     kind: Lane,
     loads: Vec<(Stream, usize)>,
     store: Option<(Stream, usize)>,
-    sums: Vec<VReg>,
+    sums: Vec<(VReg, Reduction)>,
     row: Option<VReg>,
     wops: Vec<WOp>,
     zero_guards: Vec<(VReg, i64)>,
@@ -1097,14 +1119,20 @@ fn plan<'a>(f: &Func, fast_sums: bool, head: u32, members: &'a [bool], preds: &[
         for &v in &roots {
             let Sv::Lane(out) = sv[v.0 as usize] else { continue };
             let WOp::Bin(op, a, b) = wops[out] else { refuse!("sum-update"); };
-            let subtract = matches!(op, VX::FSub(_, NanBits::Host));
-            if uses[out] != 0 || !(subtract || matches!(op, VX::FAdd(_, NanBits::Host))) { refuse!("sum-update"); }
+            if uses[out] != 0 { refuse!("sum-dependent"); }
+            let reduction = match op {
+                VX::FAdd(_, NanBits::Host) => Reduction::Add,
+                VX::FSub(_, NanBits::Host) => Reduction::Sub,
+                VX::FMinNum(_) | VX::FMinLt(_) => Reduction::Min,
+                VX::FMaxNum(_) | VX::FMaxGt(_) => Reduction::Max,
+                _ => refuse!("sum-update"),
+            };
             let input = |k: usize| matches!(wops[k], WOp::Splat(r) if r == v);
-            let (old, expr) = if input(a) { (a,b) } else if !subtract && input(b) { (b,a) } else { refuse!("sum-input"); };
+            let (old, expr) = if input(a) && !matches!(op, VX::FMinLt(_) | VX::FMaxGt(_)) { (a,b) } else if reduction != Reduction::Sub && input(b) { (b,a) } else { refuse!("sum-input"); };
             if uses[old] != 1 || definitions[v.0 as usize] != 1 { refuse!("sum-dependent"); }
             wops[old] = WOp::SumInput;
-            wops[out] = WOp::SumUpdate(sums.len(), subtract, expr);
-            sums.push(v);
+            wops[out] = WOp::SumUpdate(sums.len(), expr);
+            sums.push((v, reduction));
         }
         if sums.is_empty() { refuse!("no-sum"); }
     }
@@ -1141,7 +1169,7 @@ fn plan<'a>(f: &Func, fast_sums: bool, head: u32, members: &'a [bool], preds: &[
         let guarded_end = p.end_guards.iter().any(|g| g.0 == v);
         let guarded_zero = p.zero_guards.iter().any(|g| g.0 == v);
         match fin {
-            Sv::Lane(_) if p.sums.contains(&v) => {}
+            Sv::Lane(_) if p.sums.iter().any(|&(r, _)| r == v) => {}
             Sv::Addr(r, -1) if r == v && is_i && guarded_zero && !ptr_roots.contains(&v) && !iv_roots.contains(&v) && !base_roots.contains(&v) => p.counts.push(v),
             Sv::Addr(r, step) if r == v && is_i && ptr_roots.contains(&v) && !iv_roots.contains(&v) && !base_roots.contains(&v) && step == p.sz => p.walkers.push(v),
             Sv::Addr(r, 1) if r == v && is_i && iv_roots.contains(&v) && !ptr_roots.contains(&v) && !base_roots.contains(&v) => p.ivs.push(v),
@@ -1298,7 +1326,7 @@ fn cost(options: &relax_session::Options, p: &Plan<'_>) -> Shape {
 }
 
 /// Build the guards and vector blocks, preserving scalar allocation and block order.
-fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
+fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
     let Plan { head, members, slots, sv, loads, mut store, sums, row, wops,
         zero_guards, end_guards, lt_guards, last, sz, counts, walkers, ivs, .. } = p;
     let Checks { tail } = checks;
@@ -1553,11 +1581,29 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
     // converted type and mantissa before making any floats. Leave headroom for the
     // unused high lanes of the last update (also for a pair with only one vector left).
     let chunks = if pair { 2 } else { 1 };
-    let partials: Vec<Vec<VReg>> = sums.iter().map(|_| (0..chunks).map(|_| {
-        let v = f.vreg(Cls::V128);
-        init.push(Inst::VConst(v, 0));
-        v
-    }).collect()).collect();
+    let arm = options.target.starts_with("aarch64-");
+    let partials: Vec<Vec<VReg>> = sums.iter().map(|&(seed, reduction)| {
+        let first = f.vreg(Cls::V128);
+        if reduction.extremum() {
+            // A numeric seed in every lane ignores an unordered sample with
+            // x86 MIN/MAX(sample, accumulator). A NaN seed takes the original loop.
+            let ordered = f.vreg(Cls::I);
+            init.push(Inst::FCmp(Cond::Eq, sz == 8, ordered, seed, seed));
+            init.push(Inst::IBin(IOp::And, U64_TY, ok, ok, ordered));
+            if sz == 8 {
+                let bits = f.vreg(Cls::I);
+                init.push(Inst::Conv(Conv::FToBits(true), bits, seed));
+                init.push(Inst::VX(VX::Splat(VW::D), first, bits, bits));
+            } else { init.push(Inst::VSplat(first, seed)); }
+        } else { init.push(Inst::VConst(first, 0)); }
+        let mut parts = vec![first];
+        if pair {
+            let other = f.vreg(Cls::V128);
+            init.push(if reduction.extremum() { Inst::Mov(other, first) } else { Inst::VConst(other, 0) });
+            parts.push(other);
+        }
+        parts
+    }).collect();
     let step = chunks * lanes;
     let mut index_init = Vec::new();
     let mut indices = Vec::new();
@@ -1671,11 +1717,14 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
                 vectors.push(values[..n].to_vec());
                 continue;
             }
-            if let WOp::SumUpdate(id, subtract, expr) = *w {
+            if let WOp::SumUpdate(id, expr) = *w {
                 let width = if sz == 8 { VW::D } else { VW::S };
-                let op = if subtract { VX::FSub(width, NanBits::Host) } else { VX::FAdd(width, NanBits::Host) };
+                let reduction = sums[id].1;
+                let op = reduction.vector(width, arm);
                 for (h, &acc) in partials[id][..n].iter().enumerate() {
-                    wide.push(Inst::VX(op, acc, acc, vectors[expr][h]));
+                    let x = vectors[expr][h];
+                    let (a, b) = if reduction.extremum() { (x, acc) } else { (acc, x) };
+                    wide.push(Inst::VX(op, acc, a, b));
                 }
                 vectors.push(Vec::new());
                 continue;
@@ -1766,12 +1815,14 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
     // Only the vector path reaches this epilogue. Add the original scalar
     // seed exactly once, then resume the unchanged scalar loop or its exit.
     if !sums.is_empty() {
-        for (&scalar, parts) in sums.iter().zip(&partials) {
+        for (&(scalar, reduction), parts) in sums.iter().zip(&partials) {
+            let horizontal = reduction.horizontal();
             let vector = parts[0];
             let double = sz == 8;
             if pair {
                 let width = if double { VW::D } else { VW::S };
-                tested.push(Inst::VX(VX::FAdd(width, NanBits::Host), vector, vector, parts[1]));
+                let op = if reduction.extremum() { reduction.vector(width, arm) } else { VX::FAdd(width, NanBits::Host) };
+                tested.push(Inst::VX(op, vector, vector, parts[1]));
             }
             let cls = if double { Cls::F64 } else { Cls::F32 };
             let total = f.vreg(cls);
@@ -1784,9 +1835,9 @@ fn emit(f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
                 } else {
                     tested.push(Inst::VExtract(x, vector, lane as u8));
                 }
-                if lane != 0 { tested.push(Inst::FBin(FOp::Add, double, total, total, x)); }
+                if lane != 0 { tested.push(Inst::FBin(horizontal, double, total, total, x)); }
             }
-            tested.push(Inst::FBin(FOp::Add, double, scalar, scalar, total));
+            tested.push(if reduction.extremum() { Inst::Mov(scalar, total) } else { Inst::FBin(FOp::Add, double, scalar, scalar, total) });
         }
         tail_term.get_or_insert(Term::Jump(head));
     }

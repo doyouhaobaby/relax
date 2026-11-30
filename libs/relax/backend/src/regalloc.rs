@@ -84,6 +84,15 @@ pub fn alloc_sig(al: &Alloc) -> u64 {
             mix(*o as u32 as u64);
         }
     }
+    let mut entry: Vec<_> = al.entry_saves.iter().collect();
+    entry.sort_by_key(|x| *x.0);
+    for (p, v) in entry {
+        mix(*p as u64 | 1 << 40);
+        for (r, o) in v {
+            mix(r.0 as u64);
+            mix(*o as u32 as u64);
+        }
+    }
     h
 }
 
@@ -132,6 +141,10 @@ pub struct Alloc {
     /// out, where the slot is read after the region (dead_spill_stores). Such a block is never
     /// skipped
     pub exit_stores: HashMap<u32, Vec<(u32, u8)>>,
+    /// loop preheader (the one block a loop is entered from) terminator position (block_end - 1)
+    /// -> values stored there from their register into their save slot, so that the saves around the calls in the loop find the slot
+    /// clean (redundant_saves)
+    pub entry_saves: HashMap<u32, Vec<(VReg, i32)>>,
 }
 
 /// A value the backend recomputes at each use instead of keeping it (see Alloc::remat).
@@ -834,6 +847,19 @@ fn asm_callee_writes(f: &Func, cfg: &RegConfig, int: &mut Vec<u8>, flt: &mut Vec
     }
 }
 
+/// Whether `i` is a call to the allocator: it overwrites the caller-saved registers, so a value
+/// in one is saved around it. An `asm!` block of no instructions (`black_box`: AsmBlock::is_empty)
+/// is not: it writes no register, and the registers the emitter loads its inputs into are clobbers
+/// of the instruction (RegConfig::clobbers), which no value live there is given. A block with
+/// instructions stays a call.
+fn is_call_position(i: &Inst) -> bool {
+    match i {
+        Inst::Call(Callee::Asm(a), _, _) => !a.is_empty(),
+        Inst::Call(..) => true,
+        _ => false,
+    }
+}
+
 pub fn allocate(options: &relax_session::Options, f: &Func, cfg: &RegConfig) -> Alloc {
     allocate_with(options, f, cfg, true, None)
 }
@@ -879,7 +905,7 @@ fn allocate_low(options: &relax_session::Options, f: &Func, cfg: &RegConfig, tho
             // a call that never returns (panic path: last inst before Unreachable) clobbers
             // nothing anyone reads afterwards: it does not count as a call position
             let noreturn = ii + 1 == b.insts.len() && matches!(b.term, Term::Unreachable);
-            if let (Inst::Call(..), false) = (i, noreturn) {
+            if is_call_position(i) && !noreturn {
                 let p = block_start[bi] + 2 * ii as u32 + 1;
                 call_pos.push(p);
                 for &d in tab.defs(k0 + ii) {
@@ -1487,7 +1513,12 @@ fn allocate_low(options: &relax_session::Options, f: &Func, cfg: &RegConfig, tho
             }
         }
     }
-    let (save_skip, restore_skip) = if thorough && !crate::stats::opt_off(options, "-saveskip") { redundant_saves(f, &reach, &tab, &block_start, &saves, &remat) } else { Default::default() };
+    let (save_skip, restore_skip, entry_saves) = if thorough && !crate::stats::opt_off(options, "-saveskip") {
+        let hoist = (!crate::stats::opt_off(options, "-savehoist")).then_some(SaveHoist { block_end: &block_end, ranges: &ranges, wts: &wts });
+        redundant_saves(f, &reach, &tab, &block_start, &saves, &remat, hoist)
+    } else {
+        Default::default()
+    };
     // region windows (O3): a spilled int value used in many blocks once each (a loop-carried
     // value whose register some short temporary holds somewhere in the loop) gets a register
     // over the blocks where one is free over its whole live part: blocks it enters live and does
@@ -1737,7 +1768,7 @@ fn allocate_low(options: &relax_session::Options, f: &Func, cfg: &RegConfig, tho
     if trace_on(f) {
         eprintln!("ra-windows {}: {} windows, {} def windows/chained, {} dead stores, {} exit stores", f.name, windows.len(), chained.len(), store_skip.len(), exit_stores.values().map(|x| x.len()).sum::<usize>());
     }
-    Alloc { loc, used_callee_int, used_callee_flt, spill_bytes, block_start, block_end, saves, start, end, uses: use_count, remat, windows, chained, save_skip, restore_skip, store_skip, exit_stores }
+    Alloc { loc, used_callee_int, used_callee_flt, spill_bytes, block_start, block_end, saves, start, end, uses: use_count, remat, windows, chained, save_skip, restore_skip, store_skip, exit_stores, entry_saves }
 }
 
 /// RELAX_RA_TRACE=<fn name suffix>: the allocation as the emitter reads it (locations,
@@ -1767,6 +1798,13 @@ pub fn trace_alloc(f: &Func, al: &Alloc) {
     }
     for (p, v) in &al.store_skip {
         o.push_str(&format!("  store_skip @{} v{}\n", p, v));
+    }
+    let mut en: Vec<_> = al.entry_saves.iter().collect();
+    en.sort_by_key(|x| *x.0);
+    for (p, st) in en {
+        for (v, slot) in st {
+            o.push_str(&format!("  entry_save @{} v{}@{}\n", p, v.0, slot));
+        }
     }
     let mut ex: Vec<_> = al.exit_stores.iter().collect();
     ex.sort_by_key(|x| *x.0);
@@ -2051,6 +2089,14 @@ pub fn check_alloc(options: &relax_session::Options, f: &Func, cfg: &RegConfig, 
             let p = if ii < n { bs + 2 * ii as u32 + 1 } else { al.block_end[bi] - 1 };
             if ii == n {
                 exit_store(&mut st, &mut reported, &mut out, &dd, p);
+                for &(v, o) in al.entry_saves.get(&p).into_iter().flatten() {
+                    let Some(ri) = loc_reg(al.loc[v.0 as usize]) else { continue };
+                    if !st.reg[ri].contains(&v.0) && dd[v.0 as usize / 64] & (1 << (v.0 % 64)) != 0 && reported.insert((p, v.0)) {
+                        out.push(format!("ra-check {}: preheader save of v{} at {} (b{}) stores {} holding {:?}", f.name, v.0, p, bi, name(ri), st.reg[ri]));
+                    }
+                    let held = st.reg[ri].clone();
+                    st.slot.insert(o, held);
+                }
             }
             // window loads: the home slot into the register (a recomputed value: itself)
             if let Some(ls) = win_load.get(&p) {
@@ -2089,7 +2135,7 @@ pub fn check_alloc(options: &relax_session::Options, f: &Func, cfg: &RegConfig, 
             if let Some(cl) = cfg.clobbers {
                 kill(&mut st, cl(options, f, i));
             }
-            if matches!(i, Inst::Call(..)) {
+            if is_call_position(i) {
                 let saves = al.saves.get(&p);
                 // the saves: register -> save slot before the call (save_skip: the slot is kept)
                 for &(v, o) in saves.into_iter().flatten() {
@@ -2260,6 +2306,13 @@ pub fn check_alloc(options: &relax_session::Options, f: &Func, cfg: &RegConfig, 
     out
 }
 
+/// What redundant_saves needs to hoist saves out of loops.
+struct SaveHoist<'a> {
+    block_end: &'a [u32],
+    ranges: &'a Ranges,
+    wts: &'a [f32],
+}
+
 /// Saves around calls that need no store or no load (Alloc::save_skip / restore_skip): forward,
 /// a value's save slot is clean after a save until the value is redefined (paths meet by
 /// intersection); backward, a restore is needed only when the register is read before it is
@@ -2267,11 +2320,18 @@ pub fn check_alloc(options: &relax_session::Options, f: &Func, cfg: &RegConfig, 
 /// across a run of calls (lookup_local: five values around 18 calls) is then stored once and
 /// loaded only where it is used. A use of a recomputed base + k (Remat::Offset) reads its base's
 /// register.
-fn redundant_saves(f: &Func, reach: &[bool], tab: &OpTab, block_start: &[u32], saves: &HashMap<u32, Vec<(VReg, i32)>>, remat: &[Remat]) -> (std::collections::HashSet<(u32, u32)>, std::collections::HashSet<(u32, u32)>) {
+///
+/// A loop entered through a preheader meets a clean latch with a dirty entry, so the first save of
+/// each pass stores again although nothing changed the value since the last one (a loop-invariant
+/// value: every pass). With `hoist`, such a value is stored once in the preheader
+/// (Alloc::entry_saves) where the saves that makes redundant in the loop run more often than the
+/// preheader. Outer loops first: what an outer preheader made clean an inner one finds so.
+fn redundant_saves(f: &Func, reach: &[bool], tab: &OpTab, block_start: &[u32], saves: &HashMap<u32, Vec<(VReg, i32)>>, remat: &[Remat], hoist: Option<SaveHoist<'_>>) -> (std::collections::HashSet<(u32, u32)>, std::collections::HashSet<(u32, u32)>, HashMap<u32, Vec<(VReg, i32)>>) {
     let mut skip_s = std::collections::HashSet::new();
     let mut skip_r = std::collections::HashSet::new();
+    let mut entry: HashMap<u32, Vec<(VReg, i32)>> = HashMap::new();
     if saves.is_empty() {
-        return (skip_s, skip_r);
+        return (skip_s, skip_r, entry);
     }
     // the saved values, densely
     let mut ix: HashMap<u32, usize> = HashMap::new();
@@ -2288,53 +2348,9 @@ fn redundant_saves(f: &Func, reach: &[bool], tab: &OpTab, block_start: &[u32], s
     let set = |s: &mut [u64], i: usize| s[i >> 6] |= 1 << (i & 63);
     let clr = |s: &mut [u64], i: usize| s[i >> 6] &= !(1u64 << (i & 63));
     let get = |s: &[u64], i: usize| s[i >> 6] >> (i & 63) & 1 != 0;
-    // forward: clean save slots
-    let mut out = vec![vec![!0u64; w]; nb];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bi in 0..nb {
-            if !reach[bi] {
-                continue;
-            }
-            let mut st = if bi == 0 || preds[bi].is_empty() {
-                vec![0u64; w]
-            } else {
-                let mut x = vec![!0u64; w];
-                for &p in &preds[bi] {
-                    for j in 0..w {
-                        x[j] &= out[p as usize][j];
-                    }
-                }
-                x
-            };
-            let b = &f.blocks[bi];
-            let k0 = tab.first[bi] as usize;
-            for ii in 0..b.insts.len() {
-                let p = block_start[bi] + 2 * ii as u32 + 1;
-                if let Some(l) = saves.get(&p) {
-                    for (v, _) in l {
-                        set(&mut st, ix[&v.0]);
-                    }
-                }
-                for &d in tab.defs(k0 + ii) {
-                    if let Some(&i) = ix.get(&d) {
-                        clr(&mut st, i);
-                    }
-                }
-            }
-            if st != out[bi] {
-                out[bi] = st;
-                changed = true;
-            }
-        }
-    }
-    // the stores the clean state makes redundant
-    for bi in 0..nb {
-        if !reach[bi] {
-            continue;
-        }
-        let mut st = if bi == 0 || preds[bi].is_empty() {
+    // a block's clean slots at its start, from its predecessors' at their ends
+    let meet = |out: &[Vec<u64>], bi: usize| -> Vec<u64> {
+        if bi == 0 || preds[bi].is_empty() {
             vec![0u64; w]
         } else {
             let mut x = vec![!0u64; w];
@@ -2344,26 +2360,121 @@ fn redundant_saves(f: &Func, reach: &[bool], tab: &OpTab, block_start: &[u32], s
                 }
             }
             x
-        };
-        let b = &f.blocks[bi];
+        }
+    };
+    // a block's saves and definitions over that state; `stored`: each save that finds it clean
+    let through = |bi: usize, st: &mut [u64], mut stored: Option<&mut dyn FnMut(u32, u32)>| {
         let k0 = tab.first[bi] as usize;
-        for ii in 0..b.insts.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
             let p = block_start[bi] + 2 * ii as u32 + 1;
             if let Some(l) = saves.get(&p) {
                 for (v, _) in l {
                     let i = ix[&v.0];
-                    if get(&st, i) {
-                        skip_s.insert((p, v.0));
+                    if let Some(s) = stored.as_mut() {
+                        if get(st, i) {
+                            s(p, v.0);
+                        }
                     }
-                    set(&mut st, i);
+                    set(st, i);
                 }
             }
             for &d in tab.defs(k0 + ii) {
                 if let Some(&i) = ix.get(&d) {
-                    clr(&mut st, i);
+                    clr(st, i);
                 }
             }
         }
+    };
+    // forward: clean save slots, `extra[b]` also stored at b's end
+    let forward = |extra: &[Vec<u64>]| -> Vec<Vec<u64>> {
+        let mut out = vec![vec![!0u64; w]; nb];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for bi in 0..nb {
+                if !reach[bi] {
+                    continue;
+                }
+                let mut st = meet(&out, bi);
+                through(bi, &mut st, None);
+                for (s, e) in st.iter_mut().zip(&extra[bi]) {
+                    *s |= *e;
+                }
+                if st != out[bi] {
+                    out[bi] = st;
+                    changed = true;
+                }
+            }
+        }
+        out
+    };
+    let mut extra = vec![vec![0u64; w]; nb];
+    if let Some(h) = &hoist {
+        let mut loops = natural_loops(f, reach, &preds, true);
+        loops.sort_by_key(|(head, body)| (std::cmp::Reverse(body.iter().filter(|x| **x).count()), *head));
+        let mut out = forward(&extra);
+        for (head, body) in &loops {
+            let head = *head as usize;
+            // the preheader: the one block the loop is entered from. It may branch elsewhere too
+            // (a rotated loop's guard): the slot is the value's own, and a block that stores
+            // reads a live register, so the store is right on every way out; its cost is weighed
+            // by how often the block runs
+            let mut outside = preds[head].iter().filter(|p| !body[**p as usize]);
+            let (Some(&p), None) = (outside.next(), outside.next()) else { continue };
+            let p = p as usize;
+            if !matches!(f.blocks[p].term, Term::Jump(_) | Term::Branch(..) | Term::BranchCmp(..) | Term::Switch(..)) {
+                continue;
+            }
+            // the values saved in the loop, live into it and not stored where it is entered
+            let mut cand: Vec<(VReg, i32)> = Vec::new();
+            for bi in (0..nb).filter(|&b| reach[b] && body[b]) {
+                for ii in 0..f.blocks[bi].insts.len() {
+                    for &(v, slot) in saves.get(&(block_start[bi] + 2 * ii as u32 + 1)).into_iter().flatten() {
+                        let at = block_start[head];
+                        if !cand.iter().any(|c| c.0 == v) && !get(&out[p], ix[&v.0]) && h.ranges.of(v.0).iter().any(|&(a, z)| a <= at && at <= z) {
+                            cand.push((v, slot));
+                        }
+                    }
+                }
+            }
+            if cand.is_empty() {
+                continue;
+            }
+            // the saves in the loop that find their slot clean, by value, weighted
+            let clean_in_loop = |out: &[Vec<u64>]| -> HashMap<u32, f32> {
+                let mut sum: HashMap<u32, f32> = HashMap::new();
+                for bi in (0..nb).filter(|&b| reach[b] && body[b]) {
+                    let mut st = meet(out, bi);
+                    through(bi, &mut st, Some(&mut |_, v| *sum.entry(v).or_default() += h.wts[bi]));
+                }
+                sum
+            };
+            let before = clean_in_loop(&out);
+            for &(v, _) in &cand {
+                set(&mut extra[p], ix[&v.0]);
+            }
+            let after = clean_in_loop(&forward(&extra));
+            for (v, slot) in cand {
+                let gain = after.get(&v.0).copied().unwrap_or(0.0) - before.get(&v.0).copied().unwrap_or(0.0);
+                if gain > h.wts[p] {
+                    entry.entry(h.block_end[p] - 1).or_default().push((v, slot));
+                } else {
+                    clr(&mut extra[p], ix[&v.0]);
+                }
+            }
+            out = forward(&extra);
+        }
+    }
+    let out = forward(&extra);
+    // the stores the clean state makes redundant
+    for bi in 0..nb {
+        if !reach[bi] {
+            continue;
+        }
+        let mut st = meet(&out, bi);
+        through(bi, &mut st, Some(&mut |p, v| {
+            skip_s.insert((p, v));
+        }));
     }
     // backward: registers read before redefinition (a recomputed base + k reads its base, and
     // that base may be one too)
@@ -2388,6 +2499,12 @@ fn redundant_saves(f: &Func, reach: &[bool], tab: &OpTab, block_start: &[u32], s
         let k0 = tab.first[bi] as usize;
         for &u in tab.uses(k0 + b.insts.len()) {
             read(&mut st, u);
+        }
+        // a preheader's stores read their registers (they come before the terminator)
+        if let Some(h) = &hoist {
+            for &(v, _) in entry.get(&(h.block_end[bi] - 1)).into_iter().flatten() {
+                read(&mut st, v.0);
+            }
         }
         for ii in (0..b.insts.len()).rev() {
             let p = block_start[bi] + 2 * ii as u32 + 1;
@@ -2440,7 +2557,7 @@ fn redundant_saves(f: &Func, reach: &[bool], tab: &OpTab, block_start: &[u32], s
             walk(bi, &inn, &mut Some(&mut skip_r));
         }
     }
-    (skip_s, skip_r)
+    (skip_s, skip_r, entry)
 }
 
 /// Region windows (see allocate_low): per spilled int value, heaviest first, the register whose
@@ -3279,7 +3396,7 @@ fn allocate_baseline(options: &relax_session::Options, f: &Func, cfg: &RegConfig
             }
             // a call that never returns (panic path: last inst before Unreachable) clobbers
             // nothing anyone reads afterwards: it does not count as a call position
-            if matches!(i, Inst::Call(..)) && !(ii + 1 == b.insts.len() && matches!(b.term, Term::Unreachable)) {
+            if is_call_position(i) && !(ii + 1 == b.insts.len() && matches!(b.term, Term::Unreachable)) {
                 call_pos.push(p);
                 for_defs(i, |d| call_res.push((p, d.0)));
             }
@@ -3501,7 +3618,7 @@ fn allocate_baseline(options: &relax_session::Options, f: &Func, cfg: &RegConfig
         }
     }
     asm_callee_writes(f, cfg, &mut used_callee_int, &mut used_callee_flt);
-    Alloc { loc, used_callee_int, used_callee_flt, spill_bytes, block_start, block_end, saves, start, end, uses: use_count, remat, windows: Vec::new(), chained: Vec::new(), save_skip: Default::default(), restore_skip: Default::default(), store_skip: Default::default(), exit_stores: Default::default() }
+    Alloc { loc, used_callee_int, used_callee_flt, spill_bytes, block_start, block_end, saves, start, end, uses: use_count, remat, windows: Vec::new(), chained: Vec::new(), save_skip: Default::default(), restore_skip: Default::default(), store_skip: Default::default(), exit_stores: Default::default(), entry_saves: Default::default() }
 }
 
 /// Rematerialisable values: one definition by a constant-like instruction, not parameters.
@@ -4326,7 +4443,7 @@ fn split_cold_calls(f: &Func, freq: &[f32], cand: &[bool]) -> Option<Func> {
     let words0 = (f.vregs.len() + 63) / 64;
     let mut any = false;
     for bi in 0..f.blocks.len() {
-        if !reach[bi] || !f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::Call(..))) {
+        if !reach[bi] || !f.blocks[bi].insts.iter().any(is_call_position) {
             continue;
         }
         // the innermost loop holding it (loops are sorted smallest first)
@@ -4392,7 +4509,7 @@ fn split_cold_calls(f: &Func, freq: &[f32], cand: &[bool]) -> Option<Func> {
             let noreturn_or_invoke = ii + 1 == n && matches!(b.term, Term::Unreachable | Term::Invoke(..));
             let mut defs = Vec::new();
             for_defs(i, |d| defs.push(d));
-            if let (Inst::Call(..), false) = (i, noreturn_or_invoke) {
+            if is_call_position(i) && !noreturn_or_invoke {
                 let mut across = Vec::new();
                 let (mut n_live, mut n_cand) = (0, 0);
                 for w in 0..words {
@@ -4564,7 +4681,7 @@ fn allocate_split_loops_inner(options: &relax_session::Options, f: &Func, al: Al
                         ints.push(format!("v{}{}", v, match al2.loc[v] { Loc::Reg(r) => format!("=r{}", r), Loc::Stack(_) => "=S".to_string(), _ => String::new() }));
                     }
                 }
-                let calls = g.blocks[bi].insts.iter().filter(|i| matches!(i, Inst::Call(..))).count();
+                let calls = g.blocks[bi].insts.iter().filter(|i| is_call_position(i)).count();
                 eprintln!("  b{} depth {} calls {} live-in ints {}: {}", bi, depth[bi], calls, ints.len(), ints.join(" "));
             }
         }
@@ -6155,6 +6272,87 @@ pub fn compares_into_readers(options: &relax_session::Options, f: &Func, sel_ok:
     Some(g)
 }
 
+/// An unsigned `<` / `>` as a 0 / 1 value whose one reader is an add (a carry: `n += (a < b) as
+/// usize`, a branchless partition's step), with a select on the same compare between them, moves
+/// down to just before that add, where nothing in between writes its operands: the backend then
+/// compares once, for the select, and adds that carry flag (x64 `adc d, 0`) with no `setcc` /
+/// `movzx` where the flags still hold. Without such a select the move would only keep the operands
+/// alive longer (in a large sort's merge code: more spills than the two instructions saved), so
+/// the compare stays; next to its add it takes `adc` where it is. Returns the rewritten copy, or
+/// None. RELAX_OPT=-adc.
+pub fn sink_carries(options: &relax_session::Options, f: &Func) -> Option<Func> {
+    if crate::stats::opt_off(options, "-adc") || !f.blocks.iter().any(|b| b.insts.iter().any(|i| carry_compare(i).is_some())) {
+        return None;
+    }
+    let mut uses = vec![0u32; f.vregs.len()];
+    let mut tu = Vec::new();
+    for b in &f.blocks {
+        for i in &b.insts {
+            for_uses(i, |u| uses[u.0 as usize] += 1);
+        }
+        term_uses(&b.term, &mut tu);
+        for u in &tu {
+            uses[u.0 as usize] += 1;
+        }
+    }
+    let mut g: Option<Func> = None;
+    for (bi, b) in f.blocks.iter().enumerate() {
+        // last compares first: moving one leaves the indices before it alone
+        for k in (0..b.insts.len()).rev() {
+            let insts = &g.as_ref().unwrap_or(f).blocks[bi].insts;
+            let Some((c, x, y)) = carry_compare(&insts[k]) else { continue };
+            if uses[c.0 as usize] != 1 {
+                continue;
+            }
+            let Some((_, cmp)) = Cmp::of(&insts[k]) else { continue };
+            let mut to = None;
+            for m in k + 1..insts.len() {
+                if carry_add(&insts[m], c).is_some() {
+                    to = Some(m);
+                    break;
+                }
+                let mut stop = false;
+                for_uses(&insts[m], |u| stop |= u == c);
+                for_defs(&insts[m], |d| stop |= d == c || d == x || Some(d) == y);
+                if stop {
+                    break;
+                }
+            }
+            let Some(m) = to else { continue };
+            if m == k + 1 || !insts[k + 1..m].iter().any(|i| matches!(i, Inst::SelCmp(_, other, ..) if *other == cmp)) {
+                continue;
+            }
+            let g = g.get_or_insert_with(|| f.clone());
+            let blk = &mut g.blocks[bi];
+            let i = blk.insts.remove(k);
+            blk.insts.insert(m - 1, i);
+            if blk.pos.len() == blk.insts.len() {
+                let p = blk.pos.remove(k);
+                blk.pos.insert(m - 1, p);
+            }
+        }
+    }
+    g
+}
+
+/// A compare whose result is the carry flag of its `cmp`: (result, first operand, second operand
+/// if it is a register) of an unsigned `x < y`, `x > y` (its operands swapped) or `x < k`.
+pub fn carry_compare(i: &Inst) -> Option<(VReg, VReg, Option<VReg>)> {
+    match *i {
+        Inst::ICmp(Cond::Lt | Cond::Gt, false, c, x, y) if c != x && c != y => Some((c, x, Some(y))),
+        Inst::ICmpI(Cond::Lt, false, c, x, _) if c != x => Some((c, x, None)),
+        _ => None,
+    }
+}
+
+/// `d = x + c` or `d = c + x` on 64 bits or u32, adding the carry `c`: (d, x, its type).
+pub fn carry_add(i: &Inst, c: VReg) -> Option<(VReg, VReg, IntTy)> {
+    match *i {
+        Inst::IBin(IOp::Add, it, d, x, y) if (it.bits == 64 || (it.bits == 32 && !it.signed)) && (x == c) != (y == c) => Some((d, if x == c { y } else { x }, it)),
+        _ => None,
+    }
+}
+
 /// Overflow checks branch on the op's own overflow flag (`Cmp::O`: x64 `add; jo`, arm64 `cmn;
 /// b.vs`). `lower` makes rustc's checked signed arithmetic with plain RIR ops, which reach here as
 /// branches on `(a ^ d) & (b ^ d) < 0` for `d = a + b`, `(a ^ d) & (a ^ b) < 0` for `d = a - b`,
@@ -6485,5 +6683,153 @@ mod dead_store_tests {
         let al = allocate(&o, &f, &cfg);
         let in_reg = |v: VReg| matches!(al.loc[v.0 as usize], Loc::Reg(_));
         assert!(in_reg(t) && in_reg(x), "t {:?} x {:?}", al.loc[t.0 as usize], al.loc[x.0 as usize]);
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod call_site_tests {
+    use super::*;
+    use crate::asm::PReg;
+    #[cfg(target_arch = "aarch64")]
+    use crate::arm64 as native;
+    #[cfg(not(target_arch = "aarch64"))]
+    use crate::x64 as native;
+
+    const U: IntTy = IntTy { bits: 64, signed: false };
+    #[cfg(target_arch = "aarch64")]
+    const NOP: &[u8] = &[0x1f, 0x20, 0x03, 0xd5];
+    #[cfg(not(target_arch = "aarch64"))]
+    const NOP: &[u8] = &[0x90];
+
+    /// `black_box` of the value in the first argument register.
+    fn barrier() -> AsmBlock {
+        AsmBlock::opaque(vec![PReg::int(0)])
+    }
+
+    /// A block of one `nop`: a call to the allocator, which clobbers nothing here.
+    fn nop_block() -> AsmBlock {
+        AsmBlock { code: NOP.to_vec(), ..barrier() }
+    }
+
+    fn call(a: AsmBlock, arg: VReg) -> Inst {
+        Inst::Call(Callee::Asm(Box::new(a)), vec![arg], Vec::new())
+    }
+
+    fn options() -> relax_session::Options {
+        let mut o = relax_session::Options::default();
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            o.cpu = native::detect_cpu(&o);
+        }
+        o.opt.push("+checkra".into());
+        o
+    }
+
+    fn allocation(o: &relax_session::Options, f: &Func) -> Alloc {
+        #[cfg(target_arch = "aarch64")]
+        let cfg = native::reg_config();
+        #[cfg(not(target_arch = "aarch64"))]
+        let cfg = native::reg_config(o);
+        allocate(o, f, &cfg)
+    }
+
+    fn blocks(f: &mut Func, blocks: Vec<(Vec<Inst>, Term)>) {
+        for (insts, term) in blocks {
+            let b = f.block() as usize;
+            f.blocks[b].pos = vec![0; insts.len()];
+            f.blocks[b].insts = insts;
+            f.blocks[b].term = term;
+        }
+        f.verify().unwrap();
+    }
+
+    /// An empty asm block is no call to the allocator: floats live across it (no callee-saved
+    /// register on x64) are neither saved nor spilled. A block with an instruction is.
+    #[test]
+    fn an_empty_asm_block_saves_nothing() {
+        for (block, saved) in [(barrier(), false), (nop_block(), true)] {
+            // (out, in): out[k] = in[k] for four vectors read before the block and written after
+            let mut f = Func::new("barrier".into(), 0);
+            let (out, from) = (f.vreg(Cls::I), f.vreg(Cls::I));
+            f.params = vec![out, from];
+            let v: Vec<VReg> = (0..4).map(|_| f.vreg(Cls::V128)).collect();
+            let mut insts: Vec<Inst> = v.iter().enumerate().map(|(k, &x)| Inst::VLoad(x, from, 16 * k as i32)).collect();
+            insts.push(call(block, from));
+            insts.extend(v.iter().enumerate().map(|(k, &x)| Inst::VStore(out, 16 * k as i32, x)));
+            blocks(&mut f, vec![(insts, Term::Ret(Vec::new()))]);
+            let o = options();
+            let al = allocation(&o, &f);
+            assert_eq!(!al.saves.is_empty(), saved, "saves around the block (with an instruction: {saved}): {:?}", al.saves);
+            assert!(al.loc.iter().all(|l| !matches!(l, Loc::Stack(_))), "nothing spills: {:?}", al.loc);
+            let body = native::compile(&o, &f, &native::Env::standalone(true)).unwrap();
+            let code = crate::exec::Code::new(&body.code).unwrap();
+            #[cfg(target_arch = "x86_64")]
+            type Entry = extern "sysv64" fn(*mut u64, *const u64);
+            #[cfg(not(target_arch = "x86_64"))]
+            type Entry = extern "C" fn(*mut u64, *const u64);
+            // SAFETY: the body copies eight words from the second buffer to the first.
+            let run: Entry = unsafe { std::mem::transmute(code.ptr()) };
+            let (input, mut output) = ([1u64, 2, 3, 4, 5, 6, 7, 8], [0u64; 8]);
+            run(output.as_mut_ptr(), input.as_ptr());
+            assert_eq!(output, input, "values across the block (with an instruction: {saved})");
+        }
+    }
+
+    /// A vector that a loop's calls cross but never change is stored once, in the preheader: no
+    /// save in the loop stores it again, and the result is right after no pass and many.
+    #[test]
+    fn a_loop_invariant_value_is_saved_in_the_preheader() {
+        for guarded in [false, true] {
+            // (out, in, n): acc = in[0..4]; step = in[4..8]; n times { call; acc += step }; out = acc
+            let mut f = Func::new("invariant".into(), 0);
+            let (out, from, n) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            f.params = vec![out, from, n];
+            let (acc, step) = (f.vreg(Cls::V128), f.vreg(Cls::V128));
+            let (i, more) = (f.vreg(Cls::I), f.vreg(Cls::I));
+            let setup = vec![Inst::VLoad(acc, from, 0), Inst::VLoad(step, from, 16), Inst::Iconst(i, 0)];
+            let pass = vec![call(nop_block(), from), Inst::VX(VX::Add(VW::S), acc, acc, step), Inst::IBinI(IOp::Add, U, i, i, 1)];
+            let out_block = (vec![Inst::VStore(out, 0, acc)], Term::Ret(Vec::new()));
+            let test = vec![Inst::ICmp(Cond::Lt, false, more, i, n)];
+            blocks(&mut f, if guarded {
+                // `if i < n { do { .. } while i < n }`: the loop is entered from a branch
+                let mut entry = setup;
+                entry.extend(test.clone());
+                let mut body = pass;
+                body.extend(test);
+                vec![(entry, Term::Branch(more, 1, 2)), (body, Term::Branch(more, 1, 2)), out_block]
+            } else {
+                vec![(setup, Term::Jump(1)), (test, Term::Branch(more, 2, 3)), (pass, Term::Jump(1)), out_block]
+            });
+            let body_block = if guarded { 1 } else { 2 };
+            for off in [false, true] {
+                let mut o = options();
+                if off {
+                    o.opt.push("-savehoist".into());
+                }
+                let al = allocation(&o, &f);
+                let at_call = al.inst_pos(body_block, 0);
+                let saved_in_loop = al.saves.get(&at_call).is_some_and(|l| l.iter().any(|s| s.0 == step));
+                assert!(saved_in_loop, "the invariant crosses the call in a register: {:?} {:?}", al.loc, al.saves);
+                let hoisted = al.entry_saves.get(&(al.block_end[0] - 1)).is_some_and(|l| l.iter().any(|s| s.0 == step));
+                assert_eq!(hoisted, !off, "stored in the preheader (-savehoist: {off}): {:?}", al.entry_saves);
+                assert_eq!(al.save_skip.contains(&(at_call, step.0)), !off, "no store in the loop (-savehoist: {off})");
+                assert!(!al.save_skip.contains(&(at_call, acc.0)), "the sum changes each pass and is stored");
+                let body = native::compile(&o, &f, &native::Env::standalone(true)).unwrap();
+                let code = crate::exec::Code::new(&body.code).unwrap();
+                #[cfg(target_arch = "x86_64")]
+                type Entry = extern "sysv64" fn(*mut u32, *const u32, u64);
+                #[cfg(not(target_arch = "x86_64"))]
+                type Entry = extern "C" fn(*mut u32, *const u32, u64);
+                // SAFETY: the body reads eight words from the second buffer and writes four to the first.
+                let run: Entry = unsafe { std::mem::transmute(code.ptr()) };
+                let input = [10u32, 20, 30, u32::MAX, 1, 2, 3, 4];
+                for n in [0u32, 1, 2, 1000] {
+                    let mut output = [0u32; 4];
+                    run(output.as_mut_ptr(), input.as_ptr(), n as u64);
+                    let want: [u32; 4] = std::array::from_fn(|k| input[k].wrapping_add(input[4 + k].wrapping_mul(n)));
+                    assert_eq!(output, want, "{n} passes (guarded: {guarded}, -savehoist: {off})");
+                }
+            }
+        }
     }
 }

@@ -161,6 +161,10 @@ fn arm64_defers(b: &Block, k: usize, uses: &[u32]) -> bool {
     }
     let next = &b.insts[k + 1];
     match b.insts[k] {
+        Inst::IBinI(IOp::Rotl, it, t, _, k) if once(t) && rotated_operand(it, k).is_some() => match *next {
+            Inst::IBin(IOp::And | IOp::Or | IOp::Xor, n, _, x, y) => rotated_width(it, n) && (y == t) != (x == t),
+            _ => false,
+        },
         Inst::IBinI(IOp::Shl | IOp::Shr, it, t, _, sh) if it.bits == 64 && (1..64).contains(&sh) && once(t) => match *next {
             Inst::IBin(IOp::Add | IOp::Sub | IOp::And | IOp::Or | IOp::Xor, it, _, x, y) if it.bits == 64 && y == t && x != t => true,
             Inst::IBin(IOp::Add | IOp::And | IOp::Or | IOp::Xor, it, _, x, y) if it.bits == 64 && x == t && y != t => true,
@@ -177,6 +181,23 @@ fn arm64_defers(b: &Block, k: usize, uses: &[u32]) -> bool {
 /// conditions are false when unordered but for `!=`, as Rust's).
 pub fn arm64_sel_ok(_: &Cmp, data: Cls) -> bool {
     matches!(data, Cls::I | Cls::F32 | Cls::F64)
+}
+
+/// The `ror` amount of a constant rotate left by `k` that a logical instruction's shifted
+/// operand can make: a 64-bit or unsigned 32-bit value, and not a whole turn.
+fn rotated_operand(it: IntTy, k: i64) -> Option<u32> {
+    if !(it.bits == 64 || it == U32) {
+        return None;
+    }
+    let w = it.bits as u64;
+    let left = k as u64 % w;
+    (left != 0).then(|| (w - left) as u32)
+}
+
+/// A logical operation of type `n` takes the rotate of type `it` as its operand: both on whole
+/// x registers, or both on unsigned 32-bit values (the w form zero-extends, as the pair did).
+fn rotated_width(it: IntTy, n: IntTy) -> bool {
+    if it.bits == 64 { n.bits == 64 } else { n == U32 }
 }
 
 /// mul_add's second instructions for a product t
@@ -812,7 +833,8 @@ fn imm_fits(i: &Inst) -> bool {
         Inst::ICmpI(_, _, _, _, v) => (-4095..4096).contains(&v),
         Inst::IBinI(op, it, _, _, v) => match op {
             IOp::Add | IOp::Sub => v.unsigned_abs() < (1 << 24),
-            IOp::Shl | IOp::Shr => true,
+            // (a rotate takes its count mod the width: `extr`)
+            IOp::Shl | IOp::Shr | IOp::Rotl => true,
             IOp::Mul => v > 0 && ((v & (v - 1)) == 0 || mul_shift_add(v).is_some()),
             IOp::And | IOp::Or | IOp::Xor => {
                 (op == IOp::And && (v == 0xff || v == 0xffff || v == 0xffff_ffff)) || ((it.bits == 64 || (it == U32 && (0..1i64 << 32).contains(&v))) && bitmask_imm(v as u64).is_some())
@@ -1241,6 +1263,13 @@ impl<'a> Gen<'a> {
                 let off = self.spill_sp(o);
                 self.a.ldst(STRX, 8, r, SP, off);
             }
+        }
+    }
+    /// Alloc::entry_saves at a preheader's terminator: registers into their save slots.
+    fn entry_saves(&mut self, p: u32) {
+        let Some(st) = self.al.entry_saves.get(&p).cloned() else { return };
+        for (v, slot) in st {
+            self.save_restore(v, slot, true);
         }
     }
     /// A window that starts at this definition (def windows, regions over redefining blocks)
@@ -1727,6 +1756,7 @@ impl<'a> Gen<'a> {
             if matches!(b.term, Term::Jump(_) | Term::Branch(..) | Term::BranchCmp(..) | Term::Switch(..)) {
                 let tp = self.al.block_end[bi] - 1;
                 self.exit_stores(tp);
+                self.entry_saves(tp);
                 if let Some(ls) = self.win_start.get(&tp).cloned() {
                     for (v, r) in ls {
                         if let Loc::Stack(o) = self.al.loc[v as usize] {
@@ -3745,22 +3775,31 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// `t = a <<|>> k; d = x op t` (t used once) as one shifted-register instruction. None: no match.
+    /// `t = a <<|>> k; d = x op t` (t used once) as one shifted-register instruction; a constant
+    /// rotate into `and` / `orr` / `eor` too (`eor d, x, a, ror #k`: add and sub have no rotated
+    /// operand). None: no match.
     /// `emit` false: only whether the pair matches (the loop defers it to the next instruction).
     fn shifted_operand(&mut self, options: &relax_session::Options, sh: &Inst, next: &Inst, emit: bool) -> Option<()> {
-        let (t, a, k, kind) = match sh {
-            Inst::IBinI(IOp::Shl, it, t, a, k) if it.bits == 64 && (1..64).contains(k) => (*t, *a, *k as u32, 0u32),
-            Inst::IBinI(IOp::Shr, it, t, a, k) if it.bits == 64 && (1..64).contains(k) => (*t, *a, *k as u32, if it.signed { 2 } else { 1 }),
+        // (kind: lsl, lsr, asr, ror; rot: the rotate's type)
+        let (t, a, k, kind, rot) = match sh {
+            Inst::IBinI(IOp::Shl, it, t, a, k) if it.bits == 64 && (1..64).contains(k) => (*t, *a, *k as u32, 0u32, None),
+            Inst::IBinI(IOp::Shr, it, t, a, k) if it.bits == 64 && (1..64).contains(k) => (*t, *a, *k as u32, if it.signed { 2 } else { 1 }, None),
+            Inst::IBinI(IOp::Rotl, it, t, a, k) => (*t, *a, rotated_operand(*it, *k)?, 3, Some(*it)),
             _ => return None,
         };
         if self.al.uses[t.0 as usize] != 1 || isel_flags(options) & A64_FUSE == 0 {
             return None;
         }
-        let (op, d, x) = match next {
-            Inst::IBin(op @ (IOp::Add | IOp::Sub | IOp::And | IOp::Or | IOp::Xor), it, d, x, y) if it.bits == 64 && *y == t && *x != t => (*op, *d, *x),
-            Inst::IBin(op @ (IOp::Add | IOp::And | IOp::Or | IOp::Xor), it, d, x, y) if it.bits == 64 && *x == t && *y != t => (*op, *d, *y),
+        let (op, n, d, x) = match next {
+            Inst::IBin(op @ (IOp::Add | IOp::Sub | IOp::And | IOp::Or | IOp::Xor), it, d, x, y) if *y == t && *x != t => (*op, *it, *d, *x),
+            Inst::IBin(op @ (IOp::Add | IOp::And | IOp::Or | IOp::Xor), it, d, x, y) if *x == t && *y != t => (*op, *it, *d, *y),
             _ => return None,
         };
+        match rot {
+            Some(it) if !(rotated_width(it, n) && matches!(op, IOp::And | IOp::Or | IOp::Xor)) => return None,
+            None if n.bits != 64 => return None,
+            _ => {}
+        }
         let base = match op {
             IOp::Add => 0x8B00_0000u32,
             IOp::Sub => 0xCB00_0000,
@@ -3774,6 +3813,8 @@ impl<'a> Gen<'a> {
         let rx = self.use_i(x, S0);
         let ra = self.use_i(a, S1);
         let rd = self.def_i(d, S0);
+        // (the w form of a 32-bit pair: bit 31 clear)
+        let base = if rot.is_some_and(|it| it.bits == 32) { base & !0x8000_0000 } else { base };
         self.a.e(base | kind << 22 | (ra as u32) << 16 | k << 10 | (rx as u32) << 5 | rd as u32);
         self.fin_i(d, rd);
         Some(())
@@ -6693,6 +6734,64 @@ mod tests {
         assert_eq!(statics[5], want[1], "the store through the base ({args} arguments)");
         assert_eq!(COLD.load(SeqCst), 1, "the stub runs once per thread ({args} arguments)");
         unsafe { pthread_key_delete(key) };
+    }
+
+    /// A constant rotate keeps its count as an immediate (`extr`, no `neg` / `rorv`), and one
+    /// feeding only an `and` / `orr` / `eor` is that instruction's rotated operand; variable counts
+    /// stay `rorv`. Every width computes passes::rotl.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn constant_rotates_are_immediates_and_fuse_into_logical_operands() {
+        let values = [0u64, 1, 0x80, 0x8000_0001, 0x0123_4567_89ab_cdef, u64::MAX, 0xf000_0000_0000_000f];
+        for bits in [8u8, 16, 32, 64] {
+            let it = IntTy { bits, signed: false };
+            let canon = |v: u64| if bits == 64 { v } else { v & ((1 << bits) - 1) };
+            for k in [0i64, 1, 5, 13, 16, bits as i64 - 1, bits as i64, bits as i64 + 3] {
+                // the rotate alone, then into each logical operation on either side, then by a register
+                for form in 0..8 {
+                    let op = [IOp::And, IOp::Or, IOp::Xor][form % 3];
+                    let mut f = Func::new("rotate".into(), 0);
+                    let (a, b, r) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+                    f.params = vec![a, b];
+                    f.rets.push(Cls::I);
+                    f.block();
+                    let t = f.vreg(Cls::I);
+                    f.blocks[0].insts = match form {
+                        6 => vec![Inst::IBinI(IOp::Rotl, it, r, a, k)],
+                        7 => vec![Inst::Iconst(t, k), Inst::IBin(IOp::Rotl, it, r, a, t)],
+                        _ => vec![Inst::IBinI(IOp::Rotl, it, t, a, k), if form < 3 { Inst::IBin(op, it, r, b, t) } else { Inst::IBin(op, it, r, t, b) }],
+                    };
+                    f.blocks[0].pos = vec![0; f.blocks[0].insts.len()];
+                    f.blocks[0].term = Term::Ret(vec![r]);
+                    f.verify().unwrap();
+                    let mut options = relax_session::Options::default();
+                    options.opt.push("+checkra".into());
+                    let body = compile(&options, &f, &Env::standalone(true)).unwrap();
+                    let m: Vec<(String, String)> = crate::asm::dis_arm64::decode(&body.code[..body.text_len as usize], 0).into_iter().map(|i| (i.mnem, i.ops)).collect();
+                    let has = |what: &str| m.iter().any(|i| i.0 == what);
+                    assert!(!has("neg") && !has("rorv") && (form == 7 || !m.iter().any(|i| i.0 == "ror" && !i.1.contains('#'))), "no variable rotate for a constant count (u{bits} by {k}, form {form}): {m:?}");
+                    let fused = form < 6 && bits >= 32 && k % bits as i64 != 0;
+                    let rotated_operand = m.iter().any(|i| matches!(i.0.as_str(), "and" | "orr" | "eor") && i.1.contains("ror #"));
+                    assert_eq!(rotated_operand, fused, "rotated operand (u{bits} by {k}, form {form}): {m:?}");
+                    let code = crate::exec::Code::new(&body.code).unwrap();
+                    // SAFETY: the body takes two integers and returns one.
+                    let run: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+                    for x in values {
+                        for y in [0u64, 0xff00_ff00_1234_5678, u64::MAX] {
+                            let (x, y) = (canon(x), canon(y));
+                            let rotated = crate::passes::rotl(bits, x, k as u64);
+                            let want = match (form, op) {
+                                (6 | 7, _) => rotated,
+                                (_, IOp::And) => y & rotated,
+                                (_, IOp::Or) => y | rotated,
+                                _ => y ^ rotated,
+                            };
+                            assert_eq!(canon(run(x, y)), want, "u{bits} {x:#x} rotl {k} {op:?} {y:#x}, form {form}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

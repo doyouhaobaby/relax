@@ -178,3 +178,35 @@ fn reduction_requires_independence_and_keeps_the_unfused_simd_fallback() {
         }
     }
 }
+
+#[test]
+fn minmax_select_uses_the_values_compared_at_the_branch() {
+    for fast in [false, true] {
+        for reverse in [false, true] {
+            for clobber in [false, true] {
+                let mut f = Func::new("select".into(), 0);
+                if fast {
+                    f.hints = RelaxHints::SIMD_FAST;
+                }
+                let [a, b, replacement, d] = std::array::from_fn(|_| f.vreg(Cls::F64));
+                let cond = f.vreg(Cls::I);
+                f.params = vec![a, b, replacement];
+                f.rets = vec![Cls::F64];
+                f.block();
+                let block = &mut f.blocks[0];
+                block.insts.push(Inst::FCmp(Cond::Lt, true, cond, a, b));
+                if clobber {
+                    block.insts.push(Inst::Mov(a, replacement));
+                }
+                let (t, e) = if reverse { (b, a) } else { (a, b) };
+                block.insts.push(Inst::Sel(d, cond, t, e));
+                block.pos.resize(block.insts.len(), 0);
+                block.term = Term::Ret(vec![d]);
+                vectorize_reductions(&Options::default(), &mut f);
+                f.verify().unwrap();
+                let op = if reverse { FOp::MaxGt } else { FOp::MinLt };
+                assert_eq!(f.blocks[0].insts.contains(&Inst::FBin(op, true, d, t, e)), fast && !clobber);
+            }
+        }
+    }
+}

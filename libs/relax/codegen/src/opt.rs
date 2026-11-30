@@ -24,14 +24,58 @@ pub(crate) fn simd_fast(f: &Func) -> bool {
 // helpers can still inline across this boundary. Keep floating arithmetic with
 // its own policy, including an arithmetic helper exposed by bottom-up inlining.
 fn compatible_float_policy(caller: &Func, callee: &Func) -> bool {
-    simd_fast(caller) == simd_fast(callee)
-        || !callee.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| matches!(i, Inst::FBin(..) | Inst::VX(VX::FMul(..) | VX::FAdd(..) | VX::FSub(..), ..)))
-        })
+    if simd_fast(caller) == simd_fast(callee) { return true; }
+    // A wrapper for one numeric min/max has no intermediate rounding or
+    // internal reduction. Keep the operation visible to its caller's recurrence.
+    if simd_fast(caller) && callee.blocks.len() == 1 {
+        let b = &callee.blocks[0];
+        let mut ops = b.insts.iter().filter(|i| !matches!(i, Inst::Mov(..)));
+        if matches!(b.term, Term::Ret(_)) && matches!(ops.next(), Some(Inst::FBin(FOp::Min | FOp::Max, ..))) && ops.next().is_none() {
+            return true;
+        }
+    }
+    !callee.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i,
+        Inst::FBin(..) | Inst::FCmp(..) | Inst::SelCmp(_, Cmp::F(..), ..)
+        | Inst::VX(VX::FMul(..) | VX::FAdd(..) | VX::FSub(..), ..))))
 }
 
 pub(crate) fn hardware_fma(options: &relax_session::Options) -> bool {
     options.target.starts_with("aarch64-") || (options.target.starts_with("x86_64-") && options.cpu.avx && options.cpu.fma)
+}
+
+/// Fold the ordered compare and select left by diamond if-conversion. RIR
+/// registers are mutable: the selected operands must still be the compared values.
+pub(crate) fn fast_minmax_selects(f: &mut Func) -> bool {
+    if !simd_fast(f) { return false; }
+    let mut changed = false;
+    let mut def = vec![(usize::MAX, 0); f.vregs.len()];
+    for (bi, b) in f.blocks.iter_mut().enumerate() {
+        for j in 0..b.insts.len() {
+            let select = match b.insts[j] {
+                Inst::Sel(d, c, t, e) => {
+                    let (block, at) = def[c.0 as usize];
+                    if block != bi { None } else if let Inst::FCmp(cc, w, _, a, z) = b.insts[at] {
+                        [a,z].iter().all(|r| {
+                            let (bb, k) = def[r.0 as usize];
+                            bb != bi || k < at
+                        }).then_some((d, cc, w, a, z, t, e))
+                    } else { None }
+                }
+                Inst::SelCmp(d, Cmp::F(cc, w, a, z), t, e) => Some((d, cc, w, a, z, t, e)),
+                _ => None,
+            };
+            if let Some((d, cc @ (Cond::Lt | Cond::Gt), w, a, z, t, e)) = select {
+                if (t,e) == (a,z) || (t,e) == (z,a) {
+                    let min = (cc == Cond::Lt) == ((t,e) == (a,z));
+                    b.insts[j] = Inst::FBin(if min { FOp::MinLt } else { FOp::MaxGt }, w, d, t, e);
+                    changed = true;
+                }
+            }
+            b.insts[j].defs(|r| def[r.0 as usize] = (bi,j));
+        }
+    }
+    if changed { dce(f); }
+    changed
 }
 
 /// Fold scalar identities before the stream planner reads the expression.
@@ -2588,12 +2632,15 @@ pub fn sroa_post_inline(f: &mut Func) -> bool {
 /// loop, times stored fields), over all its parameters.
 const PROMOTE_MAX_FIELDS: usize = 4;
 const PROMOTE_MAX_WRITEBACKS: usize = 8;
+// Across all borrowed slots of a loop: stores before calls/on exit and loads after a borrow.
+const BORROW_SYNC_BUDGET: usize = 48;
 
 pub fn promote_loop_memory(f: &mut Func) -> bool {
     if forward_only(f) || (f.noalias.is_empty() && f.slots.is_empty()) {
         return false;
     }
     let mut local_tried = Vec::new();
+    let mut borrow_sync = std::collections::HashMap::new();
     // The native x86 JIT benefits from carrying these fields. On AArch64 the
     // register copies on the loop's critical path cost more than the saved loads.
     let mut changed = cfg!(target_arch = "x86_64") && !f.slots.is_empty() && promote_indexed_fields(f);
@@ -2609,7 +2656,7 @@ pub fn promote_loop_memory(f: &mut Func) -> bool {
                 continue;
             }
             let st = done.entry(*h).or_default();
-            if scan.as_ref().is_some_and(|sc| promote_borrowed_loop_slot(f, *h, body, &preds, sc, &mut local_tried))
+            if scan.as_ref().is_some_and(|sc| promote_borrowed_loop_slot(f, *h, body, &preds, sc, &mut local_tried, borrow_sync.entry(*h).or_default()))
                 || (!f.noalias.is_empty() && promote_in_loop(f, &preds, *h, body, st)) {
                 changed = true;
                 progressed = true;
@@ -2778,7 +2825,7 @@ fn promote_indexed_fields(f: &mut Func) -> bool {
 /// Promote the scalar fields of a frame object borrowed by a conditional call. A private
 /// frame address needs no noalias parameter. SlotScan accounts for its other names; an
 /// opaque use or a capturing call that can reach the loop disqualifies the whole object.
-fn promote_borrowed_loop_slot(f: &mut Func, h: u32, body: &[bool], preds: &[Vec<u32>], scan: &SlotScan, tried: &mut Vec<(u32, usize)>) -> bool {
+fn promote_borrowed_loop_slot(f: &mut Func, h: u32, body: &[bool], preds: &[Vec<u32>], scan: &SlotScan, tried: &mut Vec<(u32, usize)>, sync_used: &mut usize) -> bool {
     let inside = |b: u32| body[b as usize];
     for (slot, calls) in scan.call_args.iter().enumerate() {
         if calls.is_empty() || scan.esc_other[slot] || tried.contains(&(h, slot))
@@ -2818,13 +2865,23 @@ fn promote_borrowed_loop_slot(f: &mut Func, h: u32, body: &[bool], preds: &[Vec<
         // (offset, type, read, written). Reject type punning, overlapping accesses, and
         // any indexed/vector/bulk access through the frame address inside this loop.
         let mut fields: Vec<(i32, Mem, bool, bool)> = Vec::new();
+        let mut flush_sites = 0;
+        let mut reload_sites = 0;
+        let mut exit_targets = std::collections::HashSet::new();
         let mut hot_write = false;
         let mut safe = !f.blocks.iter().flat_map(|b| &b.insts).any(|i|
             matches!(i, Inst::IBinI(IOp::Add, it, _, base, _) if it.bits != 64 && belongs(*base)));
         for (bi, b) in f.blocks.iter().enumerate().filter(|(bi, _)| body[*bi]) {
             if matches!(b.term, Term::Invoke(_, u) if inside(u))
                 || !matches!(b.term, Term::Jump(_) | Term::Branch(..) | Term::Invoke(..)) { safe = false; break; }
-            for i in &b.insts {
+            let invoke = matches!(b.term, Term::Invoke(..));
+            if !invoke { exit_targets.extend(b.term.succs().filter(|&t| !inside(t))); }
+            for (ii, i) in b.insts.iter().enumerate() {
+                let invoking = invoke && ii + 1 == b.insts.len();
+                let borrow = matches!(i, Inst::Call(_, args, _) if args.iter().any(|&v| belongs(v)));
+                flush_sites += usize::from(borrow || invoking);
+                reload_sites += usize::from(borrow && (!invoking || matches!(b.term, Term::Invoke(n, _) if inside(n))));
+
                 match *i {
                     Inst::Load(m, _, base, off) | Inst::Store(m, base, off, _) if belongs(base) => {
                         let Some(off) = cell(base, off) else { safe = false; break };
@@ -2852,6 +2909,10 @@ fn promote_borrowed_loop_slot(f: &mut Func, h: u32, body: &[bool], preds: &[Vec<
         fields.retain(|x| x.2);
         let outside: Vec<_> = preds[h as usize].iter().filter(|&&b| !inside(b)).copied().collect();
         if outside.is_empty() { continue; }
+        let written = fields.iter().filter(|x| x.3).count();
+        let sync = written * (flush_sites + exit_targets.len()) + fields.len() * reload_sites;
+        if sync > BORROW_SYNC_BUDGET - *sync_used { continue; }
+        *sync_used += sync;
         let base = f.vreg(Cls::I);
         let cells: Vec<_> = fields.iter().map(|&(off, m, _, written)| {
             let cls = match m { Mem::Int(..) => Cls::I, Mem::F32 => Cls::F32, Mem::F64 => Cls::F64 };
@@ -6605,7 +6666,26 @@ mod tests {
         f.blocks[5].term = Term::Resume;
         for b in &mut f.blocks { b.pos.resize(b.insts.len(), 0); }
         assert!(!promote_loop_memory(&mut f), "opaque borrow could keep an alias");
-        f.nocapture.push((callee, 0, false, None));
+        f.nocapture.push((callee.clone(), 0, false, None));
+
+        // Two slots that each fit individually must share one loop budget.
+        let mut two = f.clone();
+        let second = two.slot(8, 8);
+        let q = two.vreg(Cls::I);
+        two.blocks[0].insts.extend([Inst::SlotAddr(q, second), Inst::Store(m, q, 0, cond)]);
+        two.blocks[1].insts.extend([Inst::Load(m, x, q, 0), Inst::Store(m, q, 0, cond)]);
+        two.nocapture.push((callee.clone(), 1, false, None));
+        let call = Inst::Call(callee.clone(), vec![p, q], vec![]);
+        two.blocks[2].insts = vec![call; 12];
+        for b in &mut two.blocks { b.pos.resize(b.insts.len(), 0); }
+        assert!(promote_loop_memory(&mut two));
+        two.verify().unwrap();
+        assert_eq!(two.blocks[1].insts.iter().filter(|i| matches!(i, Inst::Store(..))).count(), 1);
+
+        let mut many = f.clone();
+        many.blocks[2].insts = vec![Inst::Call(callee, vec![p], vec![]); 25];
+        many.blocks[2].pos.resize(25, 0);
+        assert!(!promote_loop_memory(&mut many));
         assert!(promote_loop_memory(&mut f));
         f.verify().unwrap();
         assert!(!f.blocks[1].insts.iter().any(|i| matches!(i, Inst::Load(..) | Inst::Store(..))));

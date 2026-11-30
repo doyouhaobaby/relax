@@ -349,6 +349,19 @@ impl Asm {
         self.neutral(p);
         at
     }
+    /// `dst = src * ((1 + (1 << scale)) << shift)` (lea_multiple): lea, then shl.
+    fn mul_lea(&mut self, w: bool, dst: u8, src: u8, (scale, shift): (u8, u8)) {
+        self.sib = Some((src, scale));
+        self.rex(w, dst, 0, src, false);
+        self.byte(0x8d);
+        self.modrm_mem(dst, src, 0);
+        if shift != 0 {
+            self.rex(w, 0, 0, dst, false);
+            self.byte(0xc1);
+            self.modrm_rr(4, dst);
+            self.byte(shift);
+        }
+    }
     /// and dst, k (64-bit, k sign-extended)
     fn and_ri(&mut self, dst: u8, k: i32) {
         self.rex(true, 0, 0, dst, false);
@@ -1106,7 +1119,12 @@ fn x64_defers(b: &Block, k: usize, uses: &[u32]) -> bool {
     let next = &b.insts[k + 1];
     let branch_on = |c: VReg| matches!(b.term, Term::Branch(c2, _, _) if c2 == c) && once(c) && k + 2 == n;
     match b.insts[k] {
-        Inst::ICmp(_, _, d, _, _) | Inst::ICmpI(_, _, d, _, _) | Inst::FCmp(_, _, d, _, _) if once(d) => matches!(*next, Inst::Sel(_, c, _, _) if c == d),
+        // into a select on it, or a carry compare into the add of its carry (not the checked add
+        // whose overflow the branch reads)
+        Inst::ICmp(_, _, d, _, _) | Inst::ICmpI(_, _, d, _, _) | Inst::FCmp(_, _, d, _, _) if once(d) => {
+            let checked = matches!(b.term, Term::BranchCmp(Cmp::O(..), ..)) && k + 2 == n;
+            matches!(*next, Inst::Sel(_, c, _, _) if c == d) || (!checked && regalloc::carry_compare(&b.insts[k]).is_some() && regalloc::carry_add(next, d).is_some())
+        }
         Inst::Load(Mem::F32 | Mem::F64, t, _, _) if once(t) => match *next {
             Inst::FBin(_, _, _, x, y) => (x == t) != (y == t),
             Inst::FMulAdd(_, _, _, _, a, b2, c) => b2 != t && (a == t) != (c == t),
@@ -1254,6 +1272,11 @@ struct Gen<'a> {
     /// the integer compare the flags hold, made by the instruction just emitted (a compare for its
     /// value, or a select on it): its condition code. A select or branch on it next reads them.
     sel_flags: Option<(Cmp, u8)>,
+    /// instructions came after the compare that set `sel_flags`: the flags still hold only while
+    /// nothing but flag-neutral code was emitted (Asm::flags_kept)
+    sel_gap: bool,
+    /// the carry compare deferred into the add that follows it (add_carry)
+    carry: Option<(Cmp, VReg)>,
     /// The overflow branch (`Cmp::O`) this block ends with, when the block's last instruction is
     /// its op: `ibin` makes that op once with flags that are the check's (`ovf_form`)
     ovf_op: Option<Cmp>,
@@ -1589,6 +1612,13 @@ impl<'a> Gen<'a> {
                 let d = self.spill_disp(o);
                 self.a.store64(RBP, d, r);
             }
+        }
+    }
+    /// Alloc::entry_saves at a preheader's terminator: registers into their save slots.
+    fn entry_saves(&mut self, p: u32) {
+        let Some(st) = self.al.entry_saves.get(&p).cloned() else { return };
+        for (v, slot) in st {
+            self.save_restore(v, slot, true);
         }
     }
     /// Spill-window loads happen before the instruction at position p.
@@ -2056,10 +2086,22 @@ impl<'a> Gen<'a> {
                     self.rir_map.push((self.a.pos() as u32, bi as u32, ii as u32));
                 }
                 self.cur_pos = self.al.inst_pos(bi, ii);
-                // the flags of a compare serve the selects on it right after it only
+                // the flags of a compare serve the selects, the branch and the carry add on it that
+                // follow, past instructions that write none of its operands and emit only
+                // flag-neutral code (moves, loads, stores, lea). RELAX_OPT=-selgap: the select
+                // right after it only
+                if self.sel_gap && !self.a.flags_kept() {
+                    self.sel_flags = None;
+                }
                 if let Some((fc, _)) = self.sel_flags {
-                    if !matches!(inst, Inst::SelCmp(_, c, ..) if *c == fc) {
-                        self.sel_flags = None;
+                    if self.carry.is_none() && !matches!(inst, Inst::SelCmp(_, c, ..) if *c == fc) {
+                        let mut written = false;
+                        regalloc::for_defs(inst, |d| written |= fc.reads(d));
+                        if written || crate::stats::opt_off(options, "-selgap") {
+                            self.sel_flags = None;
+                        } else {
+                            self.sel_gap = true;
+                        }
                     }
                 }
                 self.window_loads(self.cur_pos);
@@ -2078,6 +2120,20 @@ impl<'a> Gen<'a> {
                             continue;
                         }
                     }
+                }
+                // a carry compare whose one use is the add right after it: `adc` there
+                if ii + 1 < ne && !crate::stats::opt_off(options, "-adc") {
+                    if let (Some((c, ..)), Some((_, cmp))) = (regalloc::carry_compare(inst), Cmp::of(inst)) {
+                        if regalloc::carry_add(&b.insts[ii + 1], c).is_some() && x64_defers(b, ii, &self.al.uses) {
+                            self.carry = Some((cmp, c));
+                            continue;
+                        }
+                    }
+                }
+                if let Some((cmp, c)) = self.carry.take() {
+                    let (d, x, it) = regalloc::carry_add(inst, c).expect("a deferred carry compare's add");
+                    self.add_carry(options, cmp, d, x, it);
+                    continue;
                 }
                 // The one-use load and its widening occupy adjacent positions. Read the
                 // address at the load's allocated position, before an index window can end.
@@ -2152,7 +2208,7 @@ impl<'a> Gen<'a> {
                 // an integer compare made for its value leaves its flags for a select or branch on it next
                 if let Some((d, cmp @ (Cmp::R(cc, sg, ..) | Cmp::K(cc, sg, ..)))) = Cmp::of(inst) {
                     if !cmp.reads(d) {
-                        self.sel_flags = Some((cmp, icc(cc, sg)));
+                        self.keep_flags(cmp, icc(cc, sg));
                     }
                 }
             }
@@ -2179,6 +2235,7 @@ impl<'a> Gen<'a> {
             if matches!(b.term, Term::Jump(_) | Term::Branch(..) | Term::BranchCmp(..) | Term::Switch(..)) {
                 let tp = self.al.block_end[bi] - 1;
                 self.exit_stores(tp);
+                self.entry_saves(tp);
                 if let Some(ls) = self.win_start.get(&tp).cloned() {
                     for (v, r) in ls {
                         if let Loc::Stack(o) = self.al.loc[v as usize] {
@@ -3219,7 +3276,7 @@ impl<'a> Gen<'a> {
             // nor a block that loads a region window before its jump, or stores a region's
             // register home (Alloc::exit_stores)
             let (bs, tp) = (self.al.block_start[bi], self.al.block_end[bi] - 1);
-            if !reach[bi] || t as usize == bi || self.dom_read.get(bi) == Some(&true) || self.pos_events(tp) || self.al.exit_stores.contains_key(&bs) || self.al.exit_stores.contains_key(&tp) {
+            if !reach[bi] || t as usize == bi || self.dom_read.get(bi) == Some(&true) || self.pos_events(tp) || self.al.exit_stores.contains_key(&bs) || self.al.exit_stores.contains_key(&tp) || self.al.entry_saves.contains_key(&tp) {
                 continue;
             }
             let silent = b.insts.iter().enumerate().all(|(ii, i)| match *i {
@@ -3482,7 +3539,7 @@ impl<'a> Gen<'a> {
                 // integer condition code for the branch's condition true
                 let icond: Option<u8> = match fused {
                     // the flags of the compare just made for its value (or a select on it)
-                    Some(cmp @ (Cmp::R(..) | Cmp::K(..))) if self.sel_flags.is_some_and(|(fc, _)| fc == cmp) => self.sel_flags.map(|(_, cc)| cc),
+                    Some(cmp @ (Cmp::R(..) | Cmp::K(..))) if self.sel_flags.is_some_and(|(fc, _)| fc == cmp) && (!self.sel_gap || self.a.flags_kept()) => self.sel_flags.map(|(_, cc)| cc),
                     Some(Cmp::R(cond, signed, _, _)) if self.load_cmp.is_some() => {
                         let (base, off, other, load_lhs) = self.load_cmp.take().unwrap();
                         let ro = self.use_i(options, other, R10);
@@ -5035,6 +5092,13 @@ impl<'a> Gen<'a> {
                 }
                 self.fin_f(d, xd);
             }
+            VX::Splat(VW::B) if self.avx && options.cpu.avx2 => {
+                let ra = self.use_i(options, a, R10);
+                let xd = self.def_f(d, XS);
+                self.a.vex_rr(1, 1, false, 0x6e, xd, 0, ra); // vmovd xmm, r32
+                self.a.vex_rr(1, 2, false, 0x78, xd, 0, xd); // vpbroadcastb xmm, xmm
+                self.fin_f(d, xd);
+            }
             VX::Splat(w) => {
                 let ra = self.use_i(options, a, R10);
                 let xd = self.def_f(d, XS);
@@ -5837,6 +5901,9 @@ impl<'a> Gen<'a> {
                 self.cmov_sel(options, d, a, b, cc);
                 if cmp.reads(d) {
                     self.sel_flags = None;
+                } else {
+                    // (cmov leaves the flags alone)
+                    self.keep_flags(cmp, cc);
                 }
                 return;
             }
@@ -5846,11 +5913,49 @@ impl<'a> Gen<'a> {
             self.cmov_sel(options, d, a, b, cc);
             // (unless d is one of its operands: the flags are then those of the old value)
             if !cmp.reads(d) {
-                self.sel_flags = Some((cmp, cc));
+                self.keep_flags(cmp, cc);
             }
         } else {
             self.float_sel(d, a, b, cc, parity);
         }
+    }
+
+    /// The flags hold `cmp` here (condition code `cc`): for the instructions after.
+    fn keep_flags(&mut self, cmp: Cmp, cc: u8) {
+        self.sel_flags = Some((cmp, cc));
+        self.sel_gap = false;
+        self.a.mark_flags();
+    }
+
+    /// `d = x + c`, c the carry of the compare `cmp` (regalloc::carry_compare): `cmp` unless the
+    /// flags still hold it, then `mov d, x; adc d, 0`.
+    fn add_carry(&mut self, options: &relax_session::Options, cmp: Cmp, d: VReg, x: VReg, it: IntTy) {
+        // `a > b` carries as `b < a` (the flags of `cmp a, b` hold `a < b` in CF, not this)
+        let below = match cmp {
+            Cmp::R(Cond::Gt, s, a, b) => Cmp::R(Cond::Lt, s, b, a),
+            _ => cmp,
+        };
+        if !(self.sel_flags == Some((below, CC_B)) && self.a.flags_kept()) {
+            match below {
+                Cmp::R(_, _, a, b) => self.cmp_vregs(options, a, b),
+                Cmp::K(_, _, a, k) => {
+                    let ra = self.use_i(options, a, R10);
+                    self.cmp_imm(ra, k);
+                }
+                _ => unreachable!("a carry compare is an integer one"),
+            }
+        }
+        // (loads, moves and recomputed values leave the flags alone)
+        let rx = self.use_i(options, x, R10);
+        let rd = self.def_i(d, R10);
+        self.a.mov_rr(rd, rx);
+        // adc rd, 0 (the 32-bit form zero-extends)
+        self.a.rex(it.bits == 64, 0, 0, rd, false);
+        self.a.byte(0x83);
+        self.a.modrm_rr(2, rd);
+        self.a.byte(0);
+        self.fin_i(d, rd);
+        self.sel_flags = None;
     }
 
     /// Sets the flags to a compare: its condition code, and for a float `==` / `!=` the answer when
@@ -6868,11 +6973,14 @@ impl<'a> Gen<'a> {
             self.fin_i(d, rd);
             return;
         }
+        // x * (3, 5, 9, 12 or 24): `lea d, [x + x * (2, 4, 8)]` and a shift, not a 3-cycle imul
+        let lea = if op == IOp::Mul && !crate::stats::opt_off(options, "-mullea") { lea_multiple(k) } else { None };
         if !w && matches!(op, IOp::Div | IOp::Rem) {
             // not formed by the optimiser; keep the general path
         } else if !w {
             // u32: 32-bit forms zero-extend for free
             match op {
+                IOp::Mul if lea.is_some() => self.a.mul_lea(false, rd, ra, lea.unwrap()),
                 IOp::Mul => {
                     self.a.rex(false, rd, 0, ra, false);
                     self.a.byte(0x69);
@@ -6911,6 +7019,7 @@ impl<'a> Gen<'a> {
             return;
         }
         match op {
+            IOp::Mul if lea.is_some() => self.a.mul_lea(true, rd, ra, lea.unwrap()),
             IOp::Mul if k as i32 as i64 == k => {
                 // imul rd, ra, imm32
                 self.a.rex(true, rd, 0, ra, false);
@@ -7000,6 +7109,17 @@ impl<'a> Gen<'a> {
     }
 }
 
+
+/// A single-instruction multiplier of 3, 5 or 9 (`lea d, [x + x * (2, 4, 8)]`). Two-instruction
+/// `lea + shl` forms (like x * 10, x * 12, x * 24) ran slower than one `imul` in loops.
+fn lea_multiple(k: i64) -> Option<(u8, u8)> {
+    match k {
+        3 => Some((1, 0)),
+        5 => Some((2, 0)),
+        9 => Some((3, 0)),
+        _ => None,
+    }
+}
 
 /// The vreg a compare defines.
 /// Can `load (sz bytes, sx: sign-extended) cmp k` read the memory in the load's width
@@ -7283,6 +7403,9 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
     // overflow checks on the op's own flag (mov; add / sub / imul; jo)
     let ovfs = if env.opt_regs || f.full { regalloc::overflows_into_branches(options, f, true) } else { None };
     let f = ovfs.as_ref().unwrap_or(f);
+    // a carry read only by an add: next to it, for `adc`
+    let carries = if env.opt_regs || f.full { regalloc::sink_carries(options, f) } else { None };
+    let f = carries.as_ref().unwrap_or(f);
     // the backend-internal rewrites above run after the last pipeline verify
     f.verify_after("x64 backend rewrites (legalize/pair256/switch/hoist/sink)")?;
     let mut cfg = reg_config(options);
@@ -7393,6 +7516,8 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
         byte_masks: crate::bitops::vector_byte_masks(f),
         sel_cmp: None,
         sel_flags: None,
+        sel_gap: false,
+        carry: None,
         ovf_op: None,
         ovf_form: false,
         ovf_flags: None,
@@ -7924,6 +8049,185 @@ mod tests {
             let at = code.windows(enter.len()).position(|w| w == enter).expect("the stub after the body's ret");
             assert_eq!(&code[at + enter.len() + 4..][..leave.len()], leave, "the stub's call and return (frameless {frameless})");
             assert_eq!(at + enter.len() + 4 + leave.len() + 4, code.len(), "the stub ends the text");
+        }
+    }
+
+    /// A body of three integer arguments, compiled for this CPU with `opt`: its mnemonics, and
+    /// on an x86-64 host its results for each of `inputs`.
+    fn idiom(opt: &[&str], insts: impl FnOnce(&mut Func, [VReg; 3]) -> (Vec<Inst>, VReg), inputs: &[(u64, u64, u64)]) -> (Vec<String>, Vec<u64>) {
+        let mut f = Func::new("idiom".into(), 0);
+        let p = [f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I)];
+        f.params = p.to_vec();
+        f.rets.push(Cls::I);
+        let (insts, result) = insts(&mut f, p);
+        f.block();
+        f.blocks[0].pos = vec![0; insts.len()];
+        f.blocks[0].insts = insts;
+        f.blocks[0].term = Term::Ret(vec![result]);
+        f.verify().unwrap();
+        let mut options = relax_session::Options::default();
+        options.cpu = detect_cpu(&options);
+        options.opt.push("+checkra".into());
+        options.opt.extend(opt.iter().map(|s| s.to_string()));
+        let body = compile(&options, &f, &Env::standalone(true)).unwrap();
+        let mnemonics = crate::asm::dis_x64::decode(&body.code[..body.text_len as usize], 0).into_iter().map(|i| i.mnem).collect();
+        #[cfg(all(target_arch = "x86_64", unix))]
+        let results = {
+            let code = crate::exec::Code::new(&body.code).unwrap();
+            // SAFETY: the body takes three integers (addresses its caller owns) and returns one.
+            let run: extern "sysv64" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+            inputs.iter().map(|&(a, b, c)| run(a, b, c)).collect()
+        };
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        let results = {
+            let _ = inputs;
+            Vec::new()
+        };
+        (mnemonics, results)
+    }
+
+    fn count(m: &[String], what: &str) -> usize {
+        m.iter().filter(|x| *x == what).count()
+    }
+
+    const W64: IntTy = IntTy { bits: 64, signed: false };
+    const EDGES: [(u64, u64); 7] = [(0, 0), (1, 0), (0, 1), (u64::MAX, u64::MAX), (u64::MAX, 0), (0, u64::MAX), (1 << 63, (1 << 63) - 1)];
+
+    /// A select takes the flags of its compare past an address step (`lea`) and a move; an
+    /// instruction that sets flags, or writes an operand of the compare, makes the select
+    /// compare again.
+    #[test]
+    fn select_flags_last_across_flag_neutral_instructions_only() {
+        // r = ((a < b ? a : b) + (s from the instructions between)) ^ (a < b), plus c
+        for (case, between, compares) in [("lea", 0usize, 1usize), ("xor", 1, 2), ("operand written", 2, 2)] {
+            for opt in [&[][..], &["-selgap"][..]] {
+                let inputs: Vec<(u64, u64, u64)> = EDGES.iter().map(|&(a, b)| (a, b, 100)).collect();
+                let (m, got) = idiom(opt, |f, [a, b, c]| {
+                    let (less, s, pick, t, r) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+                    let step = match between {
+                        0 => Inst::IBinI(IOp::Sub, W64, s, c, 8),
+                        1 => Inst::IBin(IOp::Xor, W64, s, c, c),
+                        _ => Inst::Mov(a, c),
+                    };
+                    let mut insts = vec![Inst::ICmp(Cond::Lt, false, less, a, b), step];
+                    if between == 2 {
+                        insts.push(Inst::Mov(s, c));
+                    }
+                    let sum = f.vreg(Cls::I);
+                    // (c is read at the end: the step cannot write its register, so a subtraction
+                    // is a lea)
+                    insts.extend([Inst::SelCmp(pick, Cmp::R(Cond::Lt, false, a, b), a, b), Inst::IBin(IOp::Add, W64, t, pick, s), Inst::IBin(IOp::Xor, W64, sum, t, less), Inst::IBin(IOp::Add, W64, r, sum, c)]);
+                    (insts, r)
+                }, &inputs);
+                let want_compares = if opt.is_empty() { compares } else { 2 };
+                assert_eq!(count(&m, "cmp"), want_compares, "{case} {opt:?}: {m:?}");
+                for (&(a, b, c), &r) in inputs.iter().zip(&got) {
+                    let less = (a < b) as u64;
+                    let (a2, s) = match between {
+                        0 => (a, c - 8),
+                        1 => (a, 0),
+                        _ => (c, c),
+                    };
+                    let pick = if a2 < b { a2 } else { b };
+                    assert_eq!(r, (pick.wrapping_add(s) ^ less).wrapping_add(c), "{case} {opt:?} of ({a}, {b})");
+                }
+            }
+        }
+    }
+
+    /// `n + (a < b)` is `cmp; adc n, 0`, with no `setcc`: next to the compare, or moved down to
+    /// it past a select on the same compare, whose flags it then takes. Every ordering of the
+    /// operands, `>`, a constant bound and the u32 form add the same carry.
+    #[test]
+    fn a_carry_is_added_with_adc() {
+        let x = [0u64, 7, u32::MAX as u64, u64::MAX];
+        let inputs: Vec<(u64, u64, u64)> = EDGES.iter().flat_map(|&(a, b)| x.map(|c| (a, b, c))).collect();
+        for (case, cond, bound, bits, apart) in [("lt", Cond::Lt, None, 64u8, false), ("gt", Cond::Gt, None, 64, false), ("lt 5", Cond::Lt, Some(5i64), 64, false), ("lt 0", Cond::Lt, Some(0), 64, false), ("u32", Cond::Lt, None, 32, false), ("past a select", Cond::Lt, None, 64, true)] {
+            for opt in [&[][..], &["-adc"][..]] {
+                let (m, got) = idiom(opt, |f, [a, b, c]| {
+                    let (carry, r) = (f.vreg(Cls::I), f.vreg(Cls::I));
+                    let compare = match bound {
+                        Some(k) => Inst::ICmpI(cond, false, carry, a, k),
+                        None => Inst::ICmp(cond, false, carry, a, b),
+                    };
+                    let it = IntTy { bits, signed: false };
+                    let mut insts = vec![compare];
+                    if apart {
+                        let (pick, t) = (f.vreg(Cls::I), f.vreg(Cls::I));
+                        insts.push(Inst::SelCmp(pick, Cmp::R(Cond::Lt, false, a, b), a, b));
+                        insts.push(Inst::Mov(t, pick));
+                        insts.push(Inst::IBin(IOp::Add, it, r, c, carry));
+                        let sum = f.vreg(Cls::I);
+                        insts.push(Inst::IBin(IOp::Add, W64, sum, r, t));
+                        return (insts, sum);
+                    }
+                    insts.push(Inst::IBin(IOp::Add, it, r, c, carry));
+                    (insts, r)
+                }, &inputs);
+                if opt.is_empty() {
+                    assert_eq!((count(&m, "adc"), count(&m, "setb") + count(&m, "seta")), (1, 0), "{case}: {m:?}");
+                    assert_eq!(count(&m, "cmp") + count(&m, "test"), 1, "{case}: one compare: {m:?}");
+                } else {
+                    assert_eq!(count(&m, "adc"), 0, "{case} -adc: {m:?}");
+                }
+                for (&(a, b, c), &r) in inputs.iter().zip(&got) {
+                    let carry = match (bound, cond) {
+                        (Some(k), _) => a < k as u64,
+                        (None, Cond::Gt) => a > b,
+                        (None, _) => a < b,
+                    } as u64;
+                    let sum = if bits == 32 { (c as u32).wrapping_add(carry as u32) as u64 } else { c.wrapping_add(carry) };
+                    let want = if apart { sum.wrapping_add(a.min(b)) } else { sum };
+                    assert_eq!(r, want, "{case} {opt:?} of ({a}, {b}, {c})");
+                }
+            }
+        }
+    }
+
+    /// A multiply by 3, 5 or 9 is single-instruction `lea` in 64 and 32 bits, signed and
+    /// unsigned; two-instruction multiples (12, 24) and other constants stay `imul`.
+    #[test]
+    fn small_multiplies_are_lea_and_shift() {
+        let values = [0u64, 1, 5, 0x7fff_ffff, 0x8000_0000, u32::MAX as u64, 0x1234_5678_9abc_def0, u64::MAX];
+        let inputs: Vec<(u64, u64, u64)> = values.iter().map(|&a| (a, 0, 0)).collect();
+        for k in [3i64, 5, 9, 12, 24, 6, 10, 40, 72, 3 << 20, 7, 11, 25] {
+            let lea = lea_multiple(k).is_some();
+            assert_eq!(lea, [3, 5, 9].contains(&k), "{k}");
+            for it in [W64, IntTy { bits: 32, signed: false }, IntTy { bits: 32, signed: true }] {
+                let (m, got) = idiom(&[], |f, [a, _, _]| {
+                    let r = f.vreg(Cls::I);
+                    (vec![Inst::IBinI(IOp::Mul, it, r, a, k)], r)
+                }, &inputs);
+                assert_eq!(count(&m, "imul") == 0, lea, "x * {k} on {it:?}: {m:?}");
+                for (&(a, _, _), &r) in inputs.iter().zip(&got) {
+                    let want = match (it.bits, it.signed) {
+                        (64, _) => a.wrapping_mul(k as u64),
+                        (_, false) => (a as u32).wrapping_mul(k as u32) as u64,
+                        (_, true) => (a as i32).wrapping_mul(k as i32) as i64 as u64,
+                    };
+                    // (a u32 operand's register is its zero-extension, an i32's its sign-extension)
+                    if it.bits == 64 || a == if it.signed { a as i32 as i64 as u64 } else { a as u32 as u64 } {
+                        assert_eq!(r, want, "{a:#x} * {k} on {it:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A byte splat is `vpbroadcastb` on an AVX2 CPU.
+    #[test]
+    fn a_byte_splat_broadcasts() {
+        let mut out = [0u8; 16];
+        let at = out.as_mut_ptr() as u64;
+        let (m, got) = idiom(&[], |f, [a, dst, _]| {
+            let v = f.vreg(Cls::V128);
+            (vec![Inst::VX(VX::Splat(VW::B), v, a, a), Inst::VStore(dst, 0, v)], a)
+        }, &[(0x1fe, at, 0)]);
+        let options = relax_session::Options::default();
+        let avx2 = detect_cpu(&options).avx2;
+        assert_eq!((count(&m, "vpbroadcastb"), count(&m, "punpcklbw")), if avx2 { (1, 0) } else { (0, 1) }, "{m:?}");
+        if !got.is_empty() {
+            assert_eq!(out, [0xfe; 16], "every byte is the value's low byte");
         }
     }
 
