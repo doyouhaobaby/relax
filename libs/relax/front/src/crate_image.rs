@@ -11,7 +11,8 @@ use crate::{
 use std::sync::Arc;
 
 // Expansion-made imports retain each path and its visibility in file images and replay.
-pub const VERSION: u32 = 30;
+// An item's relax-api hint attributes stay on it, rewritten (item_hints), instead of expanding.
+pub const VERSION: u32 = 31;
 
 pub(crate) mod strings;
 

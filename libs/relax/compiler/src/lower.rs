@@ -2247,6 +2247,9 @@ impl<'a> Lcx<'a> {
         if matches!(self.u.prog.def(def).kind, DefKind::Fn | DefKind::AssocFn) && crate::lang_items::has_attr(&self.u.prog, self.u.prog.def(def).file, ast.list(ast.item(prog_def_item).attrs), "rustc_inherit_overflow_checks") {
             self.overflow_checks = self.inherited_checks();
         }
+        if matches!(self.u.prog.def(def).kind, DefKind::Fn | DefKind::AssocFn) {
+            self.f.hints = crate::item_hints::of_fn(&self.u.prog, def);
+        }
         self.overflow_checks |= matches!(self.u.prog.def(def).kind, DefKind::Const | DefKind::AssocConst | DefKind::Static | DefKind::AnonConst);
         self.scan_addr_taken();
         if self.u.prog.def(def).kind == DefKind::AnonConst {
@@ -17524,5 +17527,175 @@ mod fold_soundness_tests {
         assert_eq!(rir_writes(&f, &[], y), 2, "a parameter is a definition");
         let entry_inits = [Inst::Iconst(c, 1)];
         assert_eq!(rir_writes(&f, &entry_inits, c), 2, "the entry initialisations count");
+    }
+}
+
+#[cfg(test)]
+mod item_hint_tests {
+    use crate::hints::RelaxHints;
+
+    /// Set in the child that loads the program, to its package folder.
+    const CHILD: &str = "RELAX_ITEM_HINTS_PACKAGE";
+
+    /// Each fn's name says nothing; what it must arrive with is the table below.
+    const APP: &str = r#"
+use relax_api as relax;
+use relax_api::cold_stub;
+use relax_api::pure as constant;
+
+#[relax_api::devirt]
+pub fn free(x: u32) -> u32 { x }
+#[relax::simd(fast)]
+pub fn aliased(x: u32) -> u32 { x }
+#[relax_api::hint::no_alias]
+pub fn through_hint(x: u32) -> u32 { x }
+#[relax_api::relax_hint(devirt, simd(fast), specialize(0, 2))]
+pub fn listed(a: u32, b: u32, c: u32) -> u32 { a + b + c }
+#[cold_stub]
+pub fn imported(x: u32) -> u32 { x }
+#[constant]
+pub fn renamed(x: u32) -> u32 { x }
+#[relax_api::pure]
+#[cfg_attr(all(), relax_api::escape_free, inline(never))]
+#[relax::specialize(0)]
+pub fn stacked(x: u32) -> u32 { x }
+pub fn unhinted(x: u32) -> u32 { x }
+
+#[relax_api::devirt]
+pub fn with_inner(x: u32) -> u32 {
+    fn inner(x: u32) -> u32 { x }
+    #[relax_api::hot_loop]
+    fn hinted_inner(x: u32) -> u32 { x }
+    inner(hinted_inner(free(x)))
+}
+
+pub struct S;
+pub type SelfOfS = S;
+#[relax_api::relax_hint(simd(fast), devirt, pure, cold_stub, hot_loop, runtime_const, specialize(1))]
+impl S {
+    pub fn inherits(&self, x: u32) -> u32 { x }
+    #[relax_api::no_alias]
+    #[relax_api::specialize(1)]
+    pub fn adds(&self, x: u32) -> u32 { x }
+}
+impl S {
+    #[relax_api::escape_free]
+    pub fn method(&self) -> u32 { 1 }
+    pub fn plain_method(&self) -> u32 { 2 }
+}
+
+pub trait Shape {
+    #[relax_api::devirt]
+    fn default_method(&self) -> u32 { 3 }
+}
+impl Shape for S {}
+
+#[relax_api::escape_free]
+pub mod outer {
+    #[relax_api::no_alias]
+    pub mod middle {
+        pub fn nested(x: u32) -> u32 {
+            fn deep(x: u32) -> u32 { x }
+            deep(x)
+        }
+        pub struct T;
+        #[relax_api::simd_fast]
+        impl T {
+            pub fn all_levels() {}
+        }
+    }
+    macro_rules! make { ($name:ident) => { #[relax_api::pure] pub fn $name() {} } }
+    make!(made);
+}
+"#;
+
+    #[test]
+    fn hint_attributes_reach_each_fns_rir_when_parsed_and_when_restored() {
+        let Some(dir) = std::env::var_os(CHILD) else { return spawn_cold_and_warm() };
+        std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+        std::env::set_current_dir(dir).unwrap();
+        crate::jit::CHECK_FIRST.store(false, std::sync::atomic::Ordering::Relaxed);
+        let session = std::sync::Arc::new(crate::session_from_env(&[]).unwrap());
+        let mut loaded = crate::run::load_check_session(&session, &["hint_app".to_string()]).unwrap();
+        let krate = loaded.root;
+        // the check takes the attributes it left on the items: no "cannot find attribute", no error
+        let errors: Vec<String> = loaded.front.values().chain(loaded.items.values()).flatten()
+            .filter(|d| d.severity == crate::diag::Severity::Error || d.message.contains("attribute")).map(|d| format!("{}:{}: {}", d.file, d.line, d.message)).collect();
+        assert!(errors.is_empty(), "{errors:#?}");
+        let up = &mut *loaded.unit as *mut crate::jit::Unit;
+        let u = &mut *loaded.unit;
+
+        const NONE: RelaxHints = RelaxHints::NONE;
+        let (devirt, fast, no_alias, escape) = (RelaxHints::DEVIRT, RelaxHints::SIMD_FAST, RelaxHints::NO_ALIAS, RelaxHints::ESCAPE_FREE);
+        let params = |indices: &str| RelaxHints::parse_attr(&["specialize"], indices).unwrap();
+        let want = [
+            ("free", devirt),
+            ("aliased", fast),
+            ("through_hint", no_alias),
+            ("listed", devirt.union(fast).union(params("0, 2"))),
+            ("imported", RelaxHints::COLD_STUB),
+            ("renamed", RelaxHints::PURE),
+            ("stacked", RelaxHints::PURE.union(escape).union(params("0"))),
+            ("unhinted", NONE),
+            // a fn inside a fn takes nothing from it
+            ("with_inner", devirt),
+            ("inner", NONE),
+            ("hinted_inner", RelaxHints::HOT_LOOP),
+            // an impl passes down these two of its hints, and no parameter index
+            ("inherits", fast.union(devirt)),
+            ("adds", fast.union(devirt).union(no_alias).union(params("1"))),
+            ("method", escape),
+            ("plain_method", NONE),
+            ("default_method", devirt),
+            ("nested", escape.union(no_alias)),
+            ("deep", escape.union(no_alias)),
+            ("all_levels", fast.union(escape).union(no_alias)),
+            ("made", RelaxHints::PURE.union(escape)),
+        ];
+        for (name, want) in want {
+            let mut found = (0..u.prog.defs.len()).map(|i| crate::program::DefId(i as u32)).filter(|&d| u.prog.def(d).krate == krate && u.prog.name(d) == name);
+            let def = found.next().unwrap_or_else(|| panic!("no fn `{name}`"));
+            assert!(found.next().is_none(), "two fns are named `{name}`");
+            let rir = crate::owner::call(crate::owner::Class::Program, || {
+                // a trait's default method is compiled for a type: `S`'s
+                let parent = u.prog.def(def).parent;
+                let args = if u.prog.def(parent).kind == crate::program::DefKind::Trait {
+                    let s = (0..u.prog.defs.len()).map(|i| crate::program::DefId(i as u32)).find(|&d| u.prog.def(d).krate == krate && u.prog.name(d) == "SelfOfS").expect("the alias of S");
+                    vec![u.tcx.type_of(&u.prog, s).expect("the type of S")]
+                } else {
+                    vec![]
+                };
+                let id = u.fn_id(crate::jit::FnKey::Inst(def, args));
+                unsafe { crate::jit::source_rir(up, id) }
+            });
+            let rir = rir.unwrap_or_else(|e| panic!("`{name}` does not lower: {e}"));
+            assert_eq!(rir.hints, want, "the hints of `{name}`: got `{}`, want `{want}`", rir.hints);
+        }
+    }
+
+    /// Loads one package twice in child processes over one cache: parsed, then restored from it.
+    fn spawn_cold_and_warm() {
+        let dir = std::env::temp_dir().join(format!("relax-item-hints-{}", std::process::id()));
+        // (an earlier failed run's cache would make the first load a restore)
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../relax_api");
+        let manifest = format!("[package]\nname = \"hint_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n[workspace]\n[dependencies]\nrelax-api = {{ path = '{}' }}\n", api.display());
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(dir.join("lib.rs"), APP).unwrap();
+        for step in ["parsed", "restored"] {
+            let out = crate::test_child::output(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "lower::item_hint_tests::hint_attributes_reach_each_fns_rir_when_parsed_and_when_restored", "--nocapture", "--test-threads=1"])
+                .env(CHILD, &dir).env("RELAX_CACHE", "on").env("RELAX_CACHE_DIR", dir.join("cache")).env("RELAX_BOOT_TRACE", "1")
+                .env_remove("RELAX_WORKSPACE").env_remove("RELAX_LINT_FLAGS"));
+            let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && stdout.contains("1 passed"), "{step}: the child failed\n{stdout}\n{stderr}");
+            // the app's own crate: parsed and recorded first, then read back from its record
+            let trace: Vec<&str> = stderr.lines().filter(|l| l.contains("hint_app") || l.contains("restored")).collect();
+            let recorded = stderr.contains("hint_app: crate record written");
+            let restored = stderr.contains("hint_app: no crate record: loaded from an image");
+            assert_eq!((recorded, restored), (step == "parsed", step == "restored"), "{step}: (recorded, restored) of\n{}", trace.join("\n"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

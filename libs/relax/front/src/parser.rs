@@ -2800,7 +2800,7 @@ impl<'a> Parser<'a> {
             }
             let item_tok = self.pos;
             let pend0 = self.pending_shape.len();
-            let attrs = self.outer_attrs()?;
+            let mut attrs = self.outer_attrs()?;
             if self.kind() == end && !attrs.is_empty() {
                 // trailing attrs (e.g. cfg'd out tail) are not valid Rust; be strict
                 return self.err("attributes without item");
@@ -2823,7 +2823,8 @@ impl<'a> Parser<'a> {
             // an attribute macro (`#[proc_macro_attribute]` of the graph) replaces the item with
             // its output: the item is parsed for its extent only (no expansion), then dropped
             if !attrs.is_empty() && self.macros.is_some() && self.cfg_out == 0 {
-                if let Some((k, entry)) = crate::builtins::attr_macro_at(self, &attrs) {
+                let mut hints = Vec::new();
+                if let Some((k, entry)) = crate::builtins::attr_macro_at(self, &attrs, &mut hints) {
                     let head = self.pos;
                     self.parse_cfg_out(attrs.clone())?;
                     let x = crate::builtins::expand_attr_macro(self, &attrs, k, &entry, item_tok, head, self.pos).map_err(|(pos, msg)| PErr { pos, msg })?;
@@ -2833,13 +2834,13 @@ impl<'a> Parser<'a> {
                     items.extend(v);
                     continue;
                 }
+                crate::item_hints::mark(self, &mut attrs, &hints)?;
             }
             // an expansion's items end at a `stmt` fragment, which is no item (rustc
             // parse_ast_fragment: parse_item gives None, then ensure_complete_parse)
             if end == T::Eof && self.exp_depth > 0 && attrs.is_empty() && self.at_stmt_frag() {
                 return Err(PErr { pos: self.lo(), msg: "macro expansion ignores `stmt` metavariable and any tokens following".into() });
             }
-            let mut attrs = attrs;
             self.normalize_builtin_test_attrs(&mut attrs);
             let dattrs = if attrs.is_empty() || self.macros.is_none() { Vec::new() } else { attrs.clone() };
             match self.item(attrs)? {
@@ -5081,7 +5082,7 @@ impl<'a> Parser<'a> {
         }
         let item_tok = self.pos;
         let pend0 = self.pending_shape.len();
-        let attrs = self.outer_attrs()?;
+        let mut attrs = self.outer_attrs()?;
         let active = attrs.is_empty() || self.cfg_active(&attrs);
         if !active && self.at_item_start() {
             self.parse_cfg_out(attrs)?;
@@ -5090,7 +5091,8 @@ impl<'a> Parser<'a> {
         }
         if active && !self.pending_shape.is_empty() { self.check_pending_attrs()?; }
         if active && self.at_item_start() && self.macros.is_some() && self.cfg_out == 0 {
-            if let Some((k, entry)) = crate::builtins::attr_macro_at(self, &attrs) {
+            let mut hints = Vec::new();
+            if let Some((k, entry)) = crate::builtins::attr_macro_at(self, &attrs, &mut hints) {
                 let head = self.pos;
                 self.parse_cfg_out(attrs.clone())?;
                 let x = crate::builtins::expand_attr_macro(self, &attrs, k, &entry, item_tok, head, self.pos).map_err(|(pos, msg)| PErr { pos, msg })?;
@@ -5102,8 +5104,8 @@ impl<'a> Parser<'a> {
                 self.extra_items.extend(items?);
                 return Ok(Stmt::Empty);
             }
+            crate::item_hints::mark(self, &mut attrs, &hints)?;
         }
-        let mut attrs = attrs;
         self.normalize_builtin_test_attrs(&mut attrs);
         let s = self.with_cfg_active(active, pend0, |p| p.stmt_after_attrs(attrs.clone(), interpolated))?;
         if matches!(s, Stmt::Item(_)) {

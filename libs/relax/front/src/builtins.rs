@@ -2192,7 +2192,11 @@ fn derive_items_inner(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], lo:
 /// a registered `#[proc_macro_attribute]` and its entry, excluding a helper attribute of
 /// one of the item's derives (rustc: an attribute in scope as both would be ambiguous; makepad's
 /// derives own many plain names). cfg_attr output is already in attribute order.
-pub fn attr_macro_at(p: &crate::parser::Parser, attrs: &[crate::ast::Attr]) -> Option<(usize, crate::macro_reg::Entry)> {
+///
+/// A hint attribute of relax-api is no macro to run: Relax reads it itself. Each one met (with
+/// arguments it takes; others run the macro, which reports them) is added to `hints` by its
+/// index. The caller keeps them on the item (item_hints::mark) when no macro replaces it.
+pub fn attr_macro_at(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], hints: &mut Vec<(usize, crate::hints::RelaxHints)>) -> Option<(usize, crate::macro_reg::Entry)> {
     let buf = Buf { src: p.src, ext: p.ext.view() };
     let toks = &p.toks;
     let text = |i: usize| std::str::from_utf8(buf.get(toks.at(i).lo, toks.at(i).hi)).unwrap_or("").trim_start_matches("r#").to_string();
@@ -2250,6 +2254,12 @@ pub fn attr_macro_at(p: &crate::parser::Parser, attrs: &[crate::ast::Attr]) -> O
                 .or_else(|| crate::macro_reg::attr_entry_for(&p.krate, &last))
         };
         if let Some(entry) = entry {
+            if crate::macro_reg::relax_api_entry(&entry) {
+                if let Some(hint) = crate::item_hints::read_attr(&entry.fname, &text, toks, i, hi) {
+                    hints.push((k, hint));
+                    continue;
+                }
+            }
             cand = Some((k, last, entry));
         }
     }

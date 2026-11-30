@@ -1106,6 +1106,12 @@ pub(crate) fn has_derive_collision(name: &str) -> bool {
 }
 
 /// Is `name` an attribute macro of a registered proc-macro crate?
+/// Whether `entry` is one of relax-api-macro's, whose hint attributes Relax reads itself
+/// (item_hints).
+pub(crate) fn relax_api_entry(entry: &Entry) -> bool {
+    REG.with(|r| r.borrow().as_ref().is_some_and(|r| r.units.get(entry.unit).is_some_and(|u| u.name == "relax_api_macro")))
+}
+
 pub fn has_attr(name: &str) -> bool {
     REG.with(|r| r.borrow().as_ref().map_or(false, |r| r.macros.iter().any(|(n, e)| n == name && e.kind == Kind::Attr)))
 }

@@ -558,4 +558,72 @@ pub fn later_into(out: *mut u32) {
         Box::leak(u);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A body whose RIR a settle let go is lowered again when it turns hot: its O3 build installs
+    /// and computes what its first code did.
+    #[test]
+    fn an_evicted_body_tiers_up_to_o3_with_the_same_results() {
+        isolated_test!(an_evicted_body_tiers_up_to_o3_with_the_same_results);
+        if std::env::var_os("RELAX_STD").is_none() {
+            std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+        }
+        let dir = std::env::temp_dir().join(format!("relax-harness-evicted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lib.rs");
+        std::fs::write(&path, r#"
+#[inline(never)] fn step(v: &mut Vec<u64>, i: u64) { v.push(i * 3 + 1); }
+#[inline(never)] pub fn work(n: u64) -> u64 {
+    let mut v = Vec::new();
+    for i in 0..n { step(&mut v, i); if i % 7 == 0 { v.push(i); } }
+    v.iter().fold(v.len() as u64, |h, x| h.wrapping_mul(31).wrapping_add(*x))
+}
+pub fn work_into(out: *mut u64) { unsafe { *out = work(5000) }; }
+"#).unwrap();
+        let mut session = crate::Session::default();
+        session.options.tyck_ahead = false;
+        let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "evicted_fixture", false).unwrap();
+        crate::layout::set_root_crate(krate);
+        let mut tcx = crate::tcx::Tcx::new();
+        tcx.collect(&prog);
+        assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+        let mut u = Unit::new(prog, tcx, core);
+        let up = &mut *u as *mut Unit;
+        unsafe { jit::UNIT = up };
+        let (work, into, entry) = crate::owner::call(crate::owner::Class::Program, || {
+            let slot = |name: &str| {
+                let d = find_fn(&u, name).unwrap_or_else(|| panic!("no {name}"));
+                u.fn_id(FnKey::Inst(d, Vec::new()))
+            };
+            let (work, into) = (slot("evicted_fixture::work"), slot("evicted_fixture::work_into"));
+            jit::precompile_from(&[into], true);
+            (work, into, u.entry(into))
+        });
+        let call = || {
+            let mut out = 0u64;
+            unsafe { jit::call_jit(up, entry, &mut out as *mut u64 as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
+            out
+        };
+        let first = call();
+        // (the same program in rustc: 5000 pushes of 3i + 1 and 715 of i)
+        let mut want = Vec::new();
+        for i in 0..5000u64 { want.push(i * 3 + 1); if i % 7 == 0 { want.push(i); } }
+        assert_eq!(first, want.iter().fold(want.len() as u64, |h, x| h.wrapping_mul(31).wrapping_add(*x)));
+        let mut drops = crate::owner::call(crate::owner::Class::Program, || unsafe {
+            let drops = jit::settle_drop(up);
+            for id in [work, into] {
+                assert!(u.fns[id as usize].compiled && u.fns[id as usize].rir.is_none(), "the settle evicted slot {id}'s RIR");
+            }
+            drops
+        });
+        drops.release();
+        for id in [work, into] {
+            assert!(unsafe { jit::compile_tier1(up, id) }, "slot {id}'s O3 build lowers it again");
+        }
+        crate::owner::call(crate::owner::Class::Program, || {
+            assert!([work, into].iter().all(|&id| u.fns[id as usize].o3.load(std::sync::atomic::Ordering::Relaxed)), "both run O3 code");
+        });
+        assert_eq!(call(), first, "the O3 code computes what the first code did");
+        Box::leak(u);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

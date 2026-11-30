@@ -8887,6 +8887,7 @@ impl Unit {
             crate::lower::rt_check_notes(self, id, &func);
         }
         func.patch_flag = patch_flag(self, id);
+        shrink_rir(&mut func);
         let lowering = func.lowering.take();
         // a normal body built while the RIR is an O2 build's full body (for callers below O2): kept
         // beside it, once; the full body stays the RIR
@@ -15448,6 +15449,39 @@ fn drop_completed_body(u: &mut Unit, id: u32) {
     DONE_BODY_BYTES.fetch_add(freed_since(before), Ordering::Relaxed);
 }
 
+/// A stored body lives until its slot lets it go (a run's inline candidates for the whole run):
+/// its arrays give back what growing them over-allocated (a fifth of a large program's RIR).
+fn shrink_rir(f: &mut relax_backend::rir::Func) {
+    // (only where it is worth a reallocation: an eighth over, and a cache line)
+    fn trim<T>(v: &mut Vec<T>) {
+        let over = v.capacity() - v.len();
+        if over > v.len() / 8 && over * std::mem::size_of::<T>() >= 64 {
+            v.shrink_to_fit();
+        }
+    }
+    for b in &mut f.blocks {
+        trim(&mut b.insts);
+        trim(&mut b.pos);
+    }
+    trim(&mut f.blocks);
+    trim(&mut f.vregs);
+    trim(&mut f.slots);
+    trim(&mut f.dbg);
+    trim(&mut f.inl);
+    trim(&mut f.inl_slots);
+    trim(&mut f.inl_digest);
+    trim(&mut f.inl_waits);
+    trim(&mut f.nonnull);
+    trim(&mut f.nocapture);
+}
+
+/// How far a whole-program compile (check.rs compile_all) may grow between its settles on a
+/// machine with `ram` bytes of memory: a twentieth of it, from 512 MB (a settle every few
+/// hundred MB costs rebuilds) to the 3 GB large machines use.
+pub fn compile_settle_growth(ram: u64) -> u64 {
+    (ram / 20).clamp(512 << 20, 3 << 30)
+}
+
 fn freed_since(before: i64) -> u64 {
     before.saturating_sub(crate::memstat::live_total()).max(0) as u64
 }
@@ -16563,6 +16597,275 @@ unsafe fn known_nocapture(up: *mut Unit, c: u32, k: usize, depth: u32, rir: &dyn
         e.2 = v;
     }
     v
+}
+
+// ---- O3 nocapture answers from flattened bodies
+//
+// `known_nocapture` reads a callee's body as lowered. A collection's cold growth path hands its
+// fields on through small helpers that return them (`Vec::raw_parts_mut` stores the three
+// addresses into its result buffer, which reads as a capture) and runs deeper than it follows:
+// `grow_one -> do_reserve_and_handle -> raw_reserve_or_abort -> raw_reserve -> raw_grow_to`.
+// Left unanswered, a push loop keeps the Vec's pointer, length and capacity in memory
+// (codegen's promote_borrowed_loop_slot needs every borrow of the header answered). So the
+// questions left are asked of the callee's body with its callees inlined and the temporaries
+// forwarded away, as LLVM infers attributes after inlining.
+
+/// Questions one O3 build answers this way at most (the rest stay unanswered: the calls then
+/// capture, as before), the calls followed from a callee, the bodies looked at, the largest
+/// body inlined into one being flattened, the largest callee asked about (a cold path's wrapper
+/// is a couple of dozen instructions at most; asking about every callee of a large program took a quarter of
+/// its O3 back-end CPU, nearly all of it on large callees that answered nothing) and the size a
+/// body being flattened stops growing at.
+const FLAT_ASKS: usize = 32;
+const FLAT_CALLEE_INSTS: usize = 32;
+const FLAT_MAX_INSTS: usize = 600;
+const FLAT_DEPTH: u32 = 6;
+const FLAT_BODIES: usize = 128;
+const FLAT_INLINE_INSTS: usize = 200;
+
+/// Questions asked, answered (the parameter is not captured), taken from an earlier build's
+/// answer, and the CPU ns spent
+static FLAT_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+type FlatBodies = HashMap<u32, std::sync::Arc<relax_backend::rir::Func>>;
+
+/// An earlier build's answer: the live-patch epoch, every body it read by (slot, stamp; 0: the
+/// slot had none), and whether the parameter may be returned (None: it may be kept).
+struct FlatAnswer {
+    epoch: u64,
+    reads: Vec<(u32, u128)>,
+    answer: Option<bool>,
+}
+static FLAT_NOCAP: std::sync::LazyLock<relax_session::sync::Mutex<HashMap<(u32, u32), FlatAnswer>>> = std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new()));
+
+/// The questions for `flat_nocapture`: every integer parameter of the small callees `asks` names
+/// (FLAT_CALLEE_INSTS) that `answered` leaves open, FLAT_ASKS at most. (A callee handed one frame address is asked about
+/// all its parameters: the caller derives the others from calls the snapshot has not inlined yet,
+/// as `extend`'s reserve takes the three addresses `raw_parts_mut` returned.)
+fn o3_flat_asks(asks: &[(u32, u32)], answered: &[(relax_backend::rir::Callee, u32, bool, relax_backend::rir::Extent)], bodies: &FlatBodies) -> Vec<(u32, u32)> {
+    use relax_backend::rir::{Callee, Cls};
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    for &(c, _) in asks {
+        if seen.contains(&c) {
+            continue;
+        }
+        seen.push(c);
+        let Some(f) = bodies.get(&c).filter(|f| relax_codegen::opt::inst_count(f) <= FLAT_CALLEE_INSTS) else { continue };
+        for (k, p) in f.params.iter().enumerate() {
+            let k = k as u32;
+            if f.vregs[p.0 as usize] != Cls::I || answered.iter().any(|x| x.0 == Callee::Fn(c) && x.1 == k) {
+                continue;
+            }
+            if out.len() == FLAT_ASKS {
+                return out;
+            }
+            out.push((c, k));
+        }
+    }
+    out
+}
+
+/// Answers about parameters from flattened bodies, over the bodies one build collected. Pure (off
+/// the owner).
+struct Flat<'a> {
+    options: &'a crate::options::Options,
+    ro: Option<relax_backend::passes::RoReader>,
+    /// the runtime entries that keep no copy of their pointer arguments (symbol ids)
+    hosts: [u32; 4],
+    bodies: &'a FlatBodies,
+    /// each callee flattened, with the slots whose bodies went in
+    flat: HashMap<u32, Option<std::rc::Rc<(relax_backend::rir::Func, Vec<u32>)>>>,
+    /// this build's answers with the slots each read
+    answers: HashMap<(u32, u32), (Option<bool>, Vec<u32>)>,
+}
+
+impl Flat<'_> {
+    /// Callee `c`'s body with its callees inlined and the copies through its own slots forwarded.
+    fn flatten(&mut self, c: u32) -> Option<std::rc::Rc<(relax_backend::rir::Func, Vec<u32>)>> {
+        if let Some(f) = self.flat.get(&c) {
+            return f.clone();
+        }
+        let made = self.bodies.get(&c).map(|body| {
+            compile_checkpoint();
+            let (options, ro, bodies) = (self.options, self.ro, self.bodies);
+            let mut f = (**body).clone();
+            f.baseline = false;
+            let mut read = vec![c];
+            let get = |x: u32| bodies.get(&x).map(|b| (std::sync::Arc::as_ptr(b), if relax_codegen::opt::inst_count(b) <= FLAT_INLINE_INSTS { relax_codegen::opt::ATTR_ALWAYS } else { 0 }));
+            let mut limits = relax_codegen::opt::InlineLimits::tier1();
+            limits.ordered = false;
+            for _ in 0..FLAT_DEPTH {
+                let inlined = relax_codegen::opt::inline_calls(options, &mut f, c, &get, &|_| false, &limits);
+                read.extend(inlined.iter().map(|x| x.0));
+                relax_backend::passes::simplify(options, &mut f, ro, true, true);
+                for _ in 0..3 {
+                    let changed = relax_codegen::opt::forward_const_slots(&mut f, ro)
+                        | relax_codegen::opt::forward_slot_copies(&mut f)
+                        | relax_codegen::opt::forward_slot_dests(&mut f)
+                        | relax_codegen::opt::forward_slot_loads(&mut f)
+                        | relax_backend::passes::sroa(&mut f);
+                    if !changed {
+                        break;
+                    }
+                    relax_backend::passes::live_dce(&mut f);
+                    relax_backend::passes::simplify(options, &mut f, ro, true, true);
+                }
+                if inlined.is_empty() || relax_codegen::opt::inst_count(&f) > FLAT_MAX_INSTS {
+                    break;
+                }
+            }
+            read.sort_unstable();
+            read.dedup();
+            std::rc::Rc::new((f, read))
+        });
+        self.flat.insert(c, made.clone());
+        made
+    }
+
+    /// Whether callee `c` keeps no copy of its pointer parameter `k` (Some: and whether it may
+    /// return it), calls it passes it on to asked in turn `depth` deep; the slots read go to
+    /// `reads`.
+    fn answer(&mut self, c: u32, k: u32, depth: u32, reads: &mut Vec<u32>) -> Option<bool> {
+        if let Some((v, r)) = self.answers.get(&(c, k)) {
+            reads.extend_from_slice(r);
+            return *v;
+        }
+        // asked while its own answer is open (recursion): it may keep it
+        self.answers.insert((c, k), (None, vec![c]));
+        let mut own = vec![c];
+        let v = self.flatten(c).and_then(|flat| {
+            own.extend_from_slice(&flat.1);
+            let hosts = self.hosts;
+            let me = std::cell::RefCell::new((&mut *self, &mut own));
+            relax_codegen::opt::param_escape(&flat.0, k as usize, &|c2, k2| match c2 {
+                relax_backend::rir::Callee::Fn(x) if depth > 0 => {
+                    let (me, own) = &mut *me.borrow_mut();
+                    me.answer(*x, k2 as u32, depth - 1, own).map(|returns| (returns, None))
+                }
+                relax_backend::rir::Callee::Host(s) => hosts.contains(&s.id).then_some((false, None)),
+                _ => None,
+            }).map(|(returns, _)| returns)
+        });
+        own.sort_unstable();
+        own.dedup();
+        reads.extend_from_slice(&own);
+        self.answers.insert((c, k), (v, own));
+        v
+    }
+
+    /// `answer` for a question of the build's own: an earlier build's where every body it read is
+    /// still the one it read.
+    fn ask(&mut self, c: u32, k: u32, reads: &mut Vec<u32>) -> Option<bool> {
+        let epoch = PATCH_EPOCH.load(Ordering::SeqCst);
+        let bodies = self.bodies;
+        let stamp = |x: u32| bodies.get(&x).map_or(0, |b| stamp_of(x, b));
+        let kept = FLAT_NOCAP.lock().unwrap_or_else(|e| e.into_inner()).get(&(c, k)).map(|a| (a.epoch, a.reads.clone(), a.answer));
+        if let Some((_, read, answer)) = kept.filter(|a| a.0 == epoch && a.1.iter().all(|&(x, s)| stamp(x) == s)) {
+            FLAT_STATS[2].fetch_add(1, Ordering::Relaxed);
+            reads.extend(read.iter().map(|x| x.0));
+            return answer;
+        }
+        let mut read = Vec::new();
+        let answer = self.answer(c, k, FLAT_DEPTH, &mut read);
+        read.sort_unstable();
+        read.dedup();
+        let stamped: Vec<(u32, u128)> = read.iter().map(|&x| (x, stamp(x))).collect();
+        reads.extend_from_slice(&read);
+        crate::zone_alloc::kept_with(|| {
+            FLAT_NOCAP.lock().unwrap_or_else(|e| e.into_inner()).insert((c, k), FlatAnswer { epoch, reads: stamped.clone(), answer });
+        });
+        answer
+    }
+}
+
+/// The facts `flat_nocapture` finds for `asks` over `bodies`, and the slots they were read from.
+/// The bytes such a call touches are not claimed (`Extent` None: anywhere).
+fn flat_nocapture(options: &crate::options::Options, ro: Option<relax_backend::passes::RoReader>, hosts: [u32; 4], bodies: &FlatBodies, asks: &[(u32, u32)]) -> (Vec<(relax_backend::rir::Callee, u32, bool, relax_backend::rir::Extent)>, Vec<u32>) {
+    let mut flat = Flat { options, ro, hosts, bodies, flat: HashMap::new(), answers: HashMap::new() };
+    let (mut facts, mut reads) = (Vec::new(), Vec::new());
+    for &(c, k) in asks {
+        FLAT_STATS[0].fetch_add(1, Ordering::Relaxed);
+        if let Some(returns) = flat.ask(c, k, &mut reads) {
+            FLAT_STATS[1].fetch_add(1, Ordering::Relaxed);
+            facts.push((relax_backend::rir::Callee::Fn(c), k, returns, None));
+        }
+    }
+    reads.sort_unstable();
+    reads.dedup();
+    (facts, reads)
+}
+
+/// The bodies `flat_nocapture` may read for `asks`: the callees named and what they call,
+/// FLAT_DEPTH deep, FLAT_BODIES at most (a publish: nothing is built here). Second: callees among
+/// them with no RIR.
+unsafe fn o3_flat_bodies(up: *mut Unit, asks: &[(u32, u32)]) -> (FlatBodies, Vec<u32>) {
+    use relax_backend::rir::{Callee, Inst};
+    let u = &*up;
+    let (mut bodies, mut missing) = (FlatBodies::new(), Vec::new());
+    let mut level: Vec<u32> = asks.iter().map(|x| x.0).collect();
+    for _ in 0..=FLAT_DEPTH {
+        let mut next = Vec::new();
+        for c in level {
+            if bodies.len() == FLAT_BODIES || (c as usize) >= u.fns.len() || bodies.contains_key(&c) || matches!(u.fns[c as usize].key, FnKey::Sandbox(_) | FnKey::Plain(_) | FnKey::Ctfe(_)) {
+                continue;
+            }
+            let e = &u.fns[c as usize];
+            match &e.rir {
+                Some(r) => {
+                    next.extend(r.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
+                        Inst::Call(Callee::Fn(x), _, _) => Some(*x),
+                        _ => None,
+                    }));
+                    bodies.insert(c, r.clone());
+                }
+                None => {
+                    if e.build_err.is_none() && !e.building && !missing.contains(&c) {
+                        missing.push(c);
+                    }
+                }
+            }
+        }
+        level = next;
+    }
+    (bodies, missing)
+}
+
+/// O3: the facts for the questions `answered` leaves open, from flattened bodies; the bodies read
+/// are noted as `id`'s dependencies. Off the owner but for two publishes.
+unsafe fn o3_flat_nocapture(up: *mut Unit, id: u32, options: &crate::options::Options, asks: &[(u32, u32)], answered: &[(relax_backend::rir::Callee, u32, bool, relax_backend::rir::Extent)]) -> Vec<(relax_backend::rir::Callee, u32, bool, relax_backend::rir::Extent)> {
+    // (only callees with a question left open)
+    let open: Vec<(u32, u32)> = asks.iter().copied().filter(|&(c, k)| !answered.iter().any(|x| x.0 == relax_backend::rir::Callee::Fn(c) && x.1 == k)).collect();
+    if open.is_empty() {
+        return Vec::new();
+    }
+    // (a large callee is not asked about: nothing is collected or built for it)
+    let open: Vec<(u32, u32)> = owner::publish(|| {
+        let u = &*up;
+        open.into_iter().filter(|&(c, _)| (c as usize) >= u.fns.len() || u.fns[c as usize].rir.as_ref().is_none_or(|r| relax_codegen::opt::inst_count(r) <= FLAT_CALLEE_INSTS)).collect()
+    });
+    if open.is_empty() {
+        return Vec::new();
+    }
+    let collect = || owner::publish(|| {
+        let u = &*up;
+        let hosts = [u.rs.memcpy.id, u.rs.memmove.id, u.rs.memset.id, u.rs.str_eq.id];
+        (o3_flat_bodies(up, &open), hosts, u.ro_reader())
+    });
+    let ((mut bodies, missing), mut hosts, mut ro) = collect();
+    if !missing.is_empty() && !owner::is_owner() {
+        build_off_owner(up, &missing.iter().map(|&c| (c, RirMode::Tier0)).collect::<Vec<_>>());
+        let again = collect();
+        (bodies, hosts, ro) = (again.0 .0, again.1, again.2);
+    }
+    let t0 = cpu_ns();
+    let asks = o3_flat_asks(&open, answered, &bodies);
+    // a pass that fails on a body it was not given by the pipeline costs the answers, not the build
+    let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| flat_nocapture(options, ro, hosts, &bodies, &asks)));
+    FLAT_STATS[3].fetch_add(cpu_ns() - t0, Ordering::Relaxed);
+    let Ok((facts, reads)) = found else { return Vec::new() };
+    owner::publish(|| note_fact_reads(&mut *up, id, reads));
+    facts
 }
 
 /// O3: the calls of a build's root and inline candidates that pass a pointer from a parameter or
@@ -19238,8 +19541,9 @@ pub(crate) fn drop_compile_memos() {
     let prep = std::mem::take(&mut *PREP_SHARED.lock().unwrap_or_else(|e| e.into_inner()));
     let counted = std::mem::take(&mut *COUNTED_COPIES.lock().unwrap_or_else(|e| e.into_inner()));
     let stamps = std::mem::take(&mut *BODY_STAMPS.lock().unwrap_or_else(|e| e.into_inner()));
+    let flat = std::mem::take(&mut *FLAT_NOCAP.lock().unwrap_or_else(|e| e.into_inner()));
     let memo = std::mem::take(&mut *bmemo::MEMO.lock().unwrap_or_else(|e| e.into_inner()));
-    drop((prep, counted, stamps, memo));
+    drop((prep, counted, stamps, flat, memo));
 }
 
 /// Strongly connected components of a graph (Tarjan, iterative): callees first.
@@ -19512,6 +19816,114 @@ impl<'a> InlineBodies<'a> {
             }
             k += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod flat_nocapture_tests {
+    use super::*;
+    use relax_backend::rir::{Callee, Cls, Func, Inst, Mem, Sym, Term};
+
+    const U64: Mem = Mem::Int(8, false);
+
+    fn body(name: &str, params: usize, build: impl FnOnce(&mut Func, &[relax_backend::rir::VReg]) -> Vec<Inst>) -> std::sync::Arc<Func> {
+        let mut f = Func::new(name.into(), 0);
+        let p: Vec<_> = (0..params).map(|_| f.vreg(Cls::I)).collect();
+        f.params = p.clone();
+        let b = f.block() as usize;
+        let insts = build(&mut f, &p);
+        f.blocks[b].pos = vec![0; insts.len()];
+        f.blocks[b].insts = insts;
+        f.blocks[b].term = Term::Ret(vec![]);
+        std::sync::Arc::new(f)
+    }
+
+    /// `grow(header)` takes a field's address through a helper that returns it in a result buffer
+    /// (as `Vec::raw_parts_mut`), then hands it on: the lowered bodies read as a capture, the
+    /// flattened one does not. One that stores the address away is still a capture.
+    #[test]
+    fn a_field_address_returned_through_a_helper_is_not_a_capture() {
+        isolated_test!(a_field_address_returned_through_a_helper_is_not_a_capture);
+        const GROW: u32 = 0xF400_0000;
+        const PARTS: u32 = GROW + 1;
+        const USE: u32 = GROW + 2;
+        const KEEP: u32 = GROW + 3;
+        const LEAKS: u32 = GROW + 4;
+        // parts(out, header): *out = header + 8
+        let parts = body("parts", 2, |f, p| {
+            let a = f.vreg(Cls::I);
+            vec![Inst::IBinI(relax_backend::rir::IOp::Add, relax_backend::rir::U64, a, p[1], 8), Inst::Store(U64, p[0], 0, a)]
+        });
+        // use(field): reads through it
+        let reads = body("use", 1, |f, p| {
+            let v = f.vreg(Cls::I);
+            vec![Inst::Load(U64, v, p[0], 0), Inst::Store(U64, p[0], 0, v)]
+        });
+        // keep(field): stores the address in a global
+        let keeps = body("keep", 1, |f, p| {
+            let g = f.vreg(Cls::I);
+            vec![Inst::Addr(g, Sym { id: 7, off: 0 }), Inst::Store(U64, g, 0, p[0])]
+        });
+        let through = |name: &str, then: u32| body(name, 1, |f, p| {
+            let slot = f.slot(8, 8);
+            let (out, field) = (f.vreg(Cls::I), f.vreg(Cls::I));
+            vec![Inst::SlotAddr(out, slot), Inst::Call(Callee::Fn(PARTS), vec![out, p[0]], vec![]), Inst::Load(U64, field, out, 0), Inst::Call(Callee::Fn(then), vec![field], vec![])]
+        });
+        let bodies: FlatBodies = [(GROW, through("grow", USE)), (PARTS, parts), (USE, reads), (KEEP, keeps), (LEAKS, through("leaks", KEEP))].into_iter().collect();
+        let lowered = |c: u32| relax_codegen::opt::param_escape(&bodies[&c], 0, &|c2, k2| match c2 {
+            Callee::Fn(x) => relax_codegen::opt::param_escape(&bodies[x], k2, &|_, _| None),
+            _ => None,
+        });
+        assert!(lowered(GROW).is_none(), "the lowered body reads as a capture: the helper stores the field's address");
+        let options = crate::options::Options::default();
+        let (facts, reads) = flat_nocapture(&options, None, [0; 4], &bodies, &[(GROW, 0), (LEAKS, 0)]);
+        assert_eq!(facts, vec![(Callee::Fn(GROW), 0, false, None)], "grow keeps no copy and returns none; leaks stays unanswered");
+        assert!([GROW, PARTS, USE, KEEP, LEAKS].iter().all(|c| reads.contains(c)), "every body read is a dependency: {reads:?}");
+        // the same bodies again: an earlier answer, with the same dependencies
+        let before = FLAT_STATS[2].load(Ordering::Relaxed);
+        let (again, again_reads) = flat_nocapture(&options, None, [0; 4], &bodies, &[(GROW, 0), (LEAKS, 0)]);
+        assert_eq!((&again, &again_reads), (&facts, &reads));
+        assert_eq!(FLAT_STATS[2].load(Ordering::Relaxed) - before, 2, "both answers were kept");
+        // a changed body under one of them: asked again, and the capture shows
+        let mut changed = bodies.clone();
+        changed.insert(USE, body("use", 1, |f, p| {
+            let g = f.vreg(Cls::I);
+            vec![Inst::Addr(g, Sym { id: 7, off: 0 }), Inst::Store(U64, g, 0, p[0])]
+        }));
+        let (facts, _) = flat_nocapture(&options, None, [0; 4], &changed, &[(GROW, 0)]);
+        assert!(facts.is_empty(), "a kept answer is not used once a body it read changed: {facts:?}");
+    }
+
+    #[test]
+    fn the_questions_are_the_open_integer_parameters_up_to_the_cap() {
+        let mut bodies = FlatBodies::new();
+        for c in 0..8u32 {
+            bodies.insert(c, body("c", 6, |f, p| {
+                f.vregs[p[5].0 as usize] = Cls::F64;
+                vec![]
+            }));
+        }
+        let asks: Vec<(u32, u32)> = vec![(1, 0), (1, 2), (0, 0), (9, 0)];
+        let answered = vec![(Callee::Fn(1), 0, false, None)];
+        assert_eq!(o3_flat_asks(&asks, &answered, &bodies), vec![(1, 1), (1, 2), (1, 3), (1, 4), (0, 0), (0, 1), (0, 2), (0, 3), (0, 4)], "each callee's integer parameters once, the answered one and the float one left out, a callee with no body none");
+        let many: Vec<(u32, u32)> = (0..8).map(|c| (c, 0)).collect();
+        let open = o3_flat_asks(&many, &[], &bodies);
+        assert_eq!((open.len(), open.last()), (FLAT_ASKS, Some(&(6, 1))), "at most FLAT_ASKS questions a build, in order");
+        bodies.insert(0, body("large", 6, |f, p| {
+            let v = f.vreg(Cls::I);
+            vec![Inst::Load(U64, v, p[0], 0); FLAT_CALLEE_INSTS + 1]
+        }));
+        assert_eq!(o3_flat_asks(&many[..2], &[], &bodies).first(), Some(&(1, 0)), "a callee over FLAT_CALLEE_INSTS is not asked about");
+    }
+
+    #[test]
+    fn the_settle_growth_follows_the_machines_memory() {
+        const G: u64 = 1 << 30;
+        assert_eq!(compile_settle_growth(8 * G), 512 << 20, "the floor");
+        assert_eq!(compile_settle_growth(16 * G), 16 * G / 20, "16 GB: about 820 MB");
+        assert_eq!(compile_settle_growth(64 * G), 3 * G, "64 GB: 3 GB");
+        assert_eq!(compile_settle_growth(256 * G), 3 * G, "256 GB: no more than 3 GB");
+        assert_eq!(compile_settle_growth(0), 512 << 20, "an unknown size: the floor");
     }
 }
 
@@ -24153,6 +24565,8 @@ pub(crate) fn tier1_stats_report() {
     eprintln!("relax o3-stats: left at pick recount={} loop_cold={} profiled_cold={} retiers_merged={} o2_superseded={}", by(0), by(1), by(2), RETIERS_MERGED.load(Ordering::Relaxed), O2_SUPERSEDED.load(Ordering::Relaxed));
     let p = |k: usize| TIER1_PREP[k].load(Ordering::Relaxed);
     eprintln!("relax o3-stats: preparations simplified={} reused={} missed={} first_difference body={} attrs={} presence={} preparation={} single={}", p(1), p(3), p(4), p(5), p(6), p(7), p(8), p(9));
+    let f = |k: usize| FLAT_STATS[k].load(Ordering::Relaxed);
+    eprintln!("relax o3-stats: flat nocapture asked={} answered={} reused={} cpu_ms={:.3}", f(0), f(1), f(2), f(3) as f64 / 1e6);
     let (left, once, more) = profiled_left_counts();
     eprintln!("relax o3-stats: pgo profiled_left={left} left_once={once} left_more={more}");
     eprintln!("relax o3-stats: phases_cpu_ms snapshot={:.3} backend={:.3} install={:.3}", ms(s.phases[0]), ms(s.phases[1]), ms(s.phases[2]));
@@ -26282,6 +26696,12 @@ pub unsafe fn compile_tier1(up: *mut Unit, id: u32) -> bool {
             let (facts, missing) = owner::publish(|| o3_nocapture_facts(up, id, &asks));
             round += 1;
             if missing.is_empty() || round == 3 || owner::is_owner() {
+                let mut facts = facts;
+                // RELAX_OPT=-o3flatnocap: the answers from lowered bodies alone (bisection)
+                if !relax_backend::stats::opt_off(options, "-o3flatnocap") {
+                    let more = o3_flat_nocapture(up, id, options, &asks, &facts);
+                    facts.extend(more);
+                }
                 break facts;
             }
             build_off_owner(up, &missing.iter().map(|&c| (c, RirMode::Tier0)).collect::<Vec<_>>());
@@ -38256,6 +38676,8 @@ pub(crate) unsafe fn reset_statics() {
     reset(&OWNER_LOWERS, [const { [const { AtomicU64::new(0) }; 2] }; 5]);
     reset(&PREP_SHARED, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
     reset(&BODY_STAMPS, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
+    reset(&FLAT_NOCAP, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
+    reset(&FLAT_STATS, [const { AtomicU64::new(0) }; 4]);
     reset(&COUNTED_COPIES, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
     reset(&SETTLED_COUNTS, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
     reset(&EXEC_LO, AtomicU64::new(0));

@@ -138,7 +138,8 @@ impl Parser<'_> {
                 self.pos = after;
                 continue;
             }
-            if let Some((k, entry)) = crate::builtins::attr_macro_at(self, &attrs) {
+            // (the outline copies the item's tokens: its parse reads the hints)
+            if let Some((k, entry)) = crate::builtins::attr_macro_at(self, &attrs, &mut Vec::new()) {
                 let attr = &attrs[k];
                 let mut name_at = attr.toks.lo as usize;
                 while name_at + 2 < attr.toks.hi as usize && self.toks.at(name_at + 1).kind == T::PathSep { name_at += 2; }

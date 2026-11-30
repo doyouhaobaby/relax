@@ -341,7 +341,9 @@ impl Program {
                 let tool = |n: &str| BUILTIN_TOOLS.contains(&n) || tools.contains(&n);
                 let msg = if segs.len() == 1 && !global {
                     let n = segs[0];
-                    if is_builtin_attr(n) || std_helpers.contains(&n) || retained_helpers.contains(&a.toks.lo) || crate::macro_reg::has_attr(n) {
+                    if is_builtin_attr(n) || std_helpers.contains(&n) || retained_helpers.contains(&a.toks.lo) || crate::macro_reg::has_attr(n)
+                        // the parser's own rewrite of a hint attribute (item_hints::mark), never written code
+                        || n == crate::item_hints::MARKER && pos >= f.src_len {
                         continue;
                     }
                     // rustc_resolve smart_resolve_macro_path: an unresolved `rustc*` attribute is also reserved

@@ -16,6 +16,165 @@ pub static HIST: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic
 use relax_backend::rir::*;
 use relax_backend::passes::*;
 
+pub(crate) fn simd_fast(f: &Func) -> bool {
+    f.hints.contains(relax_base::hints::RelaxHints::SIMD_FAST)
+}
+
+// The numeric contract belongs to a function. Integer indexing and iterator
+// helpers can still inline across this boundary. Keep floating arithmetic with
+// its own policy, including an arithmetic helper exposed by bottom-up inlining.
+fn compatible_float_policy(caller: &Func, callee: &Func) -> bool {
+    simd_fast(caller) == simd_fast(callee)
+        || !callee.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| matches!(i, Inst::FBin(..) | Inst::VX(VX::FMul(..) | VX::FAdd(..) | VX::FSub(..), ..)))
+        })
+}
+
+pub(crate) fn hardware_fma(options: &relax_session::Options) -> bool {
+    options.target.starts_with("aarch64-") || (options.target.starts_with("x86_64-") && options.cpu.avx && options.cpu.fma)
+}
+
+/// Fold scalar identities before the stream planner reads the expression.
+pub(crate) fn fast_float_folds(f: &mut Func) -> bool {
+    if !simd_fast(f) {
+        return false;
+    }
+    let mut defs = vec![0usize; f.vregs.len()];
+    let mut constants = vec![None; f.vregs.len()];
+    for p in &f.params {
+        defs[p.0 as usize] += 1;
+    }
+    for b in &f.blocks {
+        for i in &b.insts {
+            i.defs(|v| defs[v.0 as usize] += 1);
+            if let Inst::Fconst(d, bits, double) = *i {
+                constants[d.0 as usize] = Some((bits, double));
+            }
+        }
+    }
+    let mut changed = false;
+    for bi in 0..f.blocks.len() {
+        let mut reciprocals = Vec::new();
+        let mut positions = Vec::new();
+        for j in 0..f.blocks[bi].insts.len() {
+            let Inst::FBin(op, double, d, a, b) = f.blocks[bi].insts[j] else { continue };
+            let value = |v: VReg| {
+                let k = v.0 as usize;
+                if defs[k] != 1 {
+                    return None;
+                }
+                let (bits, width) = constants[k]?;
+                (width == double).then(|| if double { f64::from_bits(bits) } else { f32::from_bits(bits as u32) as f64 })
+            };
+            let (x, y) = (value(a), value(b));
+            let replacement = match op {
+                FOp::Add if x == Some(0.0) => Inst::Mov(d, b),
+                FOp::Add | FOp::Sub if y == Some(0.0) => Inst::Mov(d, a),
+                FOp::Sub if a == b => Inst::Fconst(d, 0, double),
+                FOp::Mul if x == Some(0.0) || y == Some(0.0) => Inst::Fconst(d, 0, double),
+                FOp::Mul if x == Some(1.0) => Inst::Mov(d, b),
+                FOp::Mul if y == Some(1.0) => Inst::Mov(d, a),
+                FOp::Div => {
+                    let Some(c) = y.filter(|v| v.is_finite() && *v != 0.0) else { continue };
+                    let bits = if double {
+                        let r = 1.0 / c;
+                        if !r.is_normal() {
+                            continue;
+                        }
+                        r.to_bits()
+                    } else {
+                        let r = 1.0f32 / c as f32;
+                        if !r.is_normal() {
+                            continue;
+                        }
+                        u64::from(r.to_bits())
+                    };
+                    let r = f.vreg(if double { Cls::F64 } else { Cls::F32 });
+                    let block = &mut f.blocks[bi];
+                    reciprocals.push(Inst::Fconst(r, bits, double));
+                    if !block.pos.is_empty() {
+                        positions.push(block.pos[j]);
+                    }
+                    Inst::FBin(FOp::Mul, double, d, a, r)
+                }
+                _ => continue,
+            };
+            f.blocks[bi].insts[j] = replacement;
+            changed = true;
+        }
+        if !reciprocals.is_empty() {
+            f.blocks[bi].insts.splice(..0, reciprocals);
+            f.blocks[bi].pos.splice(..0, positions);
+        }
+    }
+    changed
+}
+
+/// Contract after vectorisation, also catching the scalar tail. RIR registers
+/// are mutable: both factors must still hold their values at the consumer.
+pub(crate) fn contract_fast_products(options: &relax_session::Options, f: &mut Func) -> bool {
+    if !simd_fast(f) || !hardware_fma(options) {
+        return false;
+    }
+    let uses = copy_use_counts(f);
+    let mut defs = vec![(usize::MAX, 0); f.vregs.len()];
+    let mut changed = false;
+    for (bi, block) in f.blocks.iter_mut().enumerate() {
+        let mut first = 0;
+        for j in 0..block.insts.len() {
+            let consumer = match block.insts[j] {
+                Inst::FBin(op @ (FOp::Add | FOp::Sub), w, d, a, b) => Some((false, w, op == FOp::Sub, d, a, b)),
+                Inst::VX(op @ (VX::FAdd(w, NanBits::Host) | VX::FSub(w, NanBits::Host)), d, a, b)
+                    if matches!(w, VW::S | VW::D) =>
+                {
+                    Some((true, w == VW::D, matches!(op, VX::FSub(..)), d, a, b))
+                }
+                Inst::Call(..) | Inst::FpEnv(..) => {
+                    first = j + 1;
+                    None
+                }
+                _ => None,
+            };
+            if let Some((vector, double, sub, d, lhs, rhs)) = consumer {
+                for (prod, c, rhs_product) in [(lhs, rhs, false), (rhs, lhs, true)] {
+                    let (pb, at) = defs[prod.0 as usize];
+                    if pb != bi || at < first || uses[prod.0 as usize] != 1 {
+                        continue;
+                    }
+                    let (a, b) = match block.insts[at] {
+                        Inst::FBin(FOp::Mul, w, _, a, b) if !vector && w == double => (a, b),
+                        Inst::VX(VX::FMul(w, NanBits::Host), _, a, b)
+                            if vector && w == if double { VW::D } else { VW::S } =>
+                        {
+                            (a, b)
+                        }
+                        _ => continue,
+                    };
+                    if [a, b].iter().any(|v| {
+                        let (bb, k) = defs[v.0 as usize];
+                        bb == bi && k >= at
+                    }) {
+                        continue;
+                    }
+                    let (np, na) = (sub && rhs_product, sub && !rhs_product);
+                    block.insts[j] = if vector {
+                        Inst::VFma(np, na, false, double, d, a, b, c)
+                    } else {
+                        Inst::FMulAdd(np, na, double, d, a, b, c)
+                    };
+                    changed = true;
+                    break;
+                }
+            }
+            block.insts[j].defs(|v| defs[v.0 as usize] = (bi, j));
+        }
+    }
+    if changed {
+        relax_backend::passes::dce(f);
+    }
+    changed
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OptCfg {
     /// O1: inline Relax core's builtins (scalar/math/slice helpers) into callers
@@ -322,6 +481,7 @@ pub fn inline_calls(options: &relax_session::Options, f: &mut Func, self_id: u32
                 }
             };
             let callee: &Func = unsafe { &*cp };
+            if !compatible_float_policy(f, callee) { ii += 1; continue; }
             let size = inline_inst_count(callee);
             let rule = inline_rule(callee, id, args.len(), rets.len(), attrs, lim);
             // callees about as small as a call's own argument moves are free: the budget limits
@@ -970,6 +1130,7 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
             let Some(&(_, in_context, body, shape)) = tries.get(k) else { break };
             k += 1;
             let (callee, shape) = unsafe { (&*body, &*shape) };
+            if !compatible_float_policy(f, callee) { continue; }
             let size = inline_inst_count(shape);
             let cost = size.saturating_sub(args.len() + rets.len() + 3);
             // Preserve the raw-size R13 free cap; the paid budget charges net growth.

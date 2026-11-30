@@ -37,6 +37,7 @@ macro_rules! print {
 pub use relax_base::*;
 
 pub mod lit;
+pub mod item_hints;
 pub mod builtin_attrs;
 pub mod parser;
 mod delims;

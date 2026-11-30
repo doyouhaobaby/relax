@@ -424,11 +424,14 @@ pub(crate) fn head_pos(f: &Func, head: usize) -> u64 {
 /// Exact: the sums are wrapping 64-bit adds, which reassociate, and k * sum(x) = sum(k * x) in
 /// wrapping arithmetic. K = 16 (u32) or 8 (u64) elements per round. Returns whether anything changed.
 pub fn vectorize_reductions(options: &relax_session::Options, f: &mut Func) -> bool {
+    let fast = crate::opt::simd_fast(f);
+    let mut changed = fast && crate::opt::fast_float_folds(f);
     if !vectorize_on(options) {
-        return false;
+        return changed | (fast && crate::opt::contract_fast_products(options, f));
     }
-    let mut changed = crate::vectorize::vectorize_stream_maps(options, f);
+    changed |= crate::vectorize::vectorize_stream_maps(options, f);
     changed |= vectorize_lane_accumulators(options, f);
+    if fast { changed |= crate::opt::contract_fast_products(options, f); }
     let nb0 = f.blocks.len();
     let mut ndef = vec![0u32; f.vregs.len()];
     let mut nuse = vec![0u32; f.vregs.len()];
