@@ -929,6 +929,10 @@ pub struct RuntimeOptions {
     /// `RELAX_AHEAD` (`--ahead=<level>` sets it); default `AheadLevel::Balanced`. Not part of
     /// the code identity: every level makes the same code for a slot, so they share warm caches.
     pub ahead: AheadLevel,
+    /// `RELAX_AHEAD_O3=1` (`--ahead` sets it); default `false`. Once startup has settled, spare
+    /// cores build the code the program can reach at O3 before it is called (jit.rs run-ahead
+    /// O3). Not part of the code identity: it makes the same code a hot slot gets.
+    pub ahead_o3: bool,
 }
 
 impl Default for RuntimeOptions {
@@ -950,6 +954,7 @@ impl Default for RuntimeOptions {
             watchdog_ms: 20_000,
             restore: None,
             ahead: AheadLevel::Balanced,
+            ahead_o3: false,
         }
     }
 }
@@ -977,6 +982,7 @@ impl RuntimeOptions {
             watchdog_ms: { let os = get("RELAX_WATCHDOG_MS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(20_000) },
             restore: { let os = get("RELAX_RESTORE"); let v = os.and_then(|v| v.into_string().ok()); v },
             ahead: { let os = get("RELAX_AHEAD"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref().and_then(AheadLevel::parse).unwrap_or(AheadLevel::Balanced) },
+            ahead_o3: get("RELAX_AHEAD_O3").as_deref() == Some(std::ffi::OsStr::new("1")),
         }
     }
 }

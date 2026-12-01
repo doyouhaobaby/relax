@@ -672,11 +672,17 @@ pub fn total_into(io: *mut [u64; 3]) {
 
     impl Fixture {
         fn new(test: &str, source: &str, entries: &[&str]) -> Fixture {
+            let dir = std::env::temp_dir().join(format!("relax-harness-{test}-{}", std::process::id()));
+            Fixture::open(dir, source, entries, true)
+        }
+
+        /// `new` in folder `dir`; `precompiled`: everything the entries reach is built first, else
+        /// each fn at its first call.
+        fn open(dir: std::path::PathBuf, source: &str, entries: &[&str], precompiled: bool) -> Fixture {
             crate::borrowck::lazy::disable_gandalf();
             if std::env::var_os("RELAX_STD").is_none() {
                 std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
             }
-            let dir = std::env::temp_dir().join(format!("relax-harness-{test}-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("lib.rs");
             std::fs::write(&path, source).unwrap();
@@ -695,7 +701,9 @@ pub fn total_into(io: *mut [u64; 3]) {
                     let d = find_fn(&u, &format!("devirt_fixture::{e}")).unwrap_or_else(|| panic!("no {e}"));
                     u.fn_id(FnKey::Inst(d, Vec::new()))
                 }).collect();
-                jit::precompile_from(&ids, true);
+                if precompiled {
+                    jit::precompile_from(&ids, true);
+                }
                 u.prog.def(find_fn(&u, &format!("devirt_fixture::{}", entries[0])).unwrap()).file
             });
             Fixture { u, file, dir }
@@ -755,6 +763,182 @@ pub fn total_into(io: *mut [u64; 3]) {
     }
 
     const TYPES: [&str; 4] = ["Sq", "Rect", "Tri", "Late"];
+
+    // ---- run-ahead O3 (jit.rs ahead_o3_item)
+
+    /// `go_into(io)` runs `heavy` only for io[0] != 0; `heavy` calls `inner`.
+    const AHEAD: &str = r#"
+pub fn inner(x: u64) -> u64 { x.rotate_left(7) ^ 0x9e37 }
+#[inline(never)] pub fn heavy(n: u64) -> u64 { let mut t = 0u64; let mut i = 0; while i < n { t = t.wrapping_mul(31).wrapping_add(inner(i)); i += 1; } t }
+#[inline(never)] pub fn root(n: u64) -> u64 { if n == 0 { 1 } else { heavy(n) } }
+pub fn go_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = root((*io)[0]) } }
+"#;
+
+    fn ahead_want(n: u64, add: u64) -> u64 {
+        (0..n).fold(0u64, |t, i| t.wrapping_mul(31).wrapping_add((i.rotate_left(7) ^ 0x9e37).wrapping_add(add)))
+    }
+
+    impl Fixture {
+        /// Whether the slot runs O3 code.
+        fn o3(&self, id: u32) -> bool {
+            let f = &self.u.fns[id as usize];
+            f.compiled && crate::inspect::codever::kind_at(&self.u, f.code).tier_name() == "O3"
+        }
+
+        fn run_ahead(&mut self) {
+            unsafe { jit::ahead_o3_drain(self.up()) };
+        }
+
+        fn standin(&mut self, id: u32) -> Option<u64> {
+            let up = self.up();
+            unsafe { jit::ahead_o3_standin(up, id) }
+        }
+
+        /// Asserts that slot `id` is as one nobody has called, its first code and stand-in ready.
+        fn ready_uncalled(&mut self, id: u32, what: &str) {
+            let stats = jit::ahead_o3_stats();
+            assert!(self.standin(id).is_some(), "{what}: a stand-in: {stats:?}");
+            let f = &self.u.fns[id as usize];
+            assert!(!f.compiled && f.spec.is_some() && !f.o3.load(std::sync::atomic::Ordering::Relaxed), "{what}: first code waits, not installed and not O3");
+            let up = self.up();
+            assert!(!unsafe { jit::registered_for_rebuild(up, id) }, "{what}: nothing is built again for it, nor it for another");
+        }
+    }
+
+    #[test]
+    fn ahead_o3_stands_in_for_the_first_call_and_leaves_tiering_as_it_was() {
+        isolated_test!(ahead_o3_stands_in_for_the_first_call_and_leaves_tiering_as_it_was);
+        let dir = std::env::temp_dir().join(format!("relax-harness-ahead-{}", std::process::id()));
+        let mut x = Fixture::open(dir, AHEAD, &["go_into"], false);
+        assert_eq!(x.call("go_into", [0, 0, 0])[1], 1);
+        let (root, heavy) = (x.slot("root"), x.slot("heavy"));
+        assert!(!x.u.fns[heavy as usize].compiled, "nothing has called `heavy`");
+        let ran = x.u.fns[root as usize].code;
+        x.run_ahead();
+        x.ready_uncalled(heavy, "`heavy`");
+        assert_eq!(x.u.fns[root as usize].code, ran, "`root` ran: the tiering owns it");
+        assert!(x.standin(root).is_none());
+        assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0), "as rustc");
+        assert_eq!(jit::ahead_o3_stats()[5], 1, "the first call ran the stand-in: {:?}", jit::ahead_o3_stats());
+        assert!(x.standin(heavy).is_none(), "once");
+        assert!(x.u.fns[heavy as usize].compiled && !x.o3(heavy), "the slot has its first code");
+        assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0));
+        assert_eq!(jit::ahead_o3_stats()[5], 1);
+        // and it reaches its O3 build as any hot slot does
+        x.tier("heavy", "go_into", [500, 0, 0], 1);
+        assert!(x.o3(heavy));
+        assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0));
+        x.end();
+    }
+
+    #[test]
+    fn ahead_o3_respects_live_hot_patch_invalidation() {
+        isolated_test!(ahead_o3_respects_live_hot_patch_invalidation);
+        let dir = std::env::temp_dir().join(format!("relax-harness-ahead-patch-{}", std::process::id()));
+        let mut x = Fixture::open(dir, AHEAD, &["go_into"], false);
+        assert_eq!(x.call("go_into", [0, 0, 0])[1], 1);
+        x.run_ahead();
+        let (heavy, inner) = (x.slot("heavy"), x.slot("inner"));
+        assert!(x.standin(heavy).is_some(), "built ahead");
+        // `inner`'s body is inside `heavy`'s stand-in; neither has run
+        assert!(x.u.fns[inner as usize].history().inlined_into.contains(&heavy), "{:?}", x.inlined_into(heavy));
+        let edited = AHEAD.replace("x.rotate_left(7) ^ 0x9e37", "(x.rotate_left(7) ^ 0x9e37).wrapping_add(5)");
+        let path = x.dir.join("lib.rs");
+        std::fs::write(&path, &edited).unwrap();
+        let outcome = unsafe { crate::reload::apply(x.up(), vec![crate::reload::Edit { file: x.file, path: path.to_string_lossy().into_owned(), src: edited.into_bytes() }]) };
+        assert_eq!(outcome.rung, crate::reload::Rung::Patch, "{:?}", outcome.lines);
+        assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 5), "the first call after the edit runs the edit");
+        assert_eq!(jit::ahead_o3_stats()[5], 0, "no stand-in from before the edit ran");
+        x.end();
+    }
+
+    #[test]
+    fn ahead_o3_leaves_profiled_cache_entries_and_a_second_run_links_them() {
+        const PHASE: &str = "RELAX_AHEAD_CACHE_PHASE";
+        const DIR: &str = "RELAX_AHEAD_CACHE_DIR_TEST";
+        let Ok(phase) = std::env::var(PHASE) else {
+            let dir = std::env::temp_dir().join(format!("relax-harness-ahead-cache-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            for phase in ["cold", "warm"] {
+                let output = crate::test_child::output(std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "harness::tests::ahead_o3_leaves_profiled_cache_entries_and_a_second_run_links_them", "--nocapture", "--test-threads=1"])
+                    .env(PHASE, phase).env(DIR, &dir).env("RELAX_SPEC", "0"));
+                assert!(output.status.success(), "{phase}: {}
+{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        };
+        let dir = std::path::PathBuf::from(std::env::var_os(DIR).unwrap());
+        std::env::set_var("RELAX_CACHE_DIR", dir.join("cache"));
+        let mut x = Fixture::open(dir.join("src"), AHEAD, &["go_into"], false);
+        let up = x.up();
+        crate::owner::call(crate::owner::Class::Program, || unsafe { jit::test_open_cache(up) });
+        assert_eq!(x.call("go_into", [0, 0, 0])[1], 1);
+        x.run_ahead();
+        let heavy = x.slot("heavy");
+        let stats = jit::ahead_o3_stats();
+        if phase == "cold" {
+            x.ready_uncalled(heavy, "cold");
+            assert_eq!(stats[2], 0, "nothing in an empty cache: {stats:?}");
+            // its record is held back until a call installs the code: code nobody ran gets no
+            // cache entry (a later launch would take the slot for one that ran)
+            assert!(x.u.fns[heavy as usize].spec.as_ref().is_some_and(|s| s.held.is_some()), "the record waits for a call");
+            assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0));
+            x.tier("heavy", "go_into", [500, 0, 0], 1);
+            let up = x.up();
+            assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { jit::test_write_cache(up) }) > 0, "the run's builds are cache entries");
+        } else {
+            // the cold run's O3 build from counts, not the stand-in built before it
+            assert!(stats[2] >= 1 && x.standin(heavy).is_none(), "left to the cache: {stats:?}");
+            assert!(!x.u.fns[heavy as usize].compiled && x.u.fns[heavy as usize].rir.is_none(), "neither linked nor lowered ahead");
+            assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0));
+            assert!(x.o3(heavy), "the first call runs the cold run's O3 build from counts");
+        }
+        std::mem::forget(x.u);
+    }
+
+    #[test]
+    fn ahead_o3_preserves_sp1_devirt_retier_on_indirect_sites() {
+        isolated_test!(ahead_o3_preserves_sp1_devirt_retier_on_indirect_sites);
+        let source = format!("{SHAPES}{}", r#"
+pub fn some_into(io: *mut [u64; 3]) { if unsafe { (*io)[0] } != 0 { total_into(io) } }
+"#);
+        let dir = std::env::temp_dir().join(format!("relax-harness-ahead-devirt-{}", std::process::id()));
+        let mut x = Fixture::open(dir, &source, &["some_into"], false);
+        x.call("some_into", [0, 0, 0]);
+        x.run_ahead();
+        let total = x.slot("total");
+        x.ready_uncalled(total, "`total`");
+        assert_eq!(jit::devirt_stats(), [0; 5], "with nothing to guard by yet");
+        assert_eq!(x.call("some_into", [3, 0, 0])[1], shapes_total(3));
+        // hot: its counted build records what it calls, its O3 build guards that
+        x.tier("total", "some_into", [3, 0, 0], 2);
+        let stats = jit::devirt_stats();
+        assert_eq!((stats[1], stats[2]), (2, 6), "both calls guarded, three types each: {stats:?}");
+        assert_eq!(x.took(total, &TYPES, "area"), 3, "{:?}", x.inlined_into(total));
+        assert_eq!(x.call("some_into", [3, 0, 0])[1], shapes_total(3));
+        assert_eq!(x.call("some_into", [4, 0, 0])[1], shapes_total(4));
+        x.end();
+    }
+
+    #[test]
+    fn ahead_o3_off_by_default_zero_change_mode1() {
+        isolated_test!(ahead_o3_off_by_default_zero_change_mode1);
+        assert!(!crate::Session::default().runtime.ahead_o3, "a session asks for it");
+        let dir = std::env::temp_dir().join(format!("relax-harness-ahead-off-{}", std::process::id()));
+        let mut x = Fixture::open(dir, AHEAD, &["go_into"], false);
+        assert_eq!(x.call("go_into", [0, 0, 0])[1], 1);
+        assert_eq!(x.call("go_into", [0, 0, 0])[1], 1);
+        let heavy = x.slot("heavy");
+        // (long enough for the first worker's polls, which would start it)
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(jit::ahead_o3_stats(), [0; 6], "nothing queued, built or waited for");
+        assert!(!x.u.fns[heavy as usize].compiled && x.standin(heavy).is_none(), "what never ran has no code");
+        assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0));
+        assert!(!x.o3(heavy), "one call does not make it hot");
+        x.end();
+    }
 
     #[test]
     fn monomorphic_dyn_trait_devirtualizes_and_inlines() {

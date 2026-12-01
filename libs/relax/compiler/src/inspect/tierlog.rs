@@ -455,6 +455,10 @@ pub fn at_s(t_ns: u64) -> String {
 /// `why-tier <fn|@slot>`: why each slot of the fn is (not) at O3 -- the verdict first, then its
 /// tier-up state now and its decision history (counts by kind, the last events).
 pub fn cmd_why_tier(req: &super::Req, out: &mut super::Out) {
+    // run-ahead O3's counters, when the run has it
+    if let Some(line) = crate::jit::ahead_o3_line() {
+        out.line(&line);
+    }
     let Some(q) = req.pos.first().cloned() else {
         return out.err("usage: why-tier <fn|file:line|@slot> | why-tier stuck [n=20] | why-tier uncounted [n=20] | why-tier parked [n=20]");
     };

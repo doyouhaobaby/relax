@@ -179,7 +179,7 @@ pub(crate) fn reporting() -> bool {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: {tool} run [--units <unit-graph.json>] [--ahead=minimal|balanced|aot-max|aot-min] [--quiet] [--verbose] [--no-asm] [--allow-c] [--no-live] [--unattended] <package> [cargo flags] [-- program args]", tool = crate::tool_name());
+    eprintln!("usage: {tool} run [--units <unit-graph.json>] [--ahead] [--ahead=minimal|balanced|aot-max|aot-min] [--quiet] [--verbose] [--no-asm] [--allow-c] [--no-live] [--unattended] <package> [cargo flags] [-- program args]", tool = crate::tool_name());
     2
 }
 
@@ -1179,6 +1179,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         }
     }
     jit::set_ahead_level(sess.runtime.ahead);
+    jit::set_ahead_o3(sess.runtime.ahead_o3);
     let mut entries: Vec<String> = Vec::new();
     // `--exports a,b`: compile (and publish the addresses of) the `#[no_mangle]` / `#[export_name]`
     // fns whose names start with one of these, then return to the caller instead of running `main`
@@ -1217,6 +1218,11 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             "--offline" | "--frozen" => cargo_flags.push(args[i].clone()),
             // how much is compiled ahead of the program's calls (jit::AheadPolicy); the
             // environment carries it to processes this one starts
+            // run-ahead O3 (jit.rs): spare cores build what the program can reach at O3
+            "--ahead" => {
+                jit::set_ahead_o3(true);
+                std::env::set_var("RELAX_AHEAD_O3", "1");
+            }
             a if a.starts_with("--ahead=") => match crate::options::AheadLevel::parse(&a[8..]) {
                 Some(l) => {
                     jit::set_ahead_level(l);

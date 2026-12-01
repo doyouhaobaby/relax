@@ -217,6 +217,7 @@ fn run_page(st: &Style) -> String {
     p.section("Options:");
     p.row("--verbose", "Phase timings and info (also RELAX_VERBOSE=1)");
     p.row("--quiet", "Hide the compile-error stream");
+    p.row("--ahead", "Once startup has settled, spare cores build what the\nprogram can reach at full optimisation before it is\ncalled; the next launch starts there. Live edits work\nas before. Also RELAX_AHEAD_O3=1");
     p.row("--ahead=<level>", "Compile ahead of the calls: minimal (only what runs,\nfor editing), balanced (default: what the UI is\nabout to need), aot-max (a background pass over\neverything reachable, all workers) or aot-min (the\nsame pass slowly, in the OS background class); also\nRELAX_AHEAD");
     p.row("--check-first", "Borrow-check each function before it first runs (the\ndefault checks in the background and never waits)");
     p.row("--units <json>", "Use a saved unit graph instead of cargo");
