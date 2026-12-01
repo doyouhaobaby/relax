@@ -2135,6 +2135,35 @@ fn crate_level(prog: &Program, tcx: &Tcx, judged: relax_front::program::Judged, 
     (errors, refused_imports)
 }
 
+/// One definition's signature checks (typeck's item errors; an impl's unsafety).
+fn item_signature(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, d: crate::program::DefId) -> Vec<String> {
+    let check_times = std::env::var_os("RELAX_CHECK_TIMES").is_some();
+    let t0 = std::time::Instant::now();
+    let mut e = tcx.check_def_signature(prog, d);
+    let dt_sig = t0.elapsed();
+    if prog.def(d).kind == DefKind::Impl { e.extend(relax_types::unsafety::check_impl(prog, tcx, d)); }
+    let dt = t0.elapsed();
+    if check_times && dt.as_millis() >= 500 {
+        stderr_line!("relax check: slow sig {:.2} s (check_def_sig {:.2} s): {:?} {}", dt.as_secs_f64(), dt_sig.as_secs_f64(), prog.def(d).kind, prog.def_path(d));
+    }
+    e
+}
+
+/// One definition's well-formedness checks, and rustc_privacy check_mod_privacy's of the types of
+/// its signature.
+fn item_well_formed(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, d: crate::program::DefId) -> (Vec<String>, Vec<String>) {
+    let check_times = std::env::var_os("RELAX_CHECK_TIMES").is_some();
+    let t0 = std::time::Instant::now();
+    let v = relax_types::wfcheck::obligations::check_def(prog, tcx, d);
+    let dt_wf = t0.elapsed();
+    let privacy = relax_types::privacy_types::check_item(prog, tcx, d);
+    let dt = t0.elapsed();
+    if check_times && dt.as_millis() >= 500 {
+        stderr_line!("relax check: slow wf {:.2} s (check_def {:.2} s): {:?} {}", dt.as_secs_f64(), dt_wf.as_secs_f64(), prog.def(d).kind, prog.def_path(d));
+    }
+    (v, privacy)
+}
+
 fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>, emit: bool, compile: bool, mut reuse: Option<&mut crate::check_reuse::Reuse>) -> (i32, Vec<crate::diag::Diagnostic>, Vec<(String, usize)>) {
     use crate::check_order::{Phase, Stage};
     let t_check = std::time::Instant::now();
@@ -2164,23 +2193,26 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
     errors.extend(staged(Stage::new(Phase::Resolve, 1), relax_types::lint::import_resolution_diags(&mut u.prog, &own)));
     let d_rsim = t_rsim0.elapsed();
     let t_sigs0 = std::time::Instant::now();
+    // the stored verdicts (check_bodies.rs), an app check's with the store: the item verdicts that
+    // stand replace their definitions' checks, the bodies' are opened while the item lints run
+    let mut bodies = reuse.as_deref_mut().filter(|_| !compile).map(|r| crate::check_bodies::Bodies::load(r, &u.prog, &u.tcx, &fresh_crates));
+    let items = match (bodies.as_mut(), reuse.as_deref()) {
+        (Some(b), Some(r)) => crate::check_bodies::ItemPhase::begin(b, r, &u.prog),
+        _ => crate::check_bodies::ItemPhase::none(&u.prog),
+    };
+    // a check's body owners are its own definitions', as they are (a compile's ask their
+    // signatures: below)
+    let plain_owners = |prog: &Program| -> Vec<(crate::borrowck::body::CheckedBody, bool)> { (0..prog.defs.len()).filter(|&i| own[prog.defs[i].krate as usize]).map(|i| crate::program::DefId(i as u32)).filter_map(|d| crate::borrowck::body::CheckedBody::item(prog, d)).map(|owner| (owner, true)).collect() };
+    let defs_at_owners = u.prog.defs.len();
+    let owners: Option<Vec<_>> = (!compile).then(|| plain_owners(&u.prog));
+    let mut replay = Vec::new();
     // every checked definition's signature, on RELAX_JOBS threads (queries over the shared
     // context); errors in definition order
     {
         let check_times = std::env::var_os("RELAX_CHECK_TIMES").is_some();
-        let defs: Vec<crate::program::DefId> = (0..u.prog.defs.len()).filter(|&i| own[u.prog.defs[i].krate as usize]).map(|i| crate::program::DefId(i as u32)).collect();
+        let defs: Vec<crate::program::DefId> = (0..u.prog.defs.len()).filter(|&i| own[u.prog.defs[i].krate as usize]).map(|i| crate::program::DefId(i as u32)).filter(|&d| !items.skips(&u.prog, d)).collect();
         let (prog, tcx) = (&u.prog, &u.tcx);
-        let signature = |prog: &crate::program::Program, tcx: &crate::tcx::Tcx, d: crate::program::DefId| {
-            let t0 = std::time::Instant::now();
-            let mut e = tcx.check_def_signature(prog, d);
-            let dt_sig = t0.elapsed();
-            if prog.def(d).kind == DefKind::Impl { e.extend(relax_types::unsafety::check_impl(prog, tcx, d)); }
-            let dt = t0.elapsed();
-            if check_times && dt.as_millis() >= 500 {
-                stderr_line!("relax check: slow sig {:.2} s (check_def_sig {:.2} s): {:?} {}", dt.as_secs_f64(), dt_sig.as_secs_f64(), prog.def(d).kind, prog.def_path(d));
-            }
-            e
-        };
+        let signature = |prog: &crate::program::Program, tcx: &crate::tcx::Tcx, d: crate::program::DefId| items.check(prog, d, |e: &Vec<String>| e.is_empty(), || item_signature(prog, tcx, d));
         // the item lint passes meanwhile, on a thread of their own: they report lints only (no
         // error of the check's), and the lints are ordered when printed (check_order.rs)
         let first = std::thread::scope(|sc| {
@@ -2190,7 +2222,17 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
                 relax_types::lint_pass::check_items(prog, tcx, own);
                 if check_times { stderr_line!("relax check: lint_pass::check_items {:.2} s (beside the signatures)", t0.elapsed().as_secs_f64()); }
             }).expect("check lints");
+            // and the stored body verdicts opened beside both: they read what collection made, no
+            // item's check
+            let opened = match (bodies.as_mut(), reuse.as_deref(), owners.as_ref()) {
+                (Some(b), Some(r), Some(fns)) => Some(std::thread::Builder::new().name("run-check-verdicts".into()).stack_size(256 << 20).spawn_scoped(sc, move || {
+                    let _z = crate::zone_alloc::compiler_thread();
+                    b.open_bodies(r, prog, tcx, fns)
+                }).expect("check verdicts")),
+                _ => None,
+            };
             let first = def_round(prog, tcx, &defs, "the signature", &signature);
+            if let Some(opened) = opened { replay = opened.join().unwrap_or_else(|p| std::panic::resume_unwind(p)); }
             if let Err(p) = lints.join() { std::panic::resume_unwind(p); }
             first
         });
@@ -2218,21 +2260,9 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
     let wf_ran = errors.is_empty();
     let wf_lo = relax_types::lint::reported_len();
     if wf_ran {
-        let check_times = std::env::var_os("RELAX_CHECK_TIMES").is_some();
-        let defs: Vec<crate::program::DefId> = (0..u.prog.defs.len()).filter(|&i| own[u.prog.defs[i].krate as usize]).map(|i| crate::program::DefId(i as u32)).collect();
+        let defs: Vec<crate::program::DefId> = (0..u.prog.defs.len()).filter(|&i| own[u.prog.defs[i].krate as usize]).map(|i| crate::program::DefId(i as u32)).filter(|&d| !items.skips(&u.prog, d)).collect();
         let (prog, tcx) = (&u.prog, &u.tcx);
-        let well_formed = |prog: &crate::program::Program, tcx: &crate::tcx::Tcx, d: crate::program::DefId| {
-            let t0 = std::time::Instant::now();
-            let v = relax_types::wfcheck::obligations::check_def(prog, tcx, d);
-            let dt_wf = t0.elapsed();
-            // rustc_privacy check_mod_privacy: the types of the item's signature
-            let privacy = relax_types::privacy_types::check_item(prog, tcx, d);
-            let dt = t0.elapsed();
-            if check_times && dt.as_millis() >= 500 {
-                stderr_line!("relax check: slow wf {:.2} s (check_def {:.2} s): {:?} {}", dt.as_secs_f64(), dt_wf.as_secs_f64(), prog.def(d).kind, prog.def_path(d));
-            }
-            (v, privacy)
-        };
+        let well_formed = |prog: &crate::program::Program, tcx: &crate::tcx::Tcx, d: crate::program::DefId| items.check(prog, d, |v: &(Vec<String>, Vec<String>)| v.0.is_empty() && v.1.is_empty(), || item_well_formed(prog, tcx, d));
         let first = def_round(prog, tcx, &defs, "the well-formedness", &well_formed);
         for e in settled_defs(u, &defs, "the well-formedness", first, &well_formed) {
             let e = e.unwrap_or_else(|failed| (vec![failed], Vec::new()));
@@ -2246,6 +2276,12 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
         }
     }
     let wf_reports = wf_lo..relax_types::lint::reported_len();
+    // the crates with replayed item checks; each recorded crate's verdict, made or compared (one
+    // that waits for the well-formedness checks that did not run makes none)
+    let replayed_items: Vec<u32> = items.replayed().collect();
+    if let Some(b) = bodies.as_mut() {
+        errors.extend(items.end(b, &u.prog, wf_ran).into_iter().map(|e| (Stage::new(Phase::Post, 0), e)));
+    }
     let d_wf = t_wf0.elapsed();
     let options = &u.prog.session.clone().options;
     crate::borrowck::lazy::disable_gandalf();
@@ -2267,16 +2303,17 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
     let borrow_events = crate::gandalf_out::Collector::start();
     let mut borrow_diagnostics = Vec::new();
     let up: *mut Unit = u;
-    let mut fns = Vec::new();
+    // the app check needs no seeds: no signature is asked here (each costs a query; a large app's
+    // 9,200 took 3.4 s on one thread), the body's own args are used as they are (`owners`)
+    let compiled_owners = compile;
+    let mut fns = match owners {
+        // (a file the item checks loaded brought definitions: listed again)
+        Some(_) if u.prog.defs.len() != defs_at_owners => plain_owners(&u.prog),
+        listed => listed.unwrap_or_default(),
+    };
     // the checked crates' definitions only (the program's other bodies are never looked at)
-    for owner in (0..u.prog.defs.len()).filter(|&i| own[u.prog.defs[i].krate as usize]).map(|i| crate::program::DefId(i as u32)).filter_map(|d| crate::borrowck::body::CheckedBody::item(&u.prog, d)) {
+    for owner in (0..u.prog.defs.len()).filter(|&i| compiled_owners && own[u.prog.defs[i].krate as usize]).map(|i| crate::program::DefId(i as u32)).filter_map(|d| crate::borrowck::body::CheckedBody::item(&u.prog, d)) {
         let d = u.prog.def(owner.owner);
-        // the app check needs no seeds: no signature is asked here (each costs a query; a large app's
-        // 9,200 took 3.4 s on one thread), the body's own args are used as they are
-        if !compile {
-            fns.push((owner, true));
-            continue;
-        }
         let in_trait = u.prog.def(d.parent).kind == DefKind::Trait;
         let generic = u.tcx.fn_sig(&u.prog, owner.owner).map_or(true, |s| s.n_generics > 0);
         // a fn whose where-clauses on concrete types cannot hold (`where &'a mut (): Clone`) is
@@ -2351,17 +2388,15 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
     // workers use them); results are merged in owner order
     struct Outcome { errors: Vec<(Stage, String)>, diags: Vec<crate::diag::Diagnostic>, seed: Option<crate::program::DefId>, needs_load: bool, unchecked: bool }
     // body verdicts (check_bodies.rs): a fresh crate's body whose stored verdict stands is
-    // replayed, not checked (Verify mode compares them instead); an app check's, with the store
-    let (mut bodies, replay) = match reuse.as_deref_mut().filter(|_| !compile) {
-        Some(r) => { let (b, f) = crate::check_bodies::Bodies::open(r, &u.prog, &u.tcx, &fresh_crates, &fns); (Some(b), f) }
-        None => (None, Vec::new()),
-    };
+    // replayed, not checked (Verify mode compares them instead): `replay`, opened above
     // (the owners replayed as the body round starts: a second round may check some after all)
     let replayed_set: std::collections::HashSet<crate::program::DefId> = bodies.as_ref().map_or_else(Default::default, |b| b.replayed().clone());
     let replayed = &replayed_set;
     // by crate: has bodies replayed, whose stored uses its import reports wait on (lint_imports::Judge)
     let mut replayed_crates = vec![false; u.prog.crates.len()];
     for &d in replayed { replayed_crates[u.prog.def(d).krate as usize] = true; }
+    // (a crate with replayed item checks too: its import reports rest on their stored uses)
+    for &c in &replayed_items { replayed_crates[c as usize] = true; }
     let jobs = jobs();
     let upn = up as usize;
     // `replay`: an owner with a stored verdict standing is replayed (not in a second round)
@@ -2499,6 +2534,7 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
     let checked = seeds.len();
     if let Some(b) = bodies.as_ref().filter(|_| subjects_mode() == 0) {
         eprintln!("relax check: {} of {} bodies replayed from stored verdicts", b.stats.replayed, n_own);
+        eprintln!("relax check: item checks of {} crates replayed from stored verdicts, {} verdicts verified", b.stats.items_replayed, b.stats.items_verified);
     }
     let mut st = StepTimes::new("after bodies:");
     st.mark("merge");
@@ -2598,6 +2634,25 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
         }
         body_anons(&|owner| again_set.contains(&owner), &mut errors, &mut again_unclean);
         relax_types::body_facts::close();
+        // the replayed item checks of those crates run after all, their uses recorded as a check's
+        let item_again: Vec<crate::program::DefId> = (0..u.prog.defs.len() as u32).map(crate::program::DefId)
+            .filter(|&d| { let k = u.prog.def(d).krate; krates.contains(&k) && replayed_items.contains(&k) }).collect();
+        if !item_again.is_empty() {
+            let (prog, tcx) = (unsafe { &(*up).prog }, unsafe { &(*up).tcx });
+            let first = def_round(prog, tcx, &item_again, "the signature", &item_signature);
+            for e in settled_defs(unsafe { &mut *up }, &item_again, "the signature", first, &item_signature) {
+                errors.extend(staged(Stage::new(Phase::Wf, 0), e.unwrap_or_else(|failed| vec![failed])));
+            }
+            // (the well-formedness checks only where this check ran them)
+            let formed: &[crate::program::DefId] = if wf_ran { &item_again } else { &[] };
+            let (prog, tcx) = (unsafe { &(*up).prog }, unsafe { &(*up).tcx });
+            let first = def_round(prog, tcx, formed, "the well-formedness", &item_well_formed);
+            for e in settled_defs(unsafe { &mut *up }, formed, "the well-formedness", first, &item_well_formed) {
+                let e = e.unwrap_or_else(|failed| (vec![failed], Vec::new()));
+                errors.extend(staged(Stage::new(Phase::Wf, 0), e.0));
+                errors.extend(staged(Stage::new(Phase::Late, crate::check_order::LATE_PRIVACY), e.1));
+            }
+        }
         let facts = relax_types::body_facts::take();
         let differ = match (bodies.as_mut(), reuse.as_deref()) {
             (Some(b), Some(r)) => b.rechecked(&u.prog, &u.tcx, r.idents(), &facts, &again_unclean, &again_owners),
@@ -2609,6 +2664,7 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
         replayed_guard.retain(|d| !again_set.contains(d));
         if subjects_mode() == 0 {
             eprintln!("relax check: unused-import candidates in {} crate(s) with replayed bodies: {} replayed bodies checked in {:.2} s", krates.len(), again.len(), t_again.elapsed().as_secs_f64());
+            if !item_again.is_empty() { eprintln!("relax check: item checks run after all: {} definitions", item_again.len()); }
             for c in &candidates { eprintln!("relax check:   candidate: {c}"); }
             eprintln!("relax check: unused-import candidates cleared by a recheck: {}", cleared.len());
             for c in &cleared { eprintln!("relax check:   cleared: {c}"); }

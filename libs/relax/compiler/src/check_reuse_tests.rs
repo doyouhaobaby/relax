@@ -11,9 +11,11 @@ const CHILD: &str = "RELAX_CHECK_REUSE_CHILD";
 /// reused all (nothing checked), how many bodies it replayed from stored verdicts, how many
 /// stored body verdicts it verified, how many replayed bodies it checked after all for an import
 /// report their stored uses decided and how many of those candidates that cleared, how many item
-/// cells of a checked crate a body computed first, its exit code.
+/// cells of a checked crate a body computed first, how many crates' item checks it replayed from
+/// stored item verdicts, how many item verdicts it verified, how many replayed item definitions
+/// it checked after all, its exit code.
 #[derive(Debug)]
-struct Run { diags: Vec<String>, hits: usize, full: bool, replayed: usize, verified: usize, rechecked: usize, cleared: usize, in_body: usize, code: i32 }
+struct Run { diags: Vec<String>, hits: usize, full: bool, replayed: usize, verified: usize, rechecked: usize, cleared: usize, in_body: usize, items: usize, items_verified: usize, items_again: usize, code: i32 }
 
 /// The check of the package in `dir` in a child (`reuse_child`), with the store when `reuse`,
 /// the variables `env` set.
@@ -31,12 +33,16 @@ fn check_in_child_store(dir: &std::path::Path, reuse: bool, store: &std::path::P
     let out = crate::test_child::output(&mut cmd);
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
-    let mut run = Run { diags: Vec::new(), hits: 0, full: false, replayed: 0, verified: 0, rechecked: 0, cleared: 0, in_body: 0, code: -1 };
+    let mut run = Run { diags: Vec::new(), hits: 0, full: false, replayed: 0, verified: 0, rechecked: 0, cleared: 0, in_body: 0, items: 0, items_verified: 0, items_again: 0, code: -1 };
     for l in stderr.lines().chain(stdout.lines()) {
         if l.contains(": warning: ") || l.contains(": error: ") || l.contains(": E0") || l.contains("internal: ") { run.diags.push(l.to_string()); }
         let count = |what: &str| l.strip_prefix("relax check: ").and_then(|r| r.split_once(what)).and_then(|(n, _)| n.split(' ').next()?.parse().ok());
         if let Some(n) = count(" bodies replayed from stored verdicts") { run.replayed = n; }
         if let Some(n) = count(" stored body verdicts verified") { run.verified = n; }
+        if let Some((n, v)) = l.strip_prefix("relax check: item checks of ").and_then(|r| r.split_once(" crates replayed from stored verdicts, ")) {
+            (run.items, run.items_verified) = (n.parse().unwrap(), v.split(' ').next().unwrap().parse().unwrap());
+        }
+        if let Some(n) = l.strip_prefix("relax check: item checks run after all: ") { run.items_again = n.split(' ').next().unwrap().parse().unwrap(); }
         if let Some((_, r)) = l.strip_prefix("relax check: unused-import candidates in ").and_then(|r| r.split_once(" with replayed bodies: ")) {
             run.rechecked = r.split(' ').next().unwrap().parse().unwrap();
         }
@@ -52,8 +58,9 @@ fn check_in_child_store(dir: &std::path::Path, reuse: bool, store: &std::path::P
         if let Some(c) = l.strip_prefix("reuse child exit ") { run.code = c.parse().unwrap(); }
     }
     // the owners phase computes every item cell of a fresh crate (body_facts.rs item_text): no
-    // body is the first to read interface text, so no check's import uses depend on which bodies ran
-    assert_eq!(run.in_body, 0, "interface text first read in a body: {}", stderr.lines().find(|l| l.contains("items resolved in a body")).unwrap_or(""));
+    // body is the first to read interface text, so no check's import uses depend on which bodies
+    // ran. (Replayed item checks compute none: their stored verdict holds those uses.)
+    assert!(run.items > 0 || run.in_body == 0, "interface text first read in a body: {}", stderr.lines().find(|l| l.contains("items resolved in a body")).unwrap_or(""));
     run
 }
 
@@ -1308,5 +1315,134 @@ fn the_pooled_passes_of_one_crate_report_what_one_thread_reports() {
     assert_eq!((&one.diags, one.code), (&many.diags, many.code), "one job {one:?}, eight {many:?}");
     let count = |what: &str| many.diags.iter().filter(|d| d.contains(what)).count();
     assert_eq!((count("unused import"), count("is never used"), many.code), (17, 49, 0), "{many:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A library whose item checks and bodies each use imports of their own: `Debug` and `Display`
+/// only signatures and impl headers name, `Held` only a struct a body defines, `Spare` nothing,
+/// `Write` only an impl in the `const _` block that imports it; a dead fn, an unmet expectation,
+/// array lengths in a field and a signature.
+const ITEMS: &str = "#![allow(unused_mut)]
+use std::fmt::{Debug, Display};
+use crate::kit::Held;
+use crate::kit::Spare;
+pub mod kit { pub struct Held(pub u8); pub struct Spare; pub const LEN: usize = 3; }
+pub struct Row { pub cells: [u8; kit::LEN] }
+pub trait Show { fn show<T: Debug>(&self, t: T) -> [u8; 2]; }
+impl Show for Row { fn show<T: Debug>(&self, _t: T) -> [u8; 2] { [self.cells[0], 0] } }
+pub fn named<T: Display>(_t: &T) {}
+fn dead() {}
+#[expect(non_snake_case)]
+pub fn met_nowhere() {}
+pub fn local() -> u8 { struct Local(Held); let l = Local(Held(1)); (l.0).0 }
+pub fn body() -> u32 { 1 }
+const _: () = { use std::fmt::Write; pub struct Sink; impl Write for Sink { fn write_str(&mut self, _s: &str) -> std::fmt::Result { Ok(()) } } };
+";
+const ITEMS_BIN: &str = "fn main() { let _ = pkg::body() + pkg::local() as u32; }\n";
+
+/// A body edit replays the library's item checks from their stored verdict: what they print is
+/// what a check of every crate prints, the imports only signatures use stay used, an import only
+/// a body's own item uses is reported once that item is gone, and Verify mode compares the stored
+/// verdicts, the items' and the bodies', with the checks and finds them equal. With an import
+/// report to make, the replayed checks run after all, so a stored verdict that lacked uses makes
+/// no false report.
+#[test]
+fn a_body_edit_replays_the_item_checks() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    let dir = package("items", &[("lib.rs", ITEMS), ("bin.rs", ITEMS_BIN)]);
+    let first = check_in_child(&dir, true, &[]);
+    assert_eq!((first.items, first.code), (0, 0), "nothing stored yet: {first:?}");
+    let has = |r: &Run, what: &str| r.diags.iter().filter(|d| d.contains(what)).count();
+    assert_eq!((has(&first, "unused import"), has(&first, "is never used"), has(&first, "unfulfilled")), (1, 1, 1), "{first:?}");
+    let edited = ITEMS.replace("pub fn body() -> u32 { 1 }", "pub fn body() -> u32 {\n    2\n}");
+    std::fs::write(dir.join("lib.rs"), &edited).unwrap();
+    let (reused, cold) = reused_and_verified(&dir, &[], "a body edit");
+    // (the unused import is a candidate: reported once the replayed checks ran after all)
+    assert!(reused.hits == 1 && reused.items == 1 && reused.items_again > 0, "the library's item checks replayed: {reused:?}");
+    assert_eq!((cold.items, cold.items_verified), (0, 2), "both crates' stored item verdicts compared: {cold:?}");
+    assert_eq!(has(&reused, "unused import"), 1, "{reused:?}");
+    // the struct the body defines goes, and with it the only use of `Held`
+    let without = edited.replace("struct Local(Held); let l = Local(Held(1)); (l.0).0", "1");
+    std::fs::write(dir.join("lib.rs"), &without).unwrap();
+    let (reused, _) = reused_and_verified(&dir, &[], "a body's own item removed");
+    assert_eq!(reused.items, 1, "{reused:?}");
+    assert_eq!(has(&reused, "unused import"), 2, "the import only a body's item used is reported: {reused:?}");
+    // a stored verdict that lacked its uses (a test hook) holds the import reports back: the item
+    // checks run after all and the reports are a full check's
+    std::fs::write(dir.join("lib.rs"), edited.replace("    2\n", "    3\n")).unwrap();
+    let dropped = [("RELAX_CHECK_REUSE_DROP_ITEM_USES", "1")];
+    let reused = check_in_child(&dir, true, &dropped);
+    let full = check_in_child(&dir, false, &[]);
+    assert!(reused.items == 1 && reused.items_again > 0, "{reused:?}");
+    assert_eq!((&reused.diags, reused.code), (&full.diags, full.code), "after the item checks ran: {reused:?}, {full:?}");
+    // with no import report to make, nothing replayed is checked after all
+    let tidy = ITEMS.replace("use crate::kit::Spare;\n", "");
+    std::fs::write(dir.join("lib.rs"), &tidy).unwrap();
+    let first = check_in_child(&dir, true, &[]);
+    assert_eq!((first.items, first.code), (0, 0), "a `use` edit: {first:?}");
+    std::fs::write(dir.join("lib.rs"), tidy.replace("pub fn body() -> u32 { 1 }", "pub fn body() -> u32 { 5 }")).unwrap();
+    let (reused, cold) = reused_and_verified(&dir, &[], "a body edit with no import report");
+    // (verified: the library's; the binary, reused by the check before, has none stored under the
+    // library's new interface)
+    assert_eq!((reused.items, reused.rechecked, reused.items_again, cold.items_verified), (1, 0, 0, 1), "{reused:?}, {cold:?}");
+    assert_eq!(has(&reused, "unused import"), 0, "the imports only signatures use stay used: {reused:?}");
+    // Verify mode names such a verdict
+    std::fs::write(dir.join("lib.rs"), edited.replace("    2\n", "    4\n")).unwrap();
+    let again = check_in_child(&dir, true, &[]);
+    assert_eq!(again.code, 0, "{again:?}");
+    let verify = check_in_child(&dir, true, &[("RELAX_CACHE", "verify"), ("RELAX_CHECK_REUSE_DROP_ITEM_USES", "1")]);
+    assert!(has(&verify, "a stored item verdict differs from the item checks") == 1, "{verify:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An edit of what the item checks rest on -- a signature, a field, an impl header, a `use`, a
+/// constant, an attribute, an item a macro writes, an impl or a macro a body holds -- checks the
+/// items again, and the check prints what a check of every crate prints.
+#[test]
+fn an_item_edit_checks_the_items_again() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    let base = format!("{ITEMS}macro_rules! made {{ ($t:ty) => {{ pub fn made() -> $t {{ 0 }} }} }}\nmade!(u8);\npub fn holds() -> u8 {{ 0 }}\n");
+    let dir = package("item-edits", &[("lib.rs", &base), ("bin.rs", ITEMS_BIN)]);
+    let first = check_in_child(&dir, true, &[]);
+    assert_eq!(first.code, 0, "{first:?}");
+    let mut text = base.clone();
+    let edits: [(&str, &str, &str); 8] = [
+        ("a signature", "pub fn named<T: Display>(_t: &T) {}", "pub fn named<T: Display>(_t: &T, _n: u8) {}"),
+        ("a field", "pub struct Row { pub cells: [u8; kit::LEN] }", "pub struct Row { pub cells: [u8; kit::LEN], pub n: u8 }"),
+        ("an impl header", "impl Show for Row {", "impl Show for Row where u8: Copy {"),
+        ("a use", "use crate::kit::Spare;\n", ""),
+        ("a constant", "pub const LEN: usize = 3;", "pub const LEN: usize = 4;"),
+        ("an attribute", "#[expect(non_snake_case)]\n", ""),
+        ("a macro's item", "made!(u8);", "made!(u16);"),
+        ("an impl a body holds", "pub fn holds() -> u8 { 0 }", "pub fn holds() -> u8 { struct In; impl Show for In { fn show<T: std::fmt::Debug>(&self, _t: T) -> [u8; 2] { [0, 0] } } 0 }"),
+    ];
+    for (what, from, to) in edits {
+        assert!(text.contains(from), "{what}");
+        text = text.replace(from, to);
+        std::fs::write(dir.join("lib.rs"), &text).unwrap();
+        let (reused, cold) = reused_and_verified(&dir, &[], what);
+        // (Verify mode then compares the verdict that check stored)
+        assert!(reused.items == 0 && cold.items_verified >= 1, "{what}: the items checked again: {reused:?}, {cold:?}");
+        assert_eq!(reused.code, 0, "{what}: {reused:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The item lint passes run side by side on the pool and report what one thread reports, in its
+/// order.
+#[test]
+fn the_item_lint_passes_report_alike_on_any_thread_count() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    let mut lib = String::from("#![warn(redundant_lifetimes)]\n#[deprecated] pub struct Old;\n");
+    for i in 0..40 {
+        lib.push_str(&format!("pub struct bad_name{i};\npub fn Shout{i}(_o: Old) {{}}\npub fn redundant{i}<'a: 'static>(_x: &'a u8) {{}}\nextern \"C\" {{ pub fn ffi{i}(x: (u8, u8)); }}\n"));
+    }
+    let dir = package("lint-passes", &[("lib.rs", &lib), ("bin.rs", "fn main() {}\n")]);
+    let one = check_in_child(&dir, false, &[("RELAX_JOBS", "1")]);
+    let many = check_in_child(&dir, false, &[("RELAX_JOBS", "8")]);
+    assert_eq!((&one.diags, one.code), (&many.diags, many.code), "one job, then eight");
+    for what in ["should have an upper camel case name", "should have a snake case name", "deprecated", "redundant", "is not FFI-safe"] {
+        assert!(many.diags.iter().filter(|d| d.contains(what)).count() >= 40, "{what}: {} diagnostics", many.diags.len());
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }

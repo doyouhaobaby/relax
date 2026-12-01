@@ -18,6 +18,18 @@
 //! computes def_key_in only for matching name-and-kind candidates (about 1.6 us per def,
 //! measured), never for a crate's whole definition list.
 //!
+//! Item verdicts: a fresh crate's item checks (the signatures, well-formedness and privacy of
+//! its definitions) rest on its interface, not on the text of its hole bodies: the same inputs as
+//! its body base. A check whose item checks of a crate said nothing -- no error, no lint, no
+//! expectation met, no trait method used, no dead-code reference -- stores the import uses they
+//! and the crate's item cells went through, under the blob's own entry; a later check with the
+//! same base publishes them instead of checking those definitions (`ItemPhase`). Checked in every
+//! check, as their text or their effect is not the interface's: what a body defines (a hole's
+//! text), what a block holds, closures, anonymous constants and opaque types, and the
+//! definitions that hold an anonymous constant (their lowering gives it its type). A crate with replayed item checks holds
+//! its import reports back as one with replayed bodies does (lint_imports::Judge): with a
+//! candidate its item checks run after all.
+//!
 //! A replayed body is still parsed and its macros expanded (check.rs): the late inputs it reads,
 //! the names its expansions write and the expansion records the early lints read come from that.
 //!
@@ -32,6 +44,9 @@ use crate::cache::{def_key_in, def_kind_code};
 use crate::program::{DefId, DefKind, Program, Sym};
 use crate::tcx::Tcx;
 use relax_types::body_facts::{BodyFacts, FactCodec, FactDecodec};
+use crate::program::ImportUses;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use relax_types::lint::par_each;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -415,22 +430,25 @@ fn decode_bodies(tables: &[Option<FactResolver>], bodies: &[Stored]) -> Vec<(Def
 struct Encode<'r, 'i, 'a> {
     extends: Option<FactResolver<'i, 'a>>,
     facts: &'r [(DefId, BodyFacts)],
+    /// The crate's item verdict, encoded after the bodies.
+    items: Option<&'r BodyFacts>,
 }
 
 /// One blob encoded: its table, and each body that has a stable encoding.
 struct Encoded<'i, 'a> {
     table: FactTable<'i, 'a>,
     bodies: Vec<(DefId, Vec<u8>)>,
+    items: Option<Vec<u8>>,
 }
 
 /// Encodes the blobs on the pool, the keys first (`WarmKeys`, in slices across all of them),
 /// then each blob's table by one thread in its bodies' order.
 fn encode_blobs<'i, 'a>(index: &'i DefIndex<'a>, blobs: &[Encode<'_, 'i, 'a>]) -> Vec<Encoded<'i, 'a>> {
-    let warm: Vec<&[(DefId, BodyFacts)]> = blobs.iter().flat_map(|b| slices(b.facts)).collect();
+    let warm: Vec<Vec<&BodyFacts>> = blobs.iter().flat_map(|b| slices(b.facts).map(|s| s.iter().map(|x| &x.1).collect()).chain(b.items.map(|f| vec![f]))).collect();
     par_each(&warm, |facts| {
         let mut keys = WarmKeys { index, memo: Memo::default(), seen: HashSet::new() };
         let mut scratch = Vec::new();
-        for (_, f) in facts.iter() {
+        for f in facts.iter() {
             scratch.clear();
             f.encode(&mut keys, &mut scratch);
         }
@@ -446,14 +464,151 @@ fn encode_blobs<'i, 'a>(index: &'i DefIndex<'a>, blobs: &[Encode<'_, 'i, 'a>]) -
             let mut bytes = Vec::new();
             if f.encode(&mut table, &mut bytes) { bodies.push((*d, bytes)); }
         }
-        Encoded { table, bodies }
+        let items = blob.items.and_then(|f| { let mut bytes = Vec::new(); f.encode(&mut table, &mut bytes).then_some(bytes) });
+        Encoded { table, bodies, items }
     })).collect();
     out.sort_by_key(|x| x.0);
     out.into_iter().map(|x| x.1).collect()
 }
 
+/// One check's item checks against its stored item verdicts (module doc).
+pub(crate) struct ItemPhase {
+    /// By crate: its stored item verdict is published instead of its replayable checks.
+    replay: Vec<bool>,
+    /// By crate: its replayable checks are recorded (to store, or in Verify mode to compare).
+    record: Vec<bool>,
+    /// By crate: a recorded check said something, or did not end.
+    dirty: Vec<AtomicBool>,
+    /// The recorded checks' own import uses, by crate.
+    uses: Mutex<Vec<(u32, ImportUses)>>,
+    /// The definitions of the fresh crates that every check checks.
+    live: HashSet<DefId>,
+}
+
+impl ItemPhase {
+    /// No stored verdicts and nothing to record: every definition checked.
+    pub(crate) fn none(prog: &Program) -> ItemPhase {
+        relax_types::body_facts::replayed_items(Vec::new());
+        ItemPhase {
+            replay: vec![false; prog.crates.len()], record: vec![false; prog.crates.len()],
+            dirty: prog.crates.iter().map(|_| AtomicBool::new(false)).collect(), uses: Mutex::new(Vec::new()), live: HashSet::new(),
+        }
+    }
+
+    /// Before the item checks: publishes the stored item verdicts that stand, and opens the item
+    /// phase for the fresh crates whose verdicts this check stores or compares.
+    pub(crate) fn begin(bodies: &mut Bodies, reuse: &crate::check_reuse::Reuse, prog: &Program) -> ItemPhase {
+        let mut p = ItemPhase::none(prog);
+        let mut publish = Vec::new();
+        for (bi, blob) in bodies.blobs.iter().enumerate() {
+            let c = blob.krate as usize;
+            match &bodies.items_stored[bi] {
+                Some(f) if !bodies.verify => {
+                    p.replay[c] = true;
+                    bodies.stats.items_replayed += 1;
+                    publish.push((crate::program::NO_DEF, f.canonical()));
+                }
+                _ => p.record[c] = bodies.write || bodies.verify,
+            }
+        }
+        // the definitions every check checks: closures, anonymous constants and opaque types,
+        // what holds an anonymous constant, and what a hole body's text defines
+        let mut holders = HashSet::new();
+        let judged = |k: u32| p.replay[k as usize] || p.record[k as usize];
+        for (i, def) in prog.defs.iter().enumerate() {
+            if !judged(def.krate) { continue; }
+            let d = DefId(i as u32);
+            let in_a_hole = reuse.digest(def.file as usize).is_none_or(|dg| dg.hole_owner(def.item) != def.item.0);
+            // (and what a block holds -- a `const _` block's impls -- its scope's `use`s named by
+            // no stable name: checked, they record them)
+            if matches!(def.kind, DefKind::Closure | DefKind::AnonConst | DefKind::OpaqueTy) || in_a_hole || block_scope(prog, def.scope) { p.live.insert(d); }
+            if def.kind == DefKind::AnonConst {
+                // (through the field or variant that holds it, to the item that is checked)
+                let mut at = def.parent;
+                while at != crate::program::NO_DEF {
+                    holders.insert(at);
+                    let held = prog.def(at);
+                    if !matches!(held.kind, DefKind::Field | DefKind::Variant | DefKind::Closure | DefKind::AnonConst | DefKind::OpaqueTy) { break; }
+                    at = held.parent;
+                }
+            }
+        }
+        p.live.extend(holders);
+        relax_types::body_facts::replayed_items(p.replay.clone());
+        relax_types::body_facts::publish(prog, publish);
+        if p.record.iter().any(|&r| r) { relax_types::body_facts::items_begin(); }
+        p
+    }
+
+    /// Whether `d`'s item checks are the stored verdict's: none run.
+    pub(crate) fn skips(&self, prog: &Program, d: DefId) -> bool {
+        self.replay[prog.def(d).krate as usize] && !self.live.contains(&d)
+    }
+
+    /// The crates whose item checks are replayed.
+    pub(crate) fn replayed(&self) -> impl Iterator<Item = u32> + '_ {
+        self.replay.iter().enumerate().filter(|(_, &r)| r).map(|(c, _)| c as u32)
+    }
+
+    /// One item check of `d` (`silent`: its result reports nothing), recorded for its crate's
+    /// verdict when this check makes one.
+    pub(crate) fn check<R>(&self, prog: &Program, d: DefId, silent: impl Fn(&R) -> bool, f: impl FnOnce() -> R) -> R {
+        let c = prog.def(d).krate;
+        if !self.record[c as usize] || self.live.contains(&d) { return f(); }
+        /// A check that unwinds (a file to load, a failure) leaves its crate's verdict unmade.
+        struct Unmade<'a>(Option<&'a AtomicBool>);
+        impl Drop for Unmade<'_> {
+            fn drop(&mut self) { if let Some(d) = self.0 { d.store(true, Ordering::Release); } }
+        }
+        let mut unmade = Unmade(Some(&self.dirty[c as usize]));
+        let (r, uses, quiet) = relax_types::body_facts::item_check(prog, d, f);
+        if quiet && silent(&r) { unmade.0 = None; }
+        if !uses.import.is_empty() || !uses.glob.is_empty() || !uses.ext.is_empty() {
+            self.uses.lock().unwrap_or_else(|e| e.into_inner()).push((c, uses));
+        }
+        r
+    }
+
+    /// After the item checks (`whole`: every one of them ran, the well-formedness checks among
+    /// them): each recorded crate whose checks said nothing keeps their import uses as its
+    /// verdict. Verify mode: each against the stored one; the differences, as internal errors.
+    pub(crate) fn end(self, bodies: &mut Bodies, prog: &Program, whole: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.record.iter().any(|&r| r) { return out; }
+        let mut by: Vec<ImportUses> = (0..prog.crates.len()).map(|_| ImportUses::default()).collect();
+        let cells = relax_types::body_facts::items_end();
+        for (c, u) in cells.into_iter().chain(self.uses.into_inner().unwrap_or_else(|e| e.into_inner())) { by[c as usize].append(u); }
+        for (bi, blob) in bodies.blobs.iter().enumerate() {
+            let c = blob.krate as usize;
+            if !self.record[c] { continue; }
+            let made = (whole && !self.dirty[c].load(Ordering::Acquire)).then(|| {
+                let mut f = BodyFacts::default();
+                f.import_uses = std::mem::take(&mut by[c]);
+                f.retain_uses(prog, |k| bodies.checked[k as usize]);
+                // (a block's own: the checks that run in every check record them, `begin`)
+                f.import_uses.import.retain(|x| !block_scope(prog, x.0));
+                f.import_uses.glob.retain(|x| !block_scope(prog, x.0));
+                f.canonical()
+            });
+            if !bodies.verify { bodies.items_found[bi] = made; continue; }
+            // (a check whose item checks did not all run compares none)
+            let Some(stored) = bodies.items_stored[bi].as_ref().filter(|_| whole) else { continue };
+            bodies.stats.items_verified += 1;
+            let why = match &made {
+                None => Some("the item checks said something".to_string()),
+                Some(f) => stored.canonical().first_difference(prog, f),
+            };
+            if let Some(why) = why {
+                bodies.stats.differ += 1;
+                out.push(format!("internal: a stored item verdict differs from the item checks: `{}`: {}", prog.syms.str(prog.crates[c].name), why));
+            }
+        }
+        out
+    }
+}
+
 /// The blob format's version: a blob of another is no blob of this check's (it is in the key).
-pub(crate) const BLOB_VERSION: u32 = 2;
+pub(crate) const BLOB_VERSION: u32 = 3;
 
 /// One fresh crate's stored body verdicts as this check read them.
 struct Blob {
@@ -469,6 +624,19 @@ struct Blob {
     entries: HashMap<u128, (usize, usize)>,
 }
 
+/// Whether module `m` is a block's: it has no definition of its own to name it by.
+fn block_scope(prog: &Program, m: u32) -> bool {
+    prog.mods.get(m as usize).is_some_and(|m| m.lexical_parent.is_some())
+}
+
+/// The key of a blob's item verdict among its entries (a body's holds its owner and text).
+fn items_key(base: u128) -> u128 {
+    let mut h = crate::sip::Sip128::new();
+    h.str("relax-check-items");
+    h.u128(base);
+    h.finish128()
+}
+
 /// What `Bodies` counted.
 #[derive(Default)]
 pub(crate) struct Stats {
@@ -481,6 +649,9 @@ pub(crate) struct Stats {
     pub(crate) differ: usize,
     /// The verdicts this check stored anew.
     pub(crate) stored: usize,
+    /// The crates whose item checks were replayed, and Verify mode's compared ones.
+    pub(crate) items_replayed: usize,
+    pub(crate) items_verified: usize,
     /// The replayed owners checked after all (lint_imports::Judge), and those whose stored
     /// verdict differed from what their check found.
     pub(crate) rechecked: usize,
@@ -508,26 +679,69 @@ pub(crate) struct Bodies {
     fresh: Vec<(DefId, BodyFacts)>,
     /// By crate: checked (a stored verdict keeps the import uses in their modules).
     checked: Vec<bool>,
+    /// By blob: its stored item verdict (replayed, or in Verify mode compared), and the one this
+    /// check found to store.
+    items_stored: Vec<Option<BodyFacts>>,
+    items_found: Vec<Option<BodyFacts>>,
+    /// The blobs by crate.
+    slot: Vec<Option<usize>>,
     pub(crate) stats: Stats,
 }
 
 impl Bodies {
-    /// Before the bodies: each fresh crate's blob, each storable owner's key among `fns`, and the
-    /// stored facts of the owners whose verdict stands (to replay: none in Verify mode).
-    pub(crate) fn open(reuse: &mut crate::check_reuse::Reuse, prog: &Program, tcx: &Tcx, fresh: &[u32], fns: &[(crate::borrowck::body::CheckedBody, bool)]) -> (Bodies, Vec<(DefId, BodyFacts)>) {
+    /// Before the item checks: each fresh crate's blob whose late inputs stand, and its stored
+    /// item verdict.
+    pub(crate) fn load(reuse: &mut crate::check_reuse::Reuse, prog: &Program, tcx: &Tcx, fresh: &[u32]) -> Bodies {
         let t0 = std::time::Instant::now();
         let mut b = Bodies {
             verify: reuse.verifying(), write: reuse.writes(), blobs: Vec::new(), owners: HashMap::new(),
             replayed: HashSet::new(), expected: HashMap::new(), fresh: Vec::new(), checked: vec![false; prog.crates.len()],
-            stats: Stats::default(),
+            items_stored: Vec::new(), items_found: Vec::new(), slot: vec![None; prog.crates.len()], stats: Stats::default(),
         };
         for &c in reuse.checked() { b.checked[c as usize] = true; }
-        let mut slot: Vec<Option<usize>> = vec![None; prog.crates.len()];
         for &c in fresh {
             let Some(key) = reuse.body_base(prog, c) else { continue };
-            slot[c as usize] = Some(b.blobs.len());
+            b.slot[c as usize] = Some(b.blobs.len());
             b.blobs.push(Blob { krate: c, key, raw: Vec::new(), table: (0, 0), entries: HashMap::new() });
         }
+        // the blobs whose late inputs stand
+        let mut late_memo: HashMap<(String, u8, String), u128> = HashMap::new();
+        let keys: Vec<u128> = b.blobs.iter().map(|x| x.key).collect();
+        for (blob, raw) in b.blobs.iter_mut().zip(reuse.body_blobs(&keys)) {
+            let Some(raw) = raw else { continue };
+            let Some(parsed) = parse_blob(&raw) else { continue };
+            // (a blob bound to another worktree: its crate's bodies are checked)
+            let Some(late) = reuse.unstow_late(parsed.tree, parsed.late) else { continue };
+            let stands = late.iter().all(|(c, kind, name, hash)| {
+                *late_memo.entry((c.clone(), *kind, name.clone())).or_insert_with(|| crate::check_reuse::late_now(c, *kind, name)) == *hash
+            });
+            if !stands { continue; }
+            blob.table = parsed.table;
+            blob.entries = parsed.entries;
+            blob.raw = raw;
+        }
+        let idents = reuse.idents().to_vec();
+        let index = DefIndex::new(prog, tcx, &idents);
+        b.items_stored = b.blobs.iter().map(|blob| {
+            let &(lo, hi) = blob.entries.get(&items_key(blob.key))?;
+            let mut table = &blob.raw[blob.table.0..blob.table.1];
+            BodyFacts::decode(&blob.raw[lo..hi], &mut FactResolver::read(&index, &mut table)?)
+        }).collect();
+        #[cfg(test)]
+        if std::env::var_os("RELAX_CHECK_REUSE_DROP_ITEM_USES").is_some() {
+            for f in b.items_stored.iter_mut().flatten() { f.import_uses = Default::default(); }
+        }
+        b.items_found = b.blobs.iter().map(|_| None).collect();
+        b.stats.open = t0.elapsed();
+        b
+    }
+
+    /// Before the bodies: each storable owner's key among `fns`, and the stored facts of the
+    /// owners whose verdict stands (to replay: none in Verify mode).
+    pub(crate) fn open_bodies(&mut self, reuse: &crate::check_reuse::Reuse, prog: &Program, tcx: &Tcx, fns: &[(crate::borrowck::body::CheckedBody, bool)]) -> Vec<(DefId, BodyFacts)> {
+        let t0 = std::time::Instant::now();
+        let b = self;
+        let slot = &b.slot;
         let idents = reuse.idents().to_vec();
         let index = DefIndex::new(prog, tcx, &idents);
         // (owner, blob, its file and that file's digest)
@@ -561,22 +775,6 @@ impl Bodies {
         for k in &keyed { *seen.entry((k.1, k.2)).or_default() += 1; }
         b.owners = keyed.into_iter().filter(|k| seen[&(k.1, k.2)] == 1).map(|(d, bi, _, key)| (d, (bi, key))).collect();
         b.stats.owners = b.owners.len();
-        // the blobs whose late inputs stand
-        let mut late_memo: HashMap<(String, u8, String), u128> = HashMap::new();
-        let keys: Vec<u128> = b.blobs.iter().map(|x| x.key).collect();
-        for (blob, raw) in b.blobs.iter_mut().zip(reuse.body_blobs(&keys)) {
-            let Some(raw) = raw else { continue };
-            let Some(parsed) = parse_blob(&raw) else { continue };
-            // (a blob bound to another worktree: its crate's bodies are checked)
-            let Some(late) = reuse.unstow_late(parsed.tree, parsed.late) else { continue };
-            let stands = late.iter().all(|(c, kind, name, hash)| {
-                *late_memo.entry((c.clone(), *kind, name.clone())).or_insert_with(|| crate::check_reuse::late_now(c, *kind, name)) == *hash
-            });
-            if !stands { continue; }
-            blob.table = parsed.table;
-            blob.entries = parsed.entries;
-            blob.raw = raw;
-        }
         // the owners whose verdicts stand: decoded with their blob's table
         let mut by_blob: Vec<Vec<(DefId, u128)>> = vec![Vec::new(); b.blobs.len()];
         for (&d, &(bi, key)) in &b.owners { if b.blobs[bi].entries.contains_key(&key) { by_blob[bi].push((d, key)); } }
@@ -599,8 +797,8 @@ impl Bodies {
             replay.push((d, facts));
         }
         b.stats.replayed = b.replayed.len();
-        b.stats.open = t0.elapsed();
-        (b, replay)
+        b.stats.open += t0.elapsed();
+        replay
     }
 
     /// The owners replayed.
@@ -703,19 +901,22 @@ impl Bodies {
         let (mut new, mut keep) = (Vec::new(), Vec::new());
         let index = DefIndex::new(prog, tcx, &idents);
         let (mut which, mut jobs) = (Vec::new(), Vec::new());
+        let found: Vec<Option<BodyFacts>> = std::mem::take(&mut self.items_found).into_iter().map(|f| f.filter(|_| !blocked)).collect();
         for (bi, blob) in self.blobs.iter().enumerate() {
-            if fresh[bi].is_empty() {
+            if fresh[bi].is_empty() && found.get(bi).is_none_or(Option::is_none) {
                 if !blob.raw.is_empty() { keep.push((blob.key, blob.raw.clone())); }
                 continue;
             }
-            // the stored table, extended, while its bodies are replayed (their facts name its
+            // (a stored item verdict replayed stays with the replayed bodies)
+            if self.items_stored.get(bi).is_some_and(Option::is_some) && found.get(bi).is_none_or(Option::is_none) { replayed[bi].push(items_key(blob.key)); }
+            // the stored table, extended, while its entries are carried (their facts name its
             // indices: carried only with it); else a new one
             let extends = if replayed[bi].is_empty() { None } else {
                 let mut t = &blob.raw[blob.table.0..blob.table.1];
                 FactResolver::read(&index, &mut t)
             };
             which.push(bi);
-            jobs.push(Encode { extends, facts: &fresh[bi] });
+            jobs.push(Encode { extends, facts: &fresh[bi], items: found.get(bi).and_then(Option::as_ref) });
         }
         let late = crate::sip::late_inputs();
         for ((&bi, job), encoded) in which.iter().zip(&jobs).zip(encode_blobs(&index, &jobs)) {
@@ -724,6 +925,7 @@ impl Bodies {
             self.stats.stored += encoded.bodies.len();
             let mut entries: Vec<(u128, &[u8])> = carried.iter().map(|key| { let (lo, hi) = blob.entries[key]; (*key, &blob.raw[lo..hi]) }).collect();
             entries.extend(encoded.bodies.iter().map(|(d, v)| (self.owners[d].1, v.as_slice())));
+            entries.extend(encoded.items.iter().map(|v| (items_key(blob.key), v.as_slice())));
             entries.sort_unstable_by_key(|e| e.0);
             entries.dedup_by_key(|e| e.0);
             new.push((blob.key, write_blob(reuse.stow_late(reuse.late_inputs_of(prog, blob.krate, &late)), &encoded.table, &entries)));
@@ -863,7 +1065,7 @@ pub(crate) fn assert_round_trip(prog: &Program, tcx: &Tcx, own_all: &[bool], fac
     // the pool's encoding, from keys nothing computed yet, writes the bytes one thread writes:
     // two blobs of the same bodies side by side
     let cold = DefIndex::new(prog, tcx, &idents);
-    let jobs = [Encode { extends: None, facts: &storable }, Encode { extends: None, facts: &storable }];
+    let jobs = [Encode { extends: None, facts: &storable, items: None }, Encode { extends: None, facts: &storable, items: None }];
     for pooled in encode_blobs(&cold, &jobs) {
         let mut pooled_table = Vec::new();
         pooled.table.write(&mut pooled_table);
@@ -874,7 +1076,7 @@ pub(crate) fn assert_round_trip(prog: &Program, tcx: &Tcx, own_all: &[bool], fac
     let mut tail = bytes.as_slice();
     let read = FactResolver::read(&cold, &mut tail).expect("body-fact table did not decode");
     assert!(tail.is_empty(), "body-fact table left trailing bytes");
-    let again = encode_blobs(&cold, &[Encode { extends: Some(read.fork()), facts: &storable }]).remove(0);
+    let again = encode_blobs(&cold, &[Encode { extends: Some(read.fork()), facts: &storable, items: None }]).remove(0);
     let mut extended = Vec::new();
     again.table.write(&mut extended);
     assert!(extended == bytes && again.bodies == encoded, "a stored table extended by its own bodies changed");

@@ -1,4 +1,5 @@
-//! What a body check leaves for the crate-wide passes, retained by owner before it is merged.
+//! What a body check leaves for the crate-wide passes, retained by owner before it is merged --
+//! and what the item checks leave, kept by crate while a check stores its item verdicts.
 
 use crate::borrowck::{event::BorrowError, field_views::{FvRecordRaw, RelaxedRecord}};
 use crate::fxhash::{FxBuild, HashMap};
@@ -20,6 +21,16 @@ static FRESH: Mutex<Vec<bool>> = Mutex::new(Vec::new());
 /// Item cells of a fresh crate first computed inside a body, by `ItemCell`: cells the owners phase
 /// did not compute before the bodies ran.
 static IN_BODY: [AtomicUsize; ITEM_CELLS] = [const { AtomicUsize::new(0) }; ITEM_CELLS];
+
+/// The item phase's window (`items_begin` .. `items_end`): the import uses of item cells are
+/// kept by the item's crate, as well as in the program's sets.
+static ITEMS: AtomicBool = AtomicBool::new(false);
+/// By crate, whether the check replays its item checks from a stored item verdict, and whether
+/// any crate does: such a crate's item cells are first computed after its item checks would have.
+static REPLAYED_ITEMS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+static ANY_REPLAYED_ITEMS: AtomicBool = AtomicBool::new(false);
+/// The item cells' import uses of the open item phase, with the item's crate.
+static ITEM_USES: Mutex<Vec<(u32, ImportUses)>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// The active owner on this thread, so nested work for the same body shares its buffer.
@@ -263,6 +274,13 @@ const ITEM_CELL_NAMES: [&str; ITEM_CELLS] = ["signatures", "declarations", "cons
 /// constants' and opaque types' (its own text: not counted).
 pub fn item_text<R>(prog: &Program, d: DefId, cell: ItemCell, f: impl FnOnce() -> R) -> R {
     if !record_import_uses() { return f(); }
+    // a crate whose item checks are replayed: the item's text is no body's here either (its
+    // stored verdict holds the uses its checks recorded, a full check's from before the bodies);
+    // an item a body defines is checked in every check, as below
+    if ANY_REPLAYED_ITEMS.load(Ordering::Acquire) && hole_owner(prog, d).is_none()
+        && REPLAYED_ITEMS.lock().unwrap_or_else(|e| e.into_inner()).get(prog.def(d).krate as usize).copied().unwrap_or(false) {
+        return outside_capture(f);
+    }
     let key = fact_owner(prog, d);
     let current = OWNER.with(|o| o.get());
     if current == Some(key) {
@@ -278,7 +296,65 @@ pub fn item_text<R>(prog: &Program, d: DefId, cell: ItemCell, f: impl FnOnce() -
         return r;
     }
     if current.is_some() { count_in_body(prog, d, cell); }
-    outside_capture(f)
+    if !ITEMS.load(Ordering::Acquire) { return outside_capture(f); }
+    // the item phase: the uses go to the program's sets, as outside it, and to the item's crate
+    // (a miss path of another item's check, or of a lint pass, keeps them from that check's own)
+    let (r, uses) = captured(prog, f);
+    if !no_uses(&uses) {
+        let _k = crate::zone_alloc::kept();
+        ITEM_USES.lock().unwrap_or_else(|e| e.into_inner()).push((prog.def(d).krate, uses));
+    }
+    match r { Ok(r) => r, Err(p) => std::panic::resume_unwind(p) }
+}
+
+fn no_uses(u: &ImportUses) -> bool { u.import.is_empty() && u.glob.is_empty() && u.ext.is_empty() }
+
+/// `f` under an import-use capture of its own, its uses added to the program's sets, on an unwind
+/// too.
+fn captured<R>(prog: &Program, f: impl FnOnce() -> R) -> (std::thread::Result<R>, ImportUses) {
+    let (r, mut uses) = capture_import_uses(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+    let _k = crate::zone_alloc::kept();
+    uses.sort_dedup();
+    prog.add_import_uses(&uses);
+    (r, uses)
+}
+
+/// The crates, by crate, whose item checks this check replays (none: an empty list), from before
+/// them to the check's end.
+pub fn replayed_items(by_crate: Vec<bool>) {
+    ANY_REPLAYED_ITEMS.store(by_crate.iter().any(|&r| r), Ordering::Release);
+    *REPLAYED_ITEMS.lock().unwrap_or_else(|e| e.into_inner()) = by_crate;
+}
+
+/// Opens the item phase.
+pub fn items_begin() {
+    ITEM_USES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    ITEMS.store(true, Ordering::Release);
+}
+
+/// Closes the item phase: the item cells' import uses it computed, with each item's crate.
+pub fn items_end() -> Vec<(u32, ImportUses)> {
+    ITEMS.store(false, Ordering::Release);
+    std::mem::take(&mut *ITEM_USES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// One definition's item check in the item phase: its result, the import uses its own lookups
+/// went through (item cells' are the phase's: `item_text`), and whether it left nothing else --
+/// no lint reported, no expectation met, no trait method used, no dead-code reference, nothing
+/// accepted in relaxed Rust. What it left goes to the same sinks as without the scope.
+pub fn item_check<R>(prog: &Program, d: DefId, f: impl FnOnce() -> R) -> (R, ImportUses, bool) {
+    // (the definition owns its scope: its own item cells' uses are its check's)
+    let restore = (OWNER.with(|o| o.replace(Some(d))), BUFFER.with(|b| std::mem::take(&mut *b.borrow_mut())));
+    let (r, uses) = captured(prog, f);
+    OWNER.with(|o| o.set(restore.0));
+    let facts = BUFFER.with(|b| std::mem::replace(&mut *b.borrow_mut(), restore.1));
+    let silent = facts.reported.is_empty() && facts.fulfilled.is_empty() && facts.refs.is_empty() && facts.method_traits.is_empty()
+        && no_uses(&facts.import_uses) && facts.fv_only.is_empty() && facts.fv_records.is_empty() && facts.relaxed_records.is_empty();
+    if !silent {
+        let _k = crate::zone_alloc::kept();
+        publish(prog, vec![(d, facts)]);
+    }
+    match r { Ok(r) => (r, uses, silent), Err(p) => std::panic::resume_unwind(p) }
 }
 
 /// Counts a fresh crate's item cell computed inside a body. (An alias type is a lowering per
@@ -286,7 +362,8 @@ pub fn item_text<R>(prog: &Program, d: DefId, cell: ItemCell, f: impl FnOnce() -
 /// alias of a fresh crate, wfcheck.rs check_type_alias. A body's lowering reads it again, its uses
 /// outside the body's capture as the first one's.)
 fn count_in_body(prog: &Program, d: DefId, cell: ItemCell) {
-    if matches!(cell, ItemCell::AliasTy) { return; }
+    // (the item phase's own scopes are no body's)
+    if matches!(cell, ItemCell::AliasTy) || ITEMS.load(Ordering::Acquire) { return; }
     if FRESH.lock().unwrap_or_else(|e| e.into_inner()).get(prog.def(d).krate as usize).copied().unwrap_or(false) {
         IN_BODY[cell as usize].fetch_add(1, Ordering::Relaxed);
     }
@@ -406,6 +483,10 @@ pub fn publish(prog: &Program, facts: Vec<(DefId, BodyFacts)>) {
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
     reset(&ACTIVE, AtomicBool::new(false));
+    reset(&ITEMS, AtomicBool::new(false));
+    reset(&REPLAYED_ITEMS, Mutex::new(Vec::new()));
+    reset(&ANY_REPLAYED_ITEMS, AtomicBool::new(false));
+    reset(&ITEM_USES, Mutex::new(Vec::new()));
     reset(&FACTS, Mutex::new(HashMap::default()));
     reset(&ESCAPED, AtomicUsize::new(0));
     reset(&FRESH, Mutex::new(Vec::new()));

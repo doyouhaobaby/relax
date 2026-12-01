@@ -338,9 +338,10 @@ fn iface_files(prog: &Program, of: &[bool], skipped: &[(u32, String, u128)], pla
         .filter(|f| prog.file_crate.get(*f).is_some_and(|&c| of.get(c as usize).copied().unwrap_or(false)))
         .collect();
     let digests = crate::cache::file_digests_of(prog, &want);
-    for f in want {
+    // (a file that names `caller` is scanned whole: on the pool)
+    let extras = relax_types::lint::par_each(&want, |&f| prog.file_crate.get(f).map_or(0, |&c| crate::cache::check_extra(&prog.files[f], places[c as usize])));
+    for (f, extra) in want.into_iter().zip(extras) {
         let (Some(&c), Some(path), Some(Some(d))) = (prog.file_crate.get(f), prog.file_paths.get(f), digests.get(f)) else { continue };
-        let extra = crate::cache::check_extra(&prog.files[f], places[c as usize]);
         let iface = if extra == 0 { d.iface } else {
             let mut h = Sip128::new();
             h.str("check-file");

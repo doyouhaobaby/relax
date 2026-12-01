@@ -14,12 +14,26 @@ use crate::typeck::{Body, Res};
 /// Runs the passes over the definitions of the crates marked in `own`.
 pub fn check_items(prog: &Program, tcx: &Tcx, own: &[bool]) {
     if !lint::enabled() { return; }
-    crate::lint_early::check_items(prog, tcx, own);
+    let defs: Vec<DefId> = (0..prog.defs.len() as u32).map(DefId).filter(|&d| own.get(prog.def(d).krate as usize).copied().unwrap_or(false)).collect();
+    let defs = &defs;
+    // the passes side by side on the pool (each splits its own work there): each reports lints
+    // only, and the check's sort orders them by place and text (check_order.rs), never by the
+    // order they came in
+    let early = || crate::lint_early::check_items(prog, tcx, own, defs);
+    let style = || {
+        let named: Vec<DefId> = defs.iter().copied().filter(|&d| !lint::generated(prog, d)).collect();
+        lint::par_each(&named, |&d| nonstandard_style_item(prog, d));
+    };
+    let mut passes: Vec<(&'static str, &(dyn Fn() + Sync))> = vec![("lint_early", &early), ("nonstandard_style", &style)];
+    let late = crate::lint_late::item_passes(prog, tcx, own);
+    passes.extend(late.iter().map(|(name, pass)| (*name, &**pass)));
     let mut pt = crate::lint_dead::PartTimes::new("lint_pass::check_items");
-    crate::lint_late::check_items(prog, tcx, own, &mut pt);
-    let defs: Vec<DefId> = (0..prog.defs.len() as u32).map(DefId).filter(|&d| own.get(prog.def(d).krate as usize).copied().unwrap_or(false) && !lint::generated(prog, d)).collect();
-    lint::par_each(&defs, |&d| nonstandard_style_item(prog, d));
-    pt.mark("nonstandard_style");
+    for t in lint::par_each(&passes, |(name, pass)| {
+        let mut pt = crate::lint_dead::PartTimes::new("lint_pass::check_items");
+        pass();
+        pt.mark(name);
+        pt
+    }) { pt.add(t); }
     pt.report(own.iter().filter(|&&o| o).count());
 }
 

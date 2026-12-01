@@ -1683,25 +1683,22 @@ fn known_panics(prog: &Program, tcx: &Tcx, body: &Body, block: Option<BlockId>, 
 pub const TEXT_DIRECTION_CODEPOINT_IN_COMMENT: Lint = lint::lint("text_direction_codepoint_in_comment");
 pub const TEXT_DIRECTION_CODEPOINT_IN_LITERAL: Lint = lint::lint("text_direction_codepoint_in_literal");
 
-/// Item-level passes over the definitions of the checked crates marked in `own`.
-pub(crate) fn check_items(prog: &Program, tcx: &Tcx, own: &[bool], pt: &mut crate::lint_dead::PartTimes) {
-    if !lint::enabled() { return; }
-    text_direction(prog, own);
-    pt.mark("lint_late text_direction");
-    improper_ctypes(prog, tcx, own);
-    pt.mark("lint_late improper_ctypes");
-    crate::lint_nonlocal::check(prog, tcx, own);
-    pt.mark("lint_late lint_nonlocal");
-    crate::lint_late2::check_items(prog, own);
-    pt.mark("lint_late lint_late2::check_items");
-    crate::lint_late2::check_eq_impls(prog, tcx, own);
-    pt.mark("lint_late check_eq_impls");
-    crate::lint_late2::check_use_deprecations(prog, tcx, own);
-    pt.mark("lint_late check_use_deprecations");
-    crate::lint_late2::check_signature_deprecations(prog, tcx, own);
-    pt.mark("lint_late check_signature_deprecations");
-    crate::lint_late2::check_refining_impls(prog, tcx, own);
-    pt.mark("lint_late check_refining_impls");
+/// One item-level pass, with its name (RELAX_CHECK_TIMES).
+pub(crate) type ItemPass<'a> = (&'static str, Box<dyn Fn() + Sync + 'a>);
+
+/// Item-level passes over the definitions of the checked crates marked in `own`, each on its own
+/// (lint_pass.rs runs them side by side).
+pub(crate) fn item_passes<'a>(prog: &'a Program, tcx: &'a Tcx, own: &'a [bool]) -> Vec<ItemPass<'a>> {
+    vec![
+        ("lint_late text_direction", Box::new(move || text_direction(prog, own))),
+        ("lint_late improper_ctypes", Box::new(move || improper_ctypes(prog, tcx, own))),
+        ("lint_late lint_nonlocal", Box::new(move || crate::lint_nonlocal::check(prog, tcx, own))),
+        ("lint_late lint_late2::check_items", Box::new(move || crate::lint_late2::check_items(prog, own))),
+        ("lint_late check_eq_impls", Box::new(move || crate::lint_late2::check_eq_impls(prog, tcx, own))),
+        ("lint_late check_use_deprecations", Box::new(move || crate::lint_late2::check_use_deprecations(prog, tcx, own))),
+        ("lint_late check_signature_deprecations", Box::new(move || crate::lint_late2::check_signature_deprecations(prog, tcx, own))),
+        ("lint_late check_refining_impls", Box::new(move || crate::lint_late2::check_refining_impls(prog, tcx, own))),
+    ]
 }
 
 /// rustc_ast::util::unicode TEXT_FLOW_CONTROL_CHARS.

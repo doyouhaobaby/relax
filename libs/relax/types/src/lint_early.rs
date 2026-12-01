@@ -43,21 +43,26 @@ pub const SINGLE_USE_LIFETIMES: Lint = lint::lint("single_use_lifetimes");
 pub const UNUSED_VISIBILITIES: Lint = lint::lint("unused_visibilities");
 
 /// Item-level passes over the definitions of the checked crates marked in `own`.
-pub fn check_items(prog: &Program, tcx: &Tcx, own: &[bool]) {
+pub(crate) fn check_items(prog: &Program, tcx: &Tcx, own: &[bool], defs: &[DefId]) {
     if !lint::enabled() { return; }
+    // the definitions on the pool (each one's lints are its own), the crates' module and token
+    // passes beside them
+    let items = || { lint::par_each(defs, |&d| check_item(prog, tcx, d)); };
+    let modules = || {
+        for (k, o) in own.iter().enumerate() {
+            if *o { special_module_name(prog, k as u32); }
+        }
+        check_module_items(prog, own);
+    };
+    let tokens = || token_lints(prog, own);
+    let passes: [(&'static str, &(dyn Fn() + Sync)); 3] = [("items", &items), ("modules", &modules), ("token_lints", &tokens)];
     let mut pt = crate::lint_dead::PartTimes::new("lint_early::check_items");
-    // the definitions on the pool (each one's lints are its own)
-    let defs: Vec<DefId> = (0..prog.defs.len() as u32).map(DefId).filter(|&d| own.get(prog.def(d).krate as usize).copied().unwrap_or(false)).collect();
-    lint::par_each(&defs, |&d| check_item(prog, tcx, d));
-    pt.mark("items");
-    for (k, o) in own.iter().enumerate() {
-        if *o { special_module_name(prog, k as u32); }
-    }
-    pt.mark("special_module_name");
-    check_module_items(prog, own);
-    pt.mark("check_module_items");
-    token_lints(prog, own);
-    pt.mark("token_lints");
+    for t in lint::par_each(&passes, |(name, pass)| {
+        let mut pt = crate::lint_dead::PartTimes::new("lint_early::check_items");
+        pass();
+        pt.mark(name);
+        pt
+    }) { pt.add(t); }
     pt.report(own.iter().filter(|&&o| o).count());
 }
 
