@@ -1389,6 +1389,7 @@ pub struct RunStore {
     pub path: PathBuf,
     file: std::fs::File,
     cap: u32,
+    images: std::sync::Arc<RunImages>,
     /// the epoch its commits are made in (this process's)
     epoch: u64,
     state: relax_session::sync::Mutex<RunState>,
@@ -1408,15 +1409,72 @@ struct RunState {
     /// payloads being written (their index slots are reserved)
     in_flight: usize,
     /// the written payloads' mappings, by key
-    mapped: std::collections::HashMap<u128, &'static [u8]>,
-    /// what keeps them mapped: as long as this store lives
-    views: Vec<crate::pack::Bytes>,
+    mapped: std::collections::HashMap<u128, std::sync::Arc<RunImage>>,
+}
+
+// All the rollover stores of one sink share these buckets. The bucket lock
+// serializes only competing parses of the same input and encoded length.
+// The first publication streams straight to disk as before.
+#[derive(Default)]
+pub(crate) struct RunImages {
+    by_input: relax_session::sync::Mutex<std::collections::HashMap<(u128, usize), ImageBucket>>,
+}
+type ImageBucket = std::sync::Arc<relax_session::sync::Mutex<Vec<std::sync::Weak<RunImage>>>>;
+
+struct RunImage {
+    store: std::sync::Arc<str>,
+    key: u128,
+    kind: u32,
+    bytes: &'static [u8],
+    _view: Option<crate::pack::Bytes>,
+}
+
+// Compare the writer's chunks with the mapped image, without assembling it.
+// A different cfg or expansion can produce different bytes for the same text.
+struct CompareImage<'a> {
+    rest: &'a [u8],
+    equal: bool,
+}
+impl Write for CompareImage<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.equal {
+            if let Some(rest) = self.rest.strip_prefix(b) { self.rest = rest; }
+            else { self.equal = false; }
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+fn run_key(base: u128, len: usize, sum: u64) -> u128 {
+    let mut h = crate::sip::Sip128::new();
+    h.u128(base);
+    h.u64(len as u64);
+    h.u64(sum);
+    h.finish128()
+}
+
+/// Look up the content-specific key of an image from an earlier process.
+pub(crate) fn encoded_run_key(base: u128, len: usize, write: &dyn Fn(&mut dyn Write) -> std::io::Result<()>) -> std::io::Result<u128> {
+    let mut sink = std::io::sink();
+    let mut out = PayloadWriter { out: &mut sink, sum: Sum64::new() };
+    write(&mut out)?;
+    if out.sum.len != len as u64 { return Err(std::io::Error::other("run store image length")); }
+    Ok(run_key(base, len, out.sum.finish()))
+}
+
+pub(crate) fn same_image(bytes: &[u8], write: &dyn Fn(&mut dyn Write) -> std::io::Result<()>) -> std::io::Result<bool> {
+    let mut cmp = CompareImage { rest: bytes, equal: true };
+    write(&mut cmp)?;
+    Ok(cmp.equal && cmp.rest.is_empty())
 }
 
 /// RunStore::append's outcome
 pub enum Appended {
     /// the entry's key and its payload, mapped
     Done(u128, &'static [u8]),
+    /// An identical encoded image already in this sink (possibly a full, earlier store).
+    Existing(std::sync::Arc<str>, u128, &'static [u8]),
     /// the index is full: use another run store
     Full,
     Failed(std::io::Error),
@@ -1425,16 +1483,22 @@ pub enum Appended {
 impl RunStore {
     /// A new run store `<prefix>-<16 random hex>.rcs` in `dir` with room for `cap` entries.
     pub fn create(dir: &Path, prefix: &str, cap: u32) -> std::io::Result<RunStore> {
+        Self::with_images(dir, prefix, cap, Default::default())
+    }
+
+    /// Rollover stores from a single FrontSink. The sink keeps every owner
+    /// alive until references can no longer be published.
+    pub(crate) fn with_images(dir: &Path, prefix: &str, cap: u32, images: std::sync::Arc<RunImages>) -> std::io::Result<Self> {
         let name = format!("{}-{:016x}.rcs", prefix, crate::pack::nonce());
         let path = dir.join(&name);
-        let r = Self::create_at(dir, name, path.clone(), cap);
+        let r = Self::create_at(dir, name, path.clone(), cap, images);
         if let Err(e) = &r {
             write_failed(&path, e);
         }
         r
     }
 
-    fn create_at(dir: &Path, name: String, path: PathBuf, cap: u32) -> std::io::Result<RunStore> {
+    fn create_at(dir: &Path, name: String, path: PathBuf, cap: u32, images: std::sync::Arc<RunImages>) -> std::io::Result<RunStore> {
         hold_build(dir);
         let mut o = std::fs::OpenOptions::new();
         o.read(true).write(true).create_new(true);
@@ -1448,9 +1512,12 @@ impl RunStore {
         let start = h.data_start();
         let epoch = epoch(dir);
         h.slots = [Slot { n: 0, end: start, sum: sum64(&[]), tail: start, epoch, epoch_from: start }; 2];
-        write_at(&file, &h.bytes(), 0)?;
+        if let Err(e) = write_at(&file, &h.bytes(), 0) {
+            if still_at(&file, &path) { let _ = std::fs::remove_file(&path); }
+            return Err(e);
+        }
         mark_live(&path, &path, false);
-        Ok(RunStore { name: name.into(), path, file, cap, epoch,
+        Ok(RunStore { name: name.into(), path, file, cap, epoch, images,
             state: relax_session::sync::Mutex::new(RunState { end: start, written: start, ..Default::default() }),
             commit: relax_session::sync::Mutex::new(()) })
     }
@@ -1459,6 +1526,26 @@ impl RunStore {
     /// the payload's length and checksum (equal payloads, equal keys). Threads append in
     /// parallel: only the range reservation and the index push take the lock.
     pub fn append(&self, key: u128, kind: u32, len: usize, write: &dyn Fn(&mut dyn Write) -> std::io::Result<()>) -> Appended {
+        if u32::try_from(len).is_err() { return Appended::Failed(std::io::Error::other("run store image exceeds u32")); }
+        let bucket = self.images.by_input.lock().unwrap_or_else(|e| e.into_inner())
+            .entry((key, len)).or_insert_with(|| std::sync::Arc::new(relax_session::sync::Mutex::new(Vec::with_capacity(1)))).clone();
+        let mut variants = bucket.lock().unwrap_or_else(|e| e.into_inner());
+        if !variants.is_empty() {
+            // Large, stable source files can have many byte-distinct parses.
+            // Stream the bytes once, independent of how many variants exist.
+            let encoded = match encoded_run_key(key, len, write) {
+                Ok(key) => key,
+                Err(e) => return Appended::Failed(e),
+            };
+            if let Some(existing) = variants.iter().filter_map(std::sync::Weak::upgrade).find(|image| image.key == encoded) {
+                if existing.kind != kind { return Appended::Failed(std::io::Error::other("run image key has another kind")); }
+                match same_image(existing.bytes, write) {
+                    Ok(true) => return Appended::Existing(existing.store.clone(), encoded, existing.bytes),
+                    Ok(false) => return Appended::Failed(std::io::Error::other("run image key collision")),
+                    Err(e) => return Appended::Failed(e),
+                }
+            }
+        }
         let off = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if s.index.len() + s.in_flight >= self.cap as usize { return Appended::Full; }
@@ -1469,7 +1556,7 @@ impl RunStore {
         };
         let r = (|| -> std::io::Result<(u64, Option<crate::pack::Bytes>, &'static [u8])> {
             let s = crate::load_profile::span(profiling(), "run-store-write", "");
-            let mut out = PosWriter { file: &self.file, off, buf: Vec::with_capacity(64 * 1024), sum: Sum64::new() };
+            let mut out = PosWriter { file: &self.file, off, len, buf: Vec::with_capacity(64 * 1024), sum: Sum64::new() };
             write(&mut out)?;
             out.flush()?;
             drop(s);
@@ -1485,15 +1572,15 @@ impl RunStore {
         s.in_flight -= 1;
         match r {
             Ok((sum, view, bytes)) => {
-                s.views.extend(view);
-                let mut h = crate::sip::Sip128::new();
-                h.u128(key);
-                h.u64(len as u64);
-                h.u64(sum);
-                let key = h.finish128();
+                let key = run_key(key, len, sum);
+                // A content key collision across different inputs must never
+                // replace the mapping backing a previously returned slice.
+                if s.mapped.contains_key(&key) { return Appended::Failed(std::io::Error::other("run image key collision")); }
                 s.index.push(Ix { key, off, len: len as u32, kind, sum });
                 s.written = s.written.max(off + len as u64);
-                s.mapped.entry(key).or_insert(bytes);
+                let image = std::sync::Arc::new(RunImage { store: self.name.clone(), key, kind, bytes, _view: view });
+                variants.push(std::sync::Arc::downgrade(&image));
+                s.mapped.insert(key, image);
                 Appended::Done(key, bytes)
             }
             // the reserved range stays a hole: no index entry names it
@@ -1569,27 +1656,90 @@ impl RunStore {
 
     /// A payload this process appended, by key: its mapping.
     pub fn mapped(&self, key: u128) -> Option<&'static [u8]> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).mapped.get(&key).copied()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).mapped.get(&key).map(|image| image.bytes)
     }
 
-    /// Whether an index slot is still free.
-    pub fn full(&self) -> bool {
-        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.index.len() + s.in_flight >= self.cap as usize
+}
+
+impl Drop for RunStore {
+    fn drop(&mut self) {
+        // Exclusive by ownership. Unlinking the name leaves existing views
+        // valid. A store with a published reference must keep its name.
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        if state.committed == 0 && still_at(&self.file, &self.path) {
+            state.mapped.clear();
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
+}
+
+/// Reclaim a retired front run's uncommitted suffix. A live build holds its
+/// lock shared even between commits. Older readers map whole files and release
+/// the header lock immediately, so replace the inode instead of shortening a
+/// mapping. Returns logical bytes reclaimed, or zero when busy or invalid.
+pub fn trim_uncommitted_tail(path: &Path) -> u64 {
+    fn trim(path: &Path) -> Option<u64> {
+        let name = path.file_name()?.to_str()?;
+        if !name.starts_with("front_run-") || !name.ends_with(".rcs") || !name_ours(name)
+            || !std::fs::symlink_metadata(path).ok()?.is_file() { return None; }
+        let dir = path.parent()?;
+        let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path).ok()?;
+        let mut hb = [0; HEADER];
+        read_at(&f, &mut hb, 0).ok()?;
+        let build = u64_at(&hb, BUILD_AT);
+        if build == 0 { return None; }
+        let lock_path = live_lock(dir, build);
+        let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).ok()?;
+        lock.try_lock().ok()?;
+        if !still_at(&lock, &lock_path) { return None; }
+        f.try_lock().ok()?;
+        if !still_at(&f, path) { return None; }
+        read_at(&f, &mut hb, 0).ok()?;
+        let h = Header::parse(&hb)?;
+        if u64_at(&hb, BUILD_AT) != build { return None; }
+        let len = f.metadata().ok()?.len();
+        let active = h.slots[h.active as usize];
+        if active.n == 0 && h.slots.iter().all(|s| s.n == 0 && s.end == h.data_start() && s.sum == sum64(&[])) {
+            std::fs::remove_file(path).ok()?;
+            return Some(len);
+        }
+        if active.n == 0 || active.end >= len || h.slots.iter().any(|s| s.end > active.end || s.n > h.cap as u64) {
+            return None;
+        }
+        slot_index(&mut f, &h, h.active, len)?;
+        // Copy both index slots and the committed payloads. Leave unused index
+        // capacity sparse, as the original writer does.
+        crate::pack::write_atomic_with(dir, name, |out| {
+            out.write_all(&hb)?;
+            for (at, count) in [(h.slot_off(0), h.slots[0].n * INDEX_ENTRY as u64),
+                (h.slot_off(1), h.slots[1].n * INDEX_ENTRY as u64),
+                (h.data_start(), active.end - h.data_start())] {
+                f.seek(SeekFrom::Start(at))?;
+                out.seek(SeekFrom::Start(at))?;
+                if std::io::copy(&mut (&mut f).take(count), out)? != count {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            out.set_len(active.end)?;
+            out.sync_all()
+        }).ok()?;
+        Some(len - active.end)
+    }
+    trim(path).unwrap_or(0)
 }
 
 /// Buffers small writes; large slices go to the file directly (positioned, no seek).
 struct PosWriter<'a> {
     file: &'a std::fs::File,
     off: u64,
+    len: usize,
     buf: Vec<u8>,
     sum: Sum64,
 }
 impl Write for PosWriter<'_> {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        if self.sum.len + b.len() as u64 > u32::MAX as u64 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "store payload exceeds u32"));
+        if b.len() as u64 > self.len as u64 - self.sum.len {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "run store payload exceeds its reservation"));
         }
         self.sum.update(b);
         if self.buf.len() + b.len() <= self.buf.capacity() {
@@ -2039,6 +2189,16 @@ mod tests {
             _ => panic!("append"),
         };
         let a = put(b"first payload");
+        let after_first = run.file.metadata().unwrap().len();
+        let Appended::Existing(name, key, bytes) = run.append(1, 6, 13, &|out| {
+            out.write_all(b"first ")?;
+            out.write_all(b"payload")
+        }) else { panic!("unchanged image must be reused"); };
+        assert_eq!((name.as_ref(), key), (run.name.as_ref(), a));
+        assert_eq!(bytes.as_ptr(), run.mapped(a).unwrap().as_ptr());
+        assert!(matches!(run.append(1, 7, 13, &|out| out.write_all(bytes)), Appended::Failed(_)),
+            "an ambiguous kind cannot replace a live image");
+        assert_eq!((run.written(), run.file.metadata().unwrap().len()), (1, after_first));
         let b = put(b"second");
         assert_ne!(a, b, "the payload is part of the key");
         assert!(matches!(run.append(1, 6, 3, &|out| out.write_all(b"one")), Appended::Full));
@@ -2052,6 +2212,65 @@ mod tests {
         run.commit().unwrap();
         assert_eq!(Store::open(&run.path).unwrap().generation, st.generation);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn retired_run_tail_preserves_the_committed_snapshot() {
+        let d = tmpdir("trim-run");
+        let images = Default::default();
+        let run = RunStore::with_images(&d, "front_run", 2, std::sync::Arc::clone(&images)).unwrap();
+        let write = |out: &mut dyn Write| out.write_all(b"image A");
+        let Appended::Done(key, first) = run.append(7, 6, 7, &write) else { panic!("append") };
+        run.commit().unwrap();
+        let end = run.file.metadata().unwrap().len();
+        assert!(matches!(run.append(7, 6, 7, &|out| out.write_all(b"image B")), Appended::Done(..)),
+            "a different parse of the same text has its own bytes");
+        let len = run.file.metadata().unwrap().len();
+        assert!(len > end);
+        let empty = RunStore::with_images(&d, "front_run", 2, images).unwrap();
+        let Appended::Existing(name, k, reused) = empty.append(7, 6, 7, &write) else { panic!("rollover reuse") };
+        assert_eq!((name.as_ref(), k, reused.as_ptr()), (run.name.as_ref(), key, first.as_ptr()));
+        assert_eq!(empty.written(), 0);
+        let empty_path = empty.path.clone();
+        let orphan = d.join("front_run-0000000000000001.rcs");
+        assert!(matches!(empty.append(9, 6, 7, &write), Appended::Done(..)));
+        std::fs::copy(&empty_path, &orphan).unwrap();
+        drop(empty);
+        assert!(!empty_path.exists(), "an unpublished run is unlinked at retirement");
+        assert_eq!(trim_uncommitted_tail(&run.path), 0, "writer holds the build lock");
+        let retired = d.join("front_run-0000000000000002.rcs");
+        std::fs::copy(&run.path, &retired).unwrap();
+        // Both crash snapshots belong to a build other than this live test.
+        let old = this_build() ^ 1;
+        set_build_for_test(&orphan, old);
+        set_build_for_test(&retired, old);
+        let guard_path = live_lock(&d, old);
+        let guard = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(guard_path).unwrap();
+        guard.lock_shared().unwrap();
+        assert_eq!(trim_uncommitted_tail(&retired), 0, "another live build");
+        drop(guard);
+        let orphan_len = orphan.metadata().unwrap().len();
+        assert_eq!(trim_uncommitted_tail(&orphan), orphan_len);
+        assert!(!orphan.exists(), "a crashed writer published no entries");
+        let writer = std::fs::OpenOptions::new().read(true).write(true).open(&retired).unwrap();
+        writer.lock().unwrap();
+        assert_eq!(trim_uncommitted_tail(&retired), 0, "locked store header");
+        drop(writer);
+        let reader = Store::open(&retired).unwrap();
+        #[cfg(unix)]
+        assert_eq!(trim_uncommitted_tail(&retired), len - end);
+        assert_eq!(reader.get_checked(key).unwrap().1, b"image A");
+        drop(reader);
+        // Windows cannot replace a file while a reader has mapped it.
+        #[cfg(not(unix))]
+        assert_eq!(trim_uncommitted_tail(&retired), len - end);
+        assert_eq!(retired.metadata().unwrap().len(), end);
+        let reopened = Store::open(&retired).unwrap();
+        assert_eq!(reopened.index.len(), 1);
+        assert_eq!(reopened.get_checked(key).unwrap().1, b"image A");
+        assert_eq!(trim_uncommitted_tail(&retired), 0);
+        drop((reopened, run));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

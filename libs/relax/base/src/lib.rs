@@ -55,6 +55,7 @@ pub use relax_lex::packed;
 pub mod ast;
 pub mod toml;
 pub mod inflate;
+pub mod lz4;
 pub mod git;
 pub mod gitstore;
 pub mod vfs;

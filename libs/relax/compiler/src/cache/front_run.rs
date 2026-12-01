@@ -57,6 +57,7 @@ pub fn commit_runs() -> Result<(), String> {
 pub struct FrontSink {
     dir: PathBuf,
     cur: Mutex<Option<Arc<RunStore>>>,
+    images: Arc<crate::store::RunImages>,
     /// a write failed (disk full, ...): later files stay on the heap
     off: std::sync::atomic::AtomicBool,
 }
@@ -66,7 +67,7 @@ impl FrontSink {
     pub fn for_dir(dir: &Path) -> Arc<FrontSink> {
         let mut g = SINKS.lock().unwrap_or_else(|e| e.into_inner());
         g.get_or_insert_with(HashMap::new).entry(dir.to_path_buf())
-            .or_insert_with(|| Arc::new(FrontSink { dir: dir.to_path_buf(), cur: Mutex::new(None), off: Default::default() })).clone()
+            .or_insert_with(|| Arc::new(FrontSink { dir: dir.to_path_buf(), cur: Mutex::new(None), images: Default::default(), off: Default::default() })).clone()
     }
 
     fn fail(&self, e: impl std::fmt::Display) {
@@ -75,18 +76,38 @@ impl FrontSink {
         }
     }
 
+    /// A reparse can produce an image that this process opened from disk.
+    /// Check only opened stores in this cache directory, and only when about
+    /// to publish a parse. An ordinary warm reference read does no extra work.
+    fn reuse_open(&self, base: u128, image: &crate::image::Writer<'_>) -> Option<(ImageLoc, &'static [u8])> {
+        let stores: Vec<_> = OPEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.0.iter()
+            .filter(|(p, _)| p.parent() == Some(&self.dir)).map(|(_, st)| st.clone()).collect();
+        if stores.is_empty() { return None; }
+        let key = crate::store::encoded_run_key(base, image.len(), &|out| image.write_to(out)).ok()?;
+        for st in stores {
+            let Some((KIND_FRONT, bytes)) = st.get(key) else { continue };
+            if bytes.len() != image.len() || !crate::store::same_image(bytes, &|out| image.write_to(out)).ok()?
+                || crate::store::header_generation(&st.path) != Some(st.generation) { continue; }
+            let loc = ImageLoc { store: st.path.file_name()?.to_str()?.into(), key };
+            // resolve verifies the checksum and returns a pinned mapping.
+            return resolve(&self.dir, &encode_ref(&loc), true);
+        }
+        None
+    }
+
     /// Appends one image under `key` and maps it.
     fn write(&self, key: u128, w: &crate::image::Writer<'_>) -> Option<(ImageLoc, &'static [u8])> {
         if self.off.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+        if let Some(prior) = self.reuse_open(key, w) { return Some(prior); }
         let len = w.len();
         loop {
             let run = {
                 let mut cur = self.cur.lock().unwrap_or_else(|e| e.into_inner());
                 match cur.as_ref() {
-                    Some(r) if !r.full() => r.clone(),
+                    Some(r) => r.clone(),
                     _ => {
                         let made = pack::ensure_private_dir(&self.dir).map_err(std::io::Error::other)
-                            .and_then(|_| RunStore::create(&self.dir, RUN_PREFIX, RUN_CAP));
+                            .and_then(|_| RunStore::with_images(&self.dir, RUN_PREFIX, RUN_CAP, self.images.clone()));
                         match made {
                             Ok(r) => {
                                 let r = Arc::new(r);
@@ -104,6 +125,7 @@ impl FrontSink {
                     crate::front::RECORDED_BYTES.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
                     return Some((ImageLoc { store: run.name.clone(), key }, bytes));
                 }
+                Appended::Existing(store, key, bytes) => return Some((ImageLoc { store, key }, bytes)),
                 Appended::Full => {
                     let mut cur = self.cur.lock().unwrap_or_else(|e| e.into_inner());
                     if cur.as_ref().is_some_and(|c| Arc::ptr_eq(c, &run)) { *cur = None; }
@@ -116,7 +138,9 @@ impl FrontSink {
 
 impl ImageSink for FrontSink {
     fn file(&self, path: &str, pf: &mut ParsedFile) -> Option<usize> {
-        if pf.src.is_mapped() { return None; }
+        // Crate and collected records describe the boot. Edited parses live
+        // with their ParsedFile and can be freed when that version retires.
+        if pf.src.is_mapped() || !crate::run::front_recordable() { return None; }
         let key = Cache::front_key(path, pf.source_hash(path));
         let p = crate::store::profiling();
         let s = crate::load_profile::span(p, "front-image-encode", path);
@@ -136,6 +160,7 @@ impl ImageSink for FrontSink {
     }
 
     fn part(&self, pf: &ParsedFile, fp: &mut FilePart, ast: &mut crate::ast::Ast) -> usize {
+        if !crate::run::front_recordable() { return 0; }
         // the path the file was published (and its image keyed) under
         let Some((path, hash)) = pf.source_hash.get().cloned() else { return 0 };
         let Some(w) = crate::front::part_image(pf, fp, ast) else { return 0 };
@@ -172,7 +197,7 @@ pub(super) fn resolve(dir: &Path, b: &[u8], check: bool) -> Option<(ImageLoc, &'
     let (name, key) = decode_ref(b)?;
     if !crate::store::name_ours(name) { return None; }
     // an image this process wrote: its own mapping (not a second one of the same pages)
-    let own = RUNS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|r| &*r.name == name).and_then(|r| r.mapped(key));
+    let own = RUNS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|r| &*r.name == name && r.path.parent() == Some(dir)).and_then(|r| r.mapped(key));
     if let Some(img) = own {
         return Some((ImageLoc { store: name.into(), key }, img));
     }
@@ -226,6 +251,41 @@ mod tests {
     use super::*;
     use crate::store::{Ix, Store};
     use std::io::{Seek, Write};
+
+    #[test]
+    fn unchanged_images_reuse_the_open_store_and_concurrent_publication() {
+        isolated_test!(unchanged_images_reuse_the_open_store_and_concurrent_publication);
+        let dir = std::env::temp_dir().join(format!("relax-front-reuse-{}-{}", std::process::id(), crate::pack::nonce()));
+        crate::pack::ensure_private_dir(&dir).unwrap();
+        let image = |data: &[u8]| {
+            let mut w = crate::image::Writer::default();
+            w.add_bytes(1, data.to_vec());
+            w
+        };
+        let w = image(b"original");
+        let run = RunStore::create(&dir, RUN_PREFIX, 2).unwrap();
+        let Appended::Done(key, _) = run.append(7, KIND_FRONT, w.len(), &|out| w.write_to(out)) else { panic!("append") };
+        run.commit().unwrap();
+        let loc = ImageLoc { store: run.name.clone(), key };
+        drop(run);
+        let (_, prior) = resolve(&dir, &encode_ref(&loc), true).unwrap();
+        let sink = FrontSink::for_dir(&dir);
+        let (found, bytes) = sink.write(7, &w).unwrap();
+        assert_eq!((found.store, found.key, bytes.as_ptr()), (loc.store, key, prior.as_ptr()));
+        assert!(sink.cur.lock().unwrap().is_none(), "an opened-store hit created no file");
+
+        // Same base and length, different parse. Two worker threads publish it.
+        let w = image(b"modified");
+        let (a, b) = std::thread::scope(|s| {
+            let t = s.spawn(|| sink.write(7, &w).unwrap());
+            let b = sink.write(7, &w).unwrap();
+            (t.join().unwrap(), b)
+        });
+        assert_ne!(a.0.key, key);
+        assert_eq!((a.0.store, a.0.key, a.1.as_ptr()), (b.0.store, b.0.key, b.1.as_ptr()));
+        assert_eq!(sink.cur.lock().unwrap().as_ref().unwrap().written(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// The folder the writer (this test's child process) writes in.
     const WRITER: &str = "RELAX_TEST_RUN_STORE_WRITER";
