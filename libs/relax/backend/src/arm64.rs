@@ -264,9 +264,11 @@ fn arm64_remat_cost(r: &Remat) -> u8 {
 /// 32..40) for every instruction whose emitter arm may name them: calls (float arguments and
 /// results, aggregate result registers) and the vector sequences with v4-v7 temporaries.
 /// v0-v7 are allocatable caller-saved registers everywhere else (reg_config).
-fn arm64_clobbers(_options: &relax_session::Options, f: &Func, i: &Inst) -> u64 {
+fn arm64_clobbers(options: &relax_session::Options, f: &Func, i: &Inst) -> u64 {
     match i {
         Inst::Call(Callee::Asm(b), _, _) => b.regs | V0_7,
+        // RELAX_OPT=-lowvregs: min / max and lane inserts lose v0-v7 again
+        Inst::VX(VX::FMinNum(_) | VX::FMaxNum(_) | VX::Insert(..), ..) if crate::stats::opt_off(options, "-lowvregs") => V0_7,
         _ if keeps_v0_7(f, i) => 0,
         _ => V0_7,
     }
@@ -295,6 +297,7 @@ fn keeps_v0_7(f: &Func, i: &Inst) -> bool {
             match *op {
                 VX::FAdd(w, n) | VX::FSub(w, n) | VX::FMul(w, n) | VX::FDiv(w, n) => matches!(w, S | D) && n != NanBits::Intel,
                 VX::FMinNeon(w) | VX::FMaxNeon(w) | VX::FMinLt(w) | VX::FMaxGt(w) | VX::FCmp(_, w) => matches!(w, S | D),
+                VX::FMinNum(w) | VX::FMaxNum(w) => matches!(w, S | D),
                 VX::MinS(D) | VX::MaxS(D) | VX::MinU(D) | VX::MaxU(D) => true,
                 VX::ShlV(_) | VX::ShrSV(_) | VX::ShrUV(_) | VX::ICmp(..) | VX::UCmp(..) | VX::Neg(_) | VX::FCvtLo => true,
                 VX::FNeg(w) | VX::FAbs(w) | VX::FRound(w, _) | VX::FToI(w) | VX::IToF(w) => matches!(w, S | D),
@@ -303,7 +306,7 @@ fn keeps_v0_7(f: &Func, i: &Inst) -> bool {
                 VX::Add(_) | VX::Sub(_) | VX::MaxS(_) | VX::MinS(_) | VX::MaxU(_) | VX::MinU(_) | VX::CmpEq(_) | VX::CmpGtS(_) => true,
                 VX::AddSatU(_) | VX::AddSatS(_) | VX::SubSatU(_) | VX::SubSatS(_) | VX::AvgU(_) | VX::ZipLo(_) | VX::ZipHi(_) => true,
                 VX::MulLo(w) => w != D,
-                VX::And | VX::Or | VX::Xor | VX::AndNot | VX::Splat(_) | VX::FromLo64 | VX::Extract(..) => true,
+                VX::And | VX::Or | VX::Xor | VX::AndNot | VX::Splat(_) | VX::FromLo64 | VX::Extract(..) | VX::Insert(..) => true,
                 _ => false,
             }
         }
@@ -976,6 +979,8 @@ struct Gen<'a> {
     ovf_form: bool,
     /// the carry the flags hold: an `adds` made it (regalloc::carry_chain), for its `adc`
     carry_flags: Option<VReg>,
+    /// vector minimumNumber / maximumNumber quiet their inputs in FS0 / FS1 (not v4 / v5)
+    low_vregs: bool,
     /// regalloc::sign_above
     sign_above: Vec<u8>,
     /// `ovf_op`'s op set the flags (`Asm::mark_flags`): its branch is a b.vs while they are
@@ -3122,10 +3127,14 @@ impl<'a> Gen<'a> {
                     }
                     VX::FMinNum(_) | VX::FMaxNum(_) => {
                         // IEEE minimumNumber: quiet both inputs (fminnm x, x, x) so a
-                        // signaling NaN gives the other operand too, as rustc emits
-                        self.v3(FMINNM_V | f, T0, xa, xa);
-                        self.v3(FMINNM_V | f, T1, xb, xb);
-                        self.v3(if let VX::FMinNum(_) = op { FMINNM_V } else { FMAXNM_V } | f, xd, T0, T1);
+                        // signaling NaN gives the other operand too, as rustc emits. The two
+                        // quieted inputs go to the float scratches (xa is in FS0 only when it
+                        // was loaded there, xb in FS1), so v0-v7 keep their values
+                        // (keeps_v0_7; RELAX_OPT=-lowvregs: v4 / v5, and v0-v7 lost)
+                        let (t0, t1) = if self.low_vregs { (FS0, FS1) } else { (T0, T1) };
+                        self.v3(FMINNM_V | f, t0, xa, xa);
+                        self.v3(FMINNM_V | f, t1, xb, xb);
+                        self.v3(if let VX::FMinNum(_) = op { FMINNM_V } else { FMAXNM_V } | f, xd, t0, t1);
                     }
                     VX::FCmp(c, _) => match c {
                         Cond::Lt => self.v3(FCMGT | f, xd, xb, xa),
@@ -6250,6 +6259,7 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
         ovf_form: false,
         carry_flags: None,
         sign_above: Vec::new(),
+        low_vregs: !crate::stats::opt_off(options, "-lowvregs"),
         ovf_flags: None,
         zero_ins: None,
         fnmul_ins: None,
