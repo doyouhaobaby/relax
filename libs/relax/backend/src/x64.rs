@@ -1188,6 +1188,15 @@ fn x64_defers_movbe(b: &Block, k: usize, uses: &[u32]) -> bool {
     movbe_load(b, k, uses).is_some() || x64_defers(b, k, uses)
 }
 
+/// `h = mulhi(a, b)` and then `l = a * b` (either operand order) on 64 bits, h no operand of the
+/// second.
+fn mul_pair(first: &Inst, second: &Inst) -> bool {
+    match (first, second) {
+        (&Inst::IBin(IOp::MulHi, it, h, a, b), &Inst::IBin(IOp::Mul, low, _, x, y)) => it.bits == 64 && low.bits == 64 && h != a && h != b && ((x, y) == (a, b) || (x, y) == (b, a)),
+        _ => false,
+    }
+}
+
 /// The selects x64 makes on a compare's flags (Gen::sel_on): cmov on any integer compare and on an
 /// ordered float one (`a` / `ae`, false when unordered), a float select on any compare. A float
 /// `==` / `!=` needs the parity flag too, which one cmov cannot take.
@@ -1331,6 +1340,10 @@ struct Gen<'a> {
     carry: Option<(Cmp, VReg)>,
     /// sink_cold_blocks moved blocks of this function
     sunk: bool,
+    /// `mul` computed both halves: the low one waits in r11 for the multiply right after
+    mul_low: bool,
+    /// the instruction being emitted is a `mulhi` whose pair keeps the low half
+    keep_low: bool,
     /// the load deferred into the byte swap after it (`movbe`): its index in the block
     movbe: Option<usize>,
     /// the swapped value `movbe` left already shifted down: the shift after it is a copy
@@ -2297,6 +2310,28 @@ impl<'a> Gen<'a> {
                         self.tail_call(options, c, args);
                     }
                     break;
+                }
+                // the low half of a product `mul` already made (below)
+                if std::mem::take(&mut self.mul_low) {
+                    let &Inst::IBin(IOp::Mul, _, d, _, _) = inst else { unreachable!("the multiply after its high half") };
+                    let rd = self.def_i(d, R10);
+                    self.a.mov_rr(rd, R11);
+                    self.fin_i(d, rd);
+                    continue;
+                }
+                // `mulhi(a, b)` then `a * b`: one `mul` makes both. RELAX_OPT=-mulpair: off
+                // (not where the branch reads the multiply's own overflow flag)
+                if ii + 1 < ne && mul_pair(inst, &b.insts[ii + 1]) && !(self.ovf_op.is_some() && ii + 2 == ne) && !crate::stats::opt_off(options, "-mulpair") {
+                    self.keep_low = true;
+                    self.mul_low = true;
+                }
+                // an add whose carry the next two instructions read: a real `add`, its flags kept
+                if ii + 2 < ne && !crate::stats::opt_off(options, "-adc") {
+                    if let (Some((_, low, high)), &Inst::IBin(IOp::Add, _, d, x, y)) = (regalloc::carry_chain(&b.insts, ii), inst) {
+                        self.add_setting_carry(options, d, x, y);
+                        self.keep_flags(Cmp::R(Cond::Lt, false, low, high), CC_B);
+                        continue;
+                    }
                 }
                 self.ovf_form = self.ovf_op.is_some() && ii + 1 == ne;
                 self.inst(options, inst);
@@ -6031,6 +6066,25 @@ impl<'a> Gen<'a> {
         self.a.mark_flags();
     }
 
+    /// `d = x + y` on 64 bits as `add`, never `lea`: the instructions after read its carry flag.
+    fn add_setting_carry(&mut self, options: &relax_session::Options, d: VReg, x: VReg, y: VReg) {
+        let rx = self.use_i(options, x, R10);
+        let ry = self.use_i(options, y, R11);
+        let rd = self.def_i(d, R10);
+        let other = if rd == ry && rd != rx {
+            rx
+        } else {
+            self.a.mov_rr(rd, rx);
+            ry
+        };
+        // add rd, other
+        self.a.rex(true, other, 0, rd, false);
+        self.a.byte(0x01);
+        self.a.modrm_rr(other, rd);
+        self.a.mark_flags();
+        self.fin_i(d, rd);
+    }
+
     /// `d = x + c`, c the carry of the compare `cmp` (regalloc::carry_compare): `cmp` unless the
     /// flags still hold it, then `mov d, x; adc d, 0`.
     fn add_carry(&mut self, options: &relax_session::Options, cmp: Cmp, d: VReg, x: VReg, it: IntTy) {
@@ -6362,6 +6416,9 @@ impl<'a> Gen<'a> {
                 };
                 self.a.mov_rr(RAX, ra);
                 self.a.grp3(if it.signed { 5 } else { 4 }, rb2);
+                if std::mem::take(&mut self.keep_low) {
+                    self.a.mov_rr(R11, RAX);
+                }
                 self.a.mov_rr(rd, RDX);
                 self.fin_i(d, rd);
                 return;
@@ -7633,6 +7690,8 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
         carry: None,
         sunk: sunk.is_some(),
         movbe: None,
+        mul_low: false,
+        keep_low: false,
         movbe_shifted: None,
         ovf_op: None,
         ovf_form: false,

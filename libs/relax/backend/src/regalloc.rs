@@ -6521,6 +6521,154 @@ pub fn carry_add(i: &Inst, c: VReg) -> Option<(VReg, VReg, IntTy)> {
     }
 }
 
+/// `s = a + b` on 64 bits, then the compare reading its carry (`s <u a` or `s <u b`, either
+/// way round), then the add of that carry, at insts[k..k + 3]: the carry's compare result and the
+/// compare's operands as `lower < higher`. The add's own carry flag holds that compare.
+pub fn carry_chain(insts: &[Inst], k: usize) -> Option<(VReg, VReg, VReg)> {
+    let &Inst::IBin(IOp::Add, it, s, a, b) = insts.get(k)? else { return None };
+    let (c, low, high) = match *insts.get(k + 1)? {
+        Inst::ICmp(Cond::Lt, false, c, x, y) => (c, x, y),
+        Inst::ICmp(Cond::Gt, false, c, x, y) => (c, y, x),
+        _ => return None,
+    };
+    if it.bits != 64 || low != s || high == s || !(high == a || high == b) || c == s || c == a || c == b {
+        return None;
+    }
+    let (_, _, add) = carry_add(insts.get(k + 2)?, c)?;
+    (add.bits == 64).then_some((c, low, high))
+}
+
+/// RELAX_OPT=-lanemov: off. `t = bits(x)` of an f64 read once, by a vector build further down the
+/// block (`FromLo64`, a 64-bit splat or lane insert), moves down to just before it where nothing in
+/// between writes x: the arm64 back end then moves the lane between the float registers, with no
+/// general register in between. Returns the rewritten copy, or None.
+pub fn sink_bit_moves(options: &relax_session::Options, f: &Func) -> Option<Func> {
+    let candidate = |i: &Inst| matches!(i, Inst::Conv(Conv::FToBits(true), ..));
+    if crate::stats::opt_off(options, "-lanemov") || !f.blocks.iter().any(|b| b.insts.iter().any(candidate)) {
+        return None;
+    }
+    let mut uses = vec![0u32; f.vregs.len()];
+    let mut tu = Vec::new();
+    for b in &f.blocks {
+        for i in &b.insts {
+            for_uses(i, |u| uses[u.0 as usize] += 1);
+        }
+        term_uses(&b.term, &mut tu);
+        for u in &tu {
+            uses[u.0 as usize] += 1;
+        }
+    }
+    let mut g: Option<Func> = None;
+    for bi in 0..f.blocks.len() {
+        let mut k = 0;
+        loop {
+            let b = &g.as_ref().unwrap_or(f).blocks[bi];
+            if k >= b.insts.len() {
+                break;
+            }
+            let Inst::Conv(Conv::FToBits(true), t, x) = b.insts[k] else {
+                k += 1;
+                continue;
+            };
+            // the one reader further down, nothing before it writing x or t
+            let mut to = None;
+            for j in k + 1..b.insts.len() {
+                if vector_build_reads(&b.insts[j], t) {
+                    to = Some(j);
+                    break;
+                }
+                let mut written = false;
+                for_defs(&b.insts[j], |d| written |= d == x || d == t);
+                if written {
+                    break;
+                }
+            }
+            match to {
+                Some(j) if uses[t.0 as usize] == 1 && j > k + 1 => {
+                    let out = g.get_or_insert_with(|| f.clone());
+                    let b = &mut out.blocks[bi];
+                    let (i, p) = (b.insts.remove(k), b.pos.remove(k));
+                    b.insts.insert(j - 1, i);
+                    b.pos.insert(j - 1, p);
+                    // (the instruction now at k is looked at next)
+                }
+                _ => k += 1,
+            }
+        }
+    }
+    g
+}
+
+/// `i` builds a vector from the 64 bits in t (its low lane, both lanes, or one lane of another).
+pub fn vector_build_reads(i: &Inst, t: VReg) -> bool {
+    match *i {
+        Inst::VX(VX::FromLo64 | VX::Splat(VW::D), _, x, _) => x == t,
+        Inst::VX(VX::Insert(VW::D, _), _, v, s) => s == t && v != t,
+        _ => false,
+    }
+}
+
+/// Values whose register is the sign extension of its low bits: per vreg the width over all its
+/// definitions and copies (0: unknown): a signed narrow load, a small constant, and a signed
+/// narrow cast or arithmetic result that keeps its extension (`low`: passes::low_bits_only, whose
+/// results leave the upper bits as they were). A signed cast of such a value to that width or wider
+/// is a plain move (`i32 as i64` straight after a signed load or a signed add: no `sxtw`).
+/// RELAX_OPT=-signabove: none.
+pub fn sign_above(options: &relax_session::Options, f: &Func, low: &[bool]) -> Vec<u8> {
+    let nv = f.vregs.len();
+    if crate::stats::opt_off(options, "-signabove") {
+        return vec![0; nv];
+    }
+    // (255: no definition seen yet; 0 absorbs; copies take their source's, to a fixed point)
+    const NONE: u8 = 255;
+    let mut s = vec![NONE; nv];
+    for p in &f.params {
+        s[p.0 as usize] = 0;
+    }
+    let mut copies: Vec<(usize, usize)> = Vec::new();
+    let merge = |s: &mut [u8], d: usize, k: u8| {
+        s[d] = if s[d] == NONE { k } else if s[d] == 0 || k == 0 { 0 } else { s[d].max(k) };
+    };
+    let mut defs = Vec::new();
+    let mut uses = Vec::new();
+    for b in &f.blocks {
+        for i in &b.insts {
+            match *i {
+                Inst::Mov(d, x) => copies.push((d.0 as usize, x.0 as usize)),
+                Inst::Load(Mem::Int(n, true), d, _, _) | Inst::LoadX(Mem::Int(n, true), d, _, _, _, _) if n < 8 => merge(&mut s, d.0 as usize, 8 * n),
+                Inst::Iconst(d, k) => {
+                    let bits = if k == k as i8 as i64 { 8 } else if k == k as i16 as i64 { 16 } else if k == k as i32 as i64 { 32 } else { 0 };
+                    merge(&mut s, d.0 as usize, bits)
+                }
+                Inst::IBin(IOp::Add | IOp::Sub | IOp::Mul | IOp::Div | IOp::Rem | IOp::Shl | IOp::Shr, it, d, _, _)
+                | Inst::IBinI(IOp::Add | IOp::Sub | IOp::Mul | IOp::Div | IOp::Rem | IOp::Shl | IOp::Shr, it, d, _, _)
+                | Inst::INeg(it, d, _)
+                | Inst::Conv(Conv::IntToInt(it), d, _) => merge(&mut s, d.0 as usize, if it.signed && it.bits < 64 && !low[d.0 as usize] { it.bits } else { 0 }),
+                _ => {
+                    uses_defs(i, &mut uses, &mut defs);
+                    for d in &defs {
+                        merge(&mut s, d.0 as usize, 0);
+                    }
+                }
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for &(d, x) in &copies {
+            if s[x] != NONE {
+                let (was, from) = (s[d], s[x]);
+                merge(&mut s, d, from);
+                changed |= s[d] != was;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    s.iter().map(|&k| if k == NONE { 0 } else { k }).collect()
+}
+
 /// Overflow checks branch on the op's own overflow flag (`Cmp::O`: x64 `add; jo`, arm64 `cmn;
 /// b.vs`). `lower` makes rustc's checked signed arithmetic with plain RIR ops, which reach here as
 /// branches on `(a ^ d) & (b ^ d) < 0` for `d = a + b`, `(a ^ d) & (a ^ b) < 0` for `d = a - b`,

@@ -150,6 +150,10 @@ fn keeps_flags(i: &Inst) -> bool {
 fn arm64_defers(b: &Block, k: usize, uses: &[u32]) -> bool {
     let n = b.insts.len();
     let once = |t: VReg| uses[t.0 as usize] == 1;
+    // a carry compare into the add of its carry; a lane or a float's bits between float registers
+    if k + 1 < n && (carry_pair(&b.insts[k], &b.insts[k + 1]).is_some_and(|c| once(c.0)) || lane_pair(&b.insts[k], &b.insts[k + 1]).is_some_and(once)) {
+        return true;
+    }
     // `t = x & K` before a branch on `t ==/!= 0`: tst x, #K
     if let (Some(Cmp::K(Cond::Eq | Cond::Ne, _, t2, 0)), ne) = regalloc::branch_compare(b, uses) {
         if k + 1 == ne {
@@ -174,6 +178,32 @@ fn arm64_defers(b: &Block, k: usize, uses: &[u32]) -> bool {
         Inst::IBinI(IOp::Mul, it, t, a, _) if it.bits == 64 && a != t && once(t) => mul_add_next(t, next),
         Inst::IBit(BitOp::Bswap | BitOp::Rev, t, _) if once(t) => matches!(*next, Inst::IBinI(IOp::Shr, it, _, x, 32 | 48) if x == t && it.bits == 64 && !it.signed),
         _ => false,
+    }
+}
+
+/// A carry compare and the 64-bit add of its carry: (the carry, the compare's operands as
+/// `lower < higher` -- the higher one a register or a constant -- the add's result and its other
+/// operand).
+fn carry_pair(first: &Inst, second: &Inst) -> Option<(VReg, VReg, Result<VReg, i64>, VReg, VReg)> {
+    let (c, low, high) = match *first {
+        Inst::ICmp(Cond::Lt, false, c, x, y) => (c, x, Ok(y)),
+        Inst::ICmp(Cond::Gt, false, c, x, y) => (c, y, Ok(x)),
+        Inst::ICmpI(Cond::Lt, false, c, x, k) => (c, x, Err(k)),
+        _ => return None,
+    };
+    regalloc::carry_compare(first)?;
+    let (d, other, it) = regalloc::carry_add(second, c)?;
+    (it.bits == 64).then_some((c, low, high, d, other))
+}
+
+/// A value moved between float registers through a general one: a 64- or 32-bit lane taken as a
+/// float's bits, or a float's bits built into a vector. The general register's value, read only by
+/// the second instruction when this returns it.
+fn lane_pair(first: &Inst, second: &Inst) -> Option<VReg> {
+    match (first, second) {
+        (Inst::VX(VX::Extract(w @ (VW::D | VW::S), _), t, _, _), Inst::Conv(Conv::BitsToF(wide), _, x)) if x == t && *wide == (*w == VW::D) => Some(*t),
+        (Inst::Conv(Conv::FToBits(true), t, _), next) if regalloc::vector_build_reads(next, *t) => Some(*t),
+        _ => None,
     }
 }
 
@@ -944,6 +974,10 @@ struct Gen<'a> {
     ovf_op: Option<Cmp>,
     /// The IBin arm is making `ovf_op`'s op now: adds / subs at its width
     ovf_form: bool,
+    /// the carry the flags hold: an `adds` made it (regalloc::carry_chain), for its `adc`
+    carry_flags: Option<VReg>,
+    /// regalloc::sign_above
+    sign_above: Vec<u8>,
     /// `ovf_op`'s op set the flags (`Asm::mark_flags`): its branch is a b.vs while they are
     /// kept (`Asm::flags_kept`: flag-neutral code only between)
     ovf_flags: Option<Cmp>,
@@ -1593,6 +1627,7 @@ impl<'a> Gen<'a> {
             let mut deferred: Option<usize> = None;
             // a block start can be a jump target: no spill store before it carries over
             self.last_spill = None;
+            self.carry_flags = None;
             // nor flags: the previous block's terminator (a fused cmp + b.cond) or another
             // predecessor set them, not the compare a select chain was started for
             self.sel_chain = None;
@@ -1654,7 +1689,7 @@ impl<'a> Gen<'a> {
                 // readable at the next instruction (deferred reads)
                 if let Some(k) = deferred.take() {
                     let first = &b.insts[k];
-                    let done = self.shifted_operand(options, first, inst, true).is_some() || self.narrow_bswap(options, first, inst, true).is_some() || self.mul_add(options, first, inst, true).is_some();
+                    let done = self.shifted_operand(options, first, inst, true).is_some() || self.narrow_bswap(options, first, inst, true).is_some() || self.mul_add(options, first, inst, true).is_some() || self.carry_or_lane(options, first, inst, true).is_some();
                     debug_assert!(done, "a deferred pair no longer matches");
                     continue;
                 }
@@ -1672,7 +1707,7 @@ impl<'a> Gen<'a> {
                     // register operand form (`eor d, a, b, lsl #13`); a 64-bit byte swap whose only
                     // use shifts the low half back down: the 32-bit forms (u32 / u16
                     // from_be_bytes: rev w; rev16 w). Emitted with the next instruction (above).
-                    if arm64_defers(b, ii, &self.al.uses) && (self.shifted_operand(options, inst, &b.insts[ii + 1], false).is_some() || self.narrow_bswap(options, inst, &b.insts[ii + 1], false).is_some() || self.mul_add(options, inst, &b.insts[ii + 1], false).is_some()) {
+                    if arm64_defers(b, ii, &self.al.uses) && (self.shifted_operand(options, inst, &b.insts[ii + 1], false).is_some() || self.narrow_bswap(options, inst, &b.insts[ii + 1], false).is_some() || self.mul_add(options, inst, &b.insts[ii + 1], false).is_some() || self.carry_or_lane(options, inst, &b.insts[ii + 1], false).is_some()) {
                         deferred = Some(ii);
                         continue;
                     }
@@ -1680,6 +1715,25 @@ impl<'a> Gen<'a> {
                     if let Some(()) = self.pair_access(options, inst, &b.insts[ii + 1], self.al.inst_pos(bi, ii + 1)) {
                         skip_next = true;
                         continue;
+                    }
+                }
+                // an add whose carry the next two instructions read: `adds`, its flags for the
+                // `adc` (carry_or_lane). RELAX_OPT=-adc: off
+                if ii + 2 < ne && !crate::stats::opt_off(options, "-adc") {
+                    if let (Some((c, ..)), Inst::IBin(IOp::Add, _, d, x, y)) = (regalloc::carry_chain(&b.insts, ii), inst) {
+                        if self.al.uses[c.0 as usize] == 1 {
+                            let rx = self.use_i(*x, S0);
+                            let ry = self.use_i(*y, S1);
+                            let rd = self.def_i(*d, S0);
+                            // adds rd, rx, ry
+                            self.a.rrr(0xAB00_0000, rd, rx, ry);
+                            self.a.mark_flags();
+                            self.carry_flags = Some(c);
+                            // (the add rewrote the flags a select chain may have been made on)
+                            self.sel_chain = None;
+                            self.fin_i(*d, rd);
+                            continue;
+                        }
                     }
                 }
                 // a float multiply only read by the negation right after it: fnmul (one
@@ -4976,6 +5030,85 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// carry_pair as `adc d, x, xzr` on the flags its `adds` left, else `cmp; cinc d, x, lo`;
+    /// lane_pair as one move between float registers. `emit` false: whether this pair is one.
+    fn carry_or_lane(&mut self, options: &relax_session::Options, first: &Inst, second: &Inst, emit: bool) -> Option<()> {
+        if let Some((c, low, high, d, other)) = carry_pair(first, second) {
+            if crate::stats::opt_off(options, "-adc") || self.al.uses[c.0 as usize] != 1 {
+                return None;
+            }
+            if emit {
+                let on_flags = self.carry_flags.take() == Some(c) && self.a.flags_kept();
+                if !on_flags {
+                    self.cmp_flags(match high {
+                        Ok(h) => Cmp::R(Cond::Lt, false, low, h),
+                        Err(k) => Cmp::K(Cond::Lt, false, low, k),
+                    });
+                }
+                let rx = self.use_i(other, S0);
+                let rd = self.def_i(d, S0);
+                if on_flags {
+                    // adc rd, rx, xzr: the carry the `adds` set
+                    self.a.rrr(0x9A00_0000, rd, rx, 31);
+                } else {
+                    // cinc rd, rx, lo (csinc rd, rx, rx, hs)
+                    self.a.e(0x9A80_2400 | (rx as u32) << 16 | (rx as u32) << 5 | rd as u32);
+                }
+                self.fin_i(d, rd);
+            }
+            return Some(());
+        }
+        let t = lane_pair(first, second)?;
+        if crate::stats::opt_off(options, "-lanemov") || self.al.uses[t.0 as usize] != 1 {
+            return None;
+        }
+        if !emit {
+            return Some(());
+        }
+        match (first, second) {
+            (&Inst::VX(VX::Extract(w, k), _, v, _), &Inst::Conv(_, d, _)) => {
+                let xv = self.use_f(v, FS0);
+                let xd = self.def_f(d, FS0);
+                let sz = w as u32;
+                let imm5 = ((k as u32) << (sz + 1)) | (1 << sz);
+                // dup dd, vn.d[k] / dup sd, vn.s[k]
+                self.a.e(0x5E00_0400 | imm5 << 16 | (xv as u32) << 5 | xd as u32);
+                self.fin_f(d, xd);
+            }
+            (&Inst::Conv(_, _, x), &Inst::VX(op, d, v, _)) => {
+                let xx = self.use_f(x, FS0);
+                match op {
+                    VX::FromLo64 => {
+                        let xd = self.def_f(d, FS1);
+                        // fmov dd, dn: the upper lane cleared
+                        self.a.e(0x1E60_4000 | (xx as u32) << 5 | xd as u32);
+                        self.fin_f(d, xd);
+                    }
+                    VX::Splat(_) => {
+                        let xd = self.def_f(d, FS1);
+                        // dup vd.2d, vn.d[0]
+                        self.a.e(0x4E08_0400 | (xx as u32) << 5 | xd as u32);
+                        self.fin_f(d, xd);
+                    }
+                    VX::Insert(_, k) => {
+                        // the vector goes to a register that is not x's, then the lane over it
+                        let t = self.vtmp(d, &[x]);
+                        let xv = self.use_f(v, t);
+                        self.vmov(t, xv);
+                        // ins vt.d[k], vn.d[0]
+                        self.a.e(0x6E00_0400 | (((k as u32) << 4 | 8) << 16) | (xx as u32) << 5 | t as u32);
+                        let xd = self.def_f(d, t);
+                        self.vmov(xd, t);
+                        self.fin_f(d, xd);
+                    }
+                    _ => unreachable!("a vector build"),
+                }
+            }
+            _ => unreachable!("a lane move pair"),
+        }
+        Some(())
+    }
+
     /// A rotate's source: an 8/16-bit value replicated across 32 bits in IP1 (a 32-bit rotate of
     /// it rotates every copy, so the low bits are the narrow rotate for any count), else `ra`.
     fn rot_src(&mut self, bits: u8, ra: u8) -> u8 {
@@ -5180,7 +5313,8 @@ impl<'a> Gen<'a> {
                 let rd = self.def_i(d, S0);
                 // zero above fewer bits than the target: the extension is the value itself
                 let z = self.zero_above[s.0 as usize];
-                if self.low_only[d.0 as usize] || crate::passes::cast_is_move(z, it) {
+                let extended = self.sign_above.get(s.0 as usize).copied().unwrap_or(0);
+                if self.low_only[d.0 as usize] || crate::passes::cast_is_move(z, it) || it.signed && extended > 0 && extended <= it.bits {
                     self.a.mov(rd, rs);
                 } else {
                     self.a.extend(rd, rs, it.bits, it.signed);
@@ -6061,6 +6195,9 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
     // a slot's address + k read as a base: off the frame, whoever else holds the address
     let based = if env.opt_regs || f.full { regalloc::own_slot_bases(options, f) } else { None };
     let f = based.as_ref().unwrap_or(f);
+    // an f64's bits next to the vector build that reads them: a lane move between float registers
+    let moved = if env.opt_regs || f.full { regalloc::sink_bit_moves(options, f) } else { None };
+    let f = moved.as_ref().unwrap_or(f);
     // the backend-internal rewrites above run after the last pipeline verify
     f.verify_after("arm64 backend rewrites (legalize/switch/folds/hoist/share/sink)")?;
     // v0-v7 are allocatable outside the instructions that name them (arm64_clobbers), except
@@ -6111,6 +6248,8 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
         sel_chain: None,
         ovf_op: None,
         ovf_form: false,
+        carry_flags: None,
+        sign_above: Vec::new(),
         ovf_flags: None,
         zero_ins: None,
         fnmul_ins: None,
@@ -6190,6 +6329,7 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
     let seek = zero_sources(g.f);
     let nv = g.f.vregs.len();
     g.zero_above = if seek.casts { crate::passes::zero_above(options, g.f, &g.low_only) } else { vec![0; nv] };
+    g.sign_above = if seek.casts { regalloc::sign_above(options, g.f, &g.low_only) } else { vec![0; nv] };
     (g.zero_vec, g.f32_load) = if seek.vectors { zero_vectors(g.f) } else { (vec![false; nv], vec![false; nv]) };
     g.zero_val = if seek.vectors || seek.constants { zero_values(g.f, &g.zero_vec) } else { vec![false; nv] };
     g.zero_cmp = if seek.float_constants { zero_compare_consts(g.f) } else { vec![false; nv] };
