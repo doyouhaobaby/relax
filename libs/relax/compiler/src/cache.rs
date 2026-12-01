@@ -436,27 +436,31 @@ pub(crate) fn text_names(prog: &crate::program::Program, want: &[Vec<usize>]) ->
     let files = Shared(&prog.files);
     let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).clamp(1, 8);
     let next = std::sync::atomic::AtomicUsize::new(0);
+    // file by file: one large crate's text is most of a check's after an edit of it
+    let each: Vec<(usize, usize)> = want.iter().enumerate().flat_map(|(i, list)| list.iter().map(move |&f| (i, f))).collect();
     let parts: Vec<Vec<(usize, Vec<Name>)>> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..threads).map(|_| {
-            let (files, next) = (&files, &next);
+            let (files, next, each) = (&files, &next, &each);
             s.spawn(move || {
-                let mut v = Vec::new();
+                let mut v: Vec<(usize, Vec<Name>)> = Vec::new();
                 loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(list) = want.get(i) else { break };
-                    let mut names = Vec::new();
-                    for &f in list {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(i, f)) = each.get(k) else { break };
+                    if v.last().is_none_or(|x| x.0 != i) { v.push((i, Vec::new())); }
+                    let names = &mut v.last_mut().expect("the crate's list").1;
+                    {
                         let Some(pf) = files.0.get(f) else { continue };
                         let src: &[u8] = &pf.src;
-                        deps::scan(src, &[(0, src.len() as u32)], &[], &mut names, &mut Vec::new());
+                        deps::scan(src, &[(0, src.len() as u32)], &[], names, &mut Vec::new());
                         for p in pf.parts() {
                             let ext: &[u8] = &p.ext;
-                            deps::scan(ext, &[(0, ext.len() as u32)], &[], &mut names, &mut Vec::new());
+                            deps::scan(ext, &[(0, ext.len() as u32)], &[], names, &mut Vec::new());
                         }
                     }
-                    names.sort_unstable();
-                    names.dedup();
-                    v.push((i, names));
+                }
+                for x in &mut v {
+                    x.1.sort_unstable();
+                    x.1.dedup();
                 }
                 v
             })
@@ -464,7 +468,11 @@ pub(crate) fn text_names(prog: &crate::program::Program, want: &[Vec<usize>]) ->
         hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
     });
     let mut out: Vec<Vec<Name>> = vec![Vec::new(); want.len()];
-    for (i, v) in parts.into_iter().flatten() { out[i] = v; }
+    for (i, v) in parts.into_iter().flatten() { out[i].extend(v); }
+    for names in &mut out {
+        names.sort_unstable();
+        names.dedup();
+    }
     out
 }
 

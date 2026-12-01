@@ -2206,6 +2206,11 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
     let defs_at_owners = u.prog.defs.len();
     let owners: Option<Vec<_>> = (!compile).then(|| plain_owners(&u.prog));
     let mut replay = Vec::new();
+    // the compiled binaries: `makepad test`'s subjects are each a test binary (cargo builds every
+    // target separately); a check's are its bin crates
+    let binaries: Vec<u32> = crates.iter().copied().filter(|&k| subjects_mode() != 0 || u.prog.crates[k as usize].is_bin).collect();
+    let entry = (u.prog.crates[root as usize].is_bin && !u.prog.crates[root as usize].harness && subjects_mode() != 2).then_some(root);
+    let mut crate_found = None;
     // every checked definition's signature, on RELAX_JOBS threads (queries over the shared
     // context); errors in definition order
     {
@@ -2216,6 +2221,11 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
         // the item lint passes meanwhile, on a thread of their own: they report lints only (no
         // error of the check's), and the lints are ordered when printed (check_order.rs)
         let first = std::thread::scope(|sc| {
+            // and the crate-level checks, which read what collection made too
+            let crate_checks = std::thread::Builder::new().name("run-check-crates".into()).stack_size(256 << 20).spawn_scoped(sc, || {
+                let _z = crate::zone_alloc::compiler_thread();
+                crate_level_errors(prog, tcx, own, &own_all, &binaries, entry, &mut StepTimes::new("item_checks"))
+            }).expect("check crates");
             let lints = std::thread::Builder::new().name("run-check-lints".into()).stack_size(256 << 20).spawn_scoped(sc, || {
                 let _z = crate::zone_alloc::compiler_thread();
                 let t0 = std::time::Instant::now();
@@ -2234,6 +2244,7 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
             let first = def_round(prog, tcx, &defs, "the signature", &signature);
             if let Some(opened) = opened { replay = opened.join().unwrap_or_else(|p| std::panic::resume_unwind(p)); }
             if let Err(p) = lints.join() { std::panic::resume_unwind(p); }
+            crate_found = Some(crate_checks.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
             first
         });
         for e in settled_defs(u, &defs, "the signature", first, &signature) {
@@ -2243,11 +2254,9 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
     let d_sigs = t_sigs0.elapsed();
     let t_items0 = std::time::Instant::now();
     let mut st = StepTimes::new("item_checks");
-    // the compiled binaries: `makepad test`'s subjects are each a test binary (cargo builds every
-    // target separately); a check's are its bin crates
-    let binaries: Vec<u32> = crates.iter().copied().filter(|&k| subjects_mode() != 0 || u.prog.crates[k as usize].is_bin).collect();
-    let entry = u.prog.crates[root as usize].is_bin && !u.prog.crates[root as usize].harness && subjects_mode() != 2;
-    let (crate_level, refused_imports) = crate_level_errors(&u.prog, &u.tcx, own, &own_all, &binaries, entry.then_some(root), &mut st);
+    // (found beside the signatures; again if a signature loaded a file that brought definitions)
+    let (crate_level, refused_imports) = crate_found.filter(|_| u.prog.defs.len() == defs_at_owners)
+        .unwrap_or_else(|| crate_level_errors(&u.prog, &u.tcx, own, &own_all, &binaries, entry, &mut st));
     errors.extend(crate_level);
     erroneous_imports.extend(refused_imports);
     errors.extend(staged(Stage::new(Phase::Early, 2), relax_types::lint_levels::check(&u.prog, &own))); st.mark("lint_levels");

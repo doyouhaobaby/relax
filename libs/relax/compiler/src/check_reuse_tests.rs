@@ -1395,6 +1395,82 @@ fn a_body_edit_replays_the_item_checks() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The import uses a name lookup records are its own, whichever lookups came before it: a body's
+/// stored verdict holds what its lookups record, and which body asks first depends on the
+/// threads. Constants: a value is evaluated once, by whichever body asks first -- `first` in the
+/// check that stores (one job: owner order), `second` once the edit takes the question from
+/// `first`, when Verify mode checks every body against its stored verdict.
+#[test]
+fn a_stored_body_verdict_holds_the_same_uses_whichever_body_asked_first() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    // `Kind` is used only by `FACE`'s value
+    let lib = "pub mod vals { #[repr(u8)] pub enum Kind { Face = 1 } }
+pub mod hit {
+    use crate::vals::Kind;
+    pub const FACE: u8 = Kind::Face as u8;
+}
+pub fn first(x: u8) -> bool { matches!(x, hit::FACE) }
+pub fn second(x: u8) -> bool { match x { hit::FACE => true, _ => false } }
+";
+    let dir = package("first-asker", &[("lib.rs", lib), ("bin.rs", "fn main() { pkg::first(0); pkg::second(0); }\n")]);
+    let one = [("RELAX_JOBS", "1")];
+    let first = check_in_child(&dir, true, &one);
+    assert_eq!(first.code, 0, "{first:?}");
+    let edited = lib.replace("{ matches!(x, hit::FACE) }", "{ x == 0 }");
+    assert_ne!(edited, lib);
+    std::fs::write(dir.join("lib.rs"), edited).unwrap();
+    let verify = check_in_child(&dir, true, &[("RELAX_JOBS", "1"), ("RELAX_CACHE", "verify")]);
+    assert!(verify.verified > 0 && verify.code == 0, "{verify:?}");
+    let differing: Vec<&String> = verify.diags.iter().filter(|d| d.contains("internal: ")).collect();
+    assert!(differing.is_empty(), "a stored verdict depends on which body asked first: {differing:#?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+const WALK_CHILD: &str = "RELAX_CHECK_WALK_CHILD";
+
+/// In a child (the recording of import uses is the process's): a walk through globs that meets a
+/// module twice (`r` -> `a` -> `c` and `r` -> `b` -> `c`) memoizes `b`'s answer with every use
+/// `b`'s lookup goes through, those of `c`'s globs too, though the walk had read `c` already.
+#[test]
+fn a_glob_walk_memoizes_every_use_of_a_module_it_meets_twice() {
+    if std::env::var_os(WALK_CHILD).is_none() {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "check_reuse_tests::a_glob_walk_memoizes_every_use_of_a_module_it_meets_twice", "--test-threads=1", "--format=terse"]).env(WALK_CHILD, "1");
+        let out = crate::test_child::output(&mut cmd);
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    let lib = "pub mod d { pub fn target() {} }
+pub mod c { pub use super::d::*; }
+pub mod a { pub(crate) use super::c::*; }
+pub mod b { pub use super::c::*; }
+pub mod r { pub use super::a::*; pub use super::b::*; }
+";
+    let dir = package("glob-walk", &[("lib.rs", lib)]);
+    std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+    let sess = std::sync::Arc::new(crate::Session::default());
+    relax_front::program::set_record_import_uses(true);
+    let mut prog = crate::program::Program::new(&sess);
+    let (_, std_deps) = crate::load_std_crates(&sess, &mut prog).unwrap();
+    let root = prog.load_crate_deferred("pkg", dir.join("lib.rs").to_str().unwrap(), 2021, crate::program_cfg(&sess, &[]), std_deps).unwrap();
+    prog.resolve_imports();
+    prog.body_memos.store(true, std::sync::atomic::Ordering::Relaxed);
+    let module = |name: &str| prog.mods.iter().position(|m| m.krate == root && prog.def_path(m.def).ends_with(name)).unwrap() as u32;
+    let target = prog.syms.intern_late("target");
+    let globs = |name: &str| {
+        let (found, uses) = relax_front::program::capture_import_uses(|| prog.lookup_in_module(module(name), target, false, &mut Vec::new()));
+        assert!(found.is_some(), "{name}::target");
+        let mut through: Vec<u32> = uses.glob.iter().map(|g| g.0).collect();
+        through.sort_unstable();
+        through.dedup();
+        through
+    };
+    globs("::r");
+    let b = globs("::b");
+    assert!(b.contains(&module("::b")) && b.contains(&module("::c")), "`b::target` goes through `b`'s glob and `c`'s: {b:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// An edit of what the item checks rest on -- a signature, a field, an impl header, a `use`, a
 /// constant, an attribute, an item a macro writes, an impl or a macro a body holds -- checks the
 /// items again, and the check prints what a check of every crate prints.

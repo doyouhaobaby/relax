@@ -5439,6 +5439,7 @@ impl Program {
         let (r, uses) = self.memo_lookup(|| {
             for pass in 0.. {
                 q.memo.clear();
+                q.uses.clear();
                 q.hits.clear();
                 q.tainted.clear();
                 let r = self.lookup_in_module_pass(m, name, ns_type, q);
@@ -5477,6 +5478,7 @@ impl Program {
         }
         if let Some(r) = q.memo.get(&m) {
             if q.tainted.contains(&m) { q.taints += 1; }
+            if let Some(u) = q.uses.get(&m) { replay_uses(u); }
             return *r;
         }
         // through globs: converged answers of earlier queries (glob graphs are wide and deep)
@@ -5491,6 +5493,7 @@ impl Program {
         let (r, uses) = self.memo_lookup(|| self.lookup_in_module_globs(m, name, ns_type, q));
         q.open.pop();
         q.memo.insert(m, r);
+        if let Some(u) = uses.as_deref().filter(|u| !u.is_empty()) { q.uses.insert(m, u.into()); }
         // an answer that read no module still being looked through (directly or through an
         // answer that did) is final: later lookups of the name through this module take it
         // instead of walking its globs again (a miss walks every module the globs reach)
@@ -6341,20 +6344,24 @@ pub type MemoUses = Option<Box<[MemoUse]>>;
 /// capture, which the check merges into them.
 fn memo_hit<T: Copy>(v: &(T, MemoUses)) -> Option<T> {
     if !record_import_uses() { return Some(v.0); }
-    let uses = v.1.as_deref()?;
-    if !uses.is_empty() {
-        IMPORT_USE_SINK.with(|s| if let Some(u) = s.borrow_mut().as_mut() {
-            let _k = crate::zone_alloc::kept();
-            for x in uses {
-                match *x {
-                    MemoUse::Import(m, n, t) => u.import.push((m, n, t)),
-                    MemoUse::Glob(m, g) => u.glob.push((m, g)),
-                    MemoUse::Ext(c, n) => u.ext.push((c, n)),
-                }
-            }
-        });
-    }
+    replay_uses(v.1.as_deref()?);
     Some(v.0)
+}
+
+/// A memoized answer's import uses, recorded for this thread's capture (without one the program's
+/// sets have them already: `memo_hit`).
+fn replay_uses(uses: &[MemoUse]) {
+    if uses.is_empty() { return; }
+    IMPORT_USE_SINK.with(|s| if let Some(u) = s.borrow_mut().as_mut() {
+        let _k = crate::zone_alloc::kept();
+        for x in uses {
+            match *x {
+                MemoUse::Import(m, n, t) => u.import.push((m, n, t)),
+                MemoUse::Glob(m, g) => u.glob.push((m, g)),
+                MemoUse::Ext(c, n) => u.ext.push((c, n)),
+            }
+        }
+    });
 }
 
 /// Puts a lookup's answer in its memo: the first answer stands (racing lookups of one name find
@@ -7134,6 +7141,10 @@ struct GlobQuery {
     /// bindings carry their written visibility (`pub(crate)`, `pub(super)`, ..) -- privacy checks
     precise: bool,
     memo: HashMap<u32, Option<(DefId, BindVis)>>,
+    /// the import uses each of `memo`'s answers went through: a second read of an answer records
+    /// them too, so the uses a lookup through it keeps (`glob_cache`) are all its own, whatever
+    /// the walk read before
+    uses: HashMap<u32, Box<[MemoUse]>>,
     /// the previous pass's answers (what a module still being looked through answers)
     prev: HashMap<u32, Option<(DefId, BindVis)>>,
     open: Vec<u32>,

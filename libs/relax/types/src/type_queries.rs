@@ -644,7 +644,7 @@ impl Providers<'_> {
         q.const_eval.get(&q.engine, key, &mut |key| {
             q.read_declarations()?;
             let emitted = crate::infer::diagnostics::DiagCtxt::thread_emitted();
-            let value = crate::const_eval::eval_to_valtree(self.tcx, self.prog, &key);
+            let value = crate::body_facts::item_value(self.prog, key.def, || crate::const_eval::eval_to_valtree(self.tcx, self.prog, &key));
             // a failure the evaluator already reported (its own "evaluation panicked" ..) is reported
             // once; one it left unreported (an overflow found while lowering) gets the generic E0080
             if let Err(ErrorHandled::Reported(crate::const_eval::ValTreeCreationError::ErrorHandled(why))) = &value {

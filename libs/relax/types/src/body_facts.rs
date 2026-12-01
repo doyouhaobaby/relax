@@ -287,18 +287,43 @@ pub fn item_text<R>(prog: &Program, d: DefId, cell: ItemCell, f: impl FnOnce() -
         if d == key { count_in_body(prog, d, cell); }
         return f();
     }
-    if let Some(root) = hole_owner(prog, key) {
-        if current == Some(root) { return f(); }
-        let (r, mut uses) = capture_import_uses(f);
-        let _k = crate::zone_alloc::kept();
-        uses.sort_dedup();
-        FACTS.lock().unwrap_or_else(|e| e.into_inner()).entry(root).or_default().import_uses.append(uses);
-        return r;
-    }
+    if hole_owner(prog, key).is_some() { return item_text_in_hole(prog, key, f); }
     if current.is_some() { count_in_body(prog, d, cell); }
     if !ITEMS.load(Ordering::Acquire) { return outside_capture(f); }
-    // the item phase: the uses go to the program's sets, as outside it, and to the item's crate
-    // (a miss path of another item's check, or of a lint pass, keeps them from that check's own)
+    item_phase(prog, d, f)
+}
+
+/// Evaluates constant `d` for the memoized query that holds its value (its miss path): the
+/// paths the evaluation resolves are the constant's, not those of the body that happened to ask
+/// first while others ran beside it, so they go to no body's facts -- to the program's sets
+/// (and the item phase's uses), and the constant's own check records the paths of its text. As
+/// in `item_text`, a constant a body defines is that body's text, and an anonymous constant the
+/// asking body holds is its own. A stored verdict that lacks a use only such an evaluation made
+/// leaves an unused-import candidate, which the check's second round settles.
+pub fn item_value<R>(prog: &Program, d: DefId, f: impl FnOnce() -> R) -> R {
+    if !record_import_uses() { return f(); }
+    let key = fact_owner(prog, d);
+    if key != d && OWNER.with(|o| o.get()) == Some(key) { return f(); }
+    if hole_owner(prog, key).is_some() { return item_text_in_hole(prog, key, f); }
+    if !ITEMS.load(Ordering::Acquire) { return outside_capture(f); }
+    item_phase(prog, d, f)
+}
+
+/// `f`, the text of an item a body defines: its uses go to that body's facts, whichever asks.
+fn item_text_in_hole<R>(prog: &Program, key: DefId, f: impl FnOnce() -> R) -> R {
+    let Some(root) = hole_owner(prog, key) else { return f() };
+    if OWNER.with(|o| o.get()) == Some(root) { return f(); }
+    let (r, mut uses) = capture_import_uses(f);
+    let _k = crate::zone_alloc::kept();
+    uses.sort_dedup();
+    FACTS.lock().unwrap_or_else(|e| e.into_inner()).entry(root).or_default().import_uses.append(uses);
+    r
+}
+
+/// The item phase's miss path: the uses go to the program's sets, as outside it, and to item
+/// `d`'s crate (a miss path of another item's check, or of a lint pass, keeps them from that
+/// check's own).
+fn item_phase<R>(prog: &Program, d: DefId, f: impl FnOnce() -> R) -> R {
     let (r, uses) = captured(prog, f);
     if !no_uses(&uses) {
         let _k = crate::zone_alloc::kept();
