@@ -59,7 +59,9 @@ pub(crate) fn mark(p: &mut Parser, attrs: &mut [Attr], hints: &[(usize, RelaxHin
 pub fn of_item(prog: &Program, d: DefId) -> RelaxHints {
     let def = prog.def(d);
     let Some(file) = prog.files.get(def.file as usize) else { return RelaxHints::NONE };
-    if def.item.0 == u32::MAX {
+    // A crate root or a synthesized module has no declaration. Its placeholder item id can
+    // name another item's attributes, or no item at all in an initially empty stream.
+    if def.item.0 == u32::MAX || (def.kind == DefKind::Mod && prog.item_defs.get(&(def.file, def.item.0)) != Some(&d)) {
         return RelaxHints::NONE;
     }
     let mut hints = RelaxHints::NONE;
