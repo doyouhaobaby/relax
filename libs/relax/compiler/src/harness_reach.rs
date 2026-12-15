@@ -68,6 +68,36 @@ struct State {
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 fn state() -> &'static Mutex<State> { STATE.get_or_init(|| Mutex::new(State::default())) }
 
+/// The forking thread holds STATE across a plain fork (jit.rs `fork_prepare`), so the child
+/// inherits it free. Every thread's start and end and every test's start take it, and a fork
+/// while another thread of the parent held it left it held in the child for good: the child's
+/// first compile, which publishes its slot's bank (`slot`), hung (sync's held_mutex_sites with
+/// the package's other tests running, 11-30). Capture's `slots` locks are taken only under it.
+#[cfg(unix)]
+mod fork {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::MutexGuard;
+
+    thread_local! { static HELD: Cell<Option<MutexGuard<'static, State>>> = const { Cell::new(None) }; }
+
+    pub(crate) fn fork_prepare() {
+        let held = state().lock().unwrap_or_else(|e| e.into_inner());
+        HELD.with(|h| h.set(Some(held)));
+    }
+
+    /// Releases it after the fork, in the parent and in the child.
+    pub(crate) fn fork_release() { drop(HELD.with(Cell::take)); }
+
+    /// Whether STATE is free now (settle_tests probes it across prepare and release).
+    #[cfg(test)]
+    pub(crate) fn fork_lock_free() -> bool { state().try_lock().is_ok() }
+}
+#[cfg(unix)]
+pub(crate) use fork::{fork_prepare, fork_release};
+#[cfg(all(unix, test))]
+pub(crate) use fork::fork_lock_free;
+
 pub(super) fn pending(index: usize) {
     if let Some(t) = &state().lock().unwrap().tests[index] { t.complete.store(false, Release); }
 }

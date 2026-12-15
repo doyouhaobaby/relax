@@ -46,7 +46,8 @@ impl Codec for DemandPart {
         Some(Self { key: Codec::get(r)?, ..Self::default() })
     }
 }
-const PART_VERSION: u32 = 13;
+const LEGACY_PART_VERSION: u32 = 15;
+const PART_VERSION: u32 = 16;
 const PART_DOMAIN: &str = "demand-part-v12";
 
 type Resolve<'a> = dyn FnMut(&str, u128) -> Option<&'static [u8]> + 'a;
@@ -82,23 +83,130 @@ fn get_surface(r: &mut Decode<'_>, store: &str, images: &mut Resolve<'_>) -> Opt
     let (src, toks) = <(DemandSlice, DemandSlice)>::get(r)?;
     let source = crate::image::Reader::new(images(store, src.image)?)?;
     let tokens = crate::image::Reader::new(images(store, toks.image)?)?;
-    let source_hash = src.hash;
-    let token_hash = toks.hash;
-    let src = source.slice::<u8>(0, 1)?.get(src.start..src.start.checked_add(src.len)?)?;
-    let toks = tokens.slice::<Tok>(1, 2)?.get(toks.start..toks.start.checked_add(toks.len)?)?;
-    if crate::crate_image::file_hash("", src) != source_hash || crate::crate_image::demand_token_hash(toks) != token_hash { return None; }
-    if toks.iter().any(|t| t.lo > t.hi || t.hi as usize > src.len()) { return None; }
-    Some((path, hash, ScanBytes::Mapped(src), Arena::Mapped(toks)))
+    let bytes = src.read_source(&source)?;
+    if crate::crate_image::file_hash("", &bytes) != src.hash { return None; }
+    let decoded = toks.read_tokens(&tokens, bytes.len())?;
+    if crate::crate_image::demand_token_hash(&decoded) != toks.hash { return None; }
+    Some((path, hash, bytes, decoded))
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+    use crate::{crate_image::{demand_surface_image, demand_token_hash, file_hash}, image::Writer};
+
+    #[test]
+    fn demand_surfaces_restore_owned_tokens_and_check_the_original_ranges_and_hashes() {
+        let src = b"abc ".repeat(128);
+        let mut toks: Vec<_> = (0..128).map(|i| Tok { kind: T::Ident, lo: i * 4, hi: i * 4 + 3 }).collect();
+        // Expansion can return to an earlier span; a long token uses a multi-byte length.
+        toks.push(Tok { kind: T::RawStr, lo: 0, hi: 400 });
+        let source = DemandSlice { image: 1, start: 0, len: src.len(), hash: file_hash("", &src) };
+        let tokens = DemandSlice { image: 1, start: 0, len: toks.len(), hash: demand_token_hash(&toks) };
+        let read = |img: &'static [u8], source: &DemandSlice, tokens: &DemandSlice| {
+            let mut record = Vec::new();
+            "file.rs".to_owned().put(&mut record);
+            17u128.put(&mut record);
+            (source.clone(), tokens.clone()).put(&mut record);
+            get_surface(&mut Decode::new(&record), "", &mut |_, _| Some(img))
+        };
+        let compact: &'static [u8] = Box::leak(demand_surface_image(&src, &toks).finish().into_boxed_slice());
+        assert!(compact.len() < toks.len() * 3, "the repetitive deltas and source should compress");
+        let (_, _, bytes, restored) = read(compact, &source, &tokens).unwrap();
+        assert_eq!(&*bytes, &src);
+        assert!(matches!(bytes, ScanBytes::Owned(_)));
+        assert_eq!(&*restored, &toks);
+        assert!(!restored.is_mapped());
+        assert!(read(compact, &source, &DemandSlice { hash: tokens.hash ^ 1, ..tokens.clone() }).is_none());
+        assert!(read(compact, &DemandSlice { hash: source.hash ^ 1, ..source.clone() }, &tokens).is_none());
+        assert!(read(compact, &source, &DemandSlice { len: 1, ..tokens.clone() }).is_none());
+
+        // A planner can authenticate the physical record and decode just its prefix.
+        // Old records keep their version-first header and still decode through the full reader.
+        let mut old = Vec::new();
+        LEGACY_PART_VERSION.put(&mut old);
+        vec![("file.rs".to_owned(), 17u128)].put(&mut old);
+        Vec::<(String, bool)>::new().put(&mut old);
+        Vec::<(String, u8, String, u128)>::new().put(&mut old);
+        "store.rcs".to_owned().put(&mut old);
+        assert!(DemandPart::legacy_header(&old));
+        let header_len = old.len() + 4;
+        let mut framed = (header_len as u32).to_le_bytes().to_vec();
+        PART_VERSION.put(&mut framed);
+        framed.extend_from_slice(&old[4..]);
+        let old_head = DemandPart::read_header(9, &old).unwrap();
+        assert_eq!(DemandPart::read_header(9, &framed).unwrap().inputs, old_head.inputs);
+        assert_eq!(DemandPart::image_store(&framed).as_deref(), Some("store.rcs"));
+        assert!(DemandPart::read_header(9, &framed[..header_len - 1]).is_none());
+        framed[0] -= 1;
+        assert!(DemandPart::read_header(9, &framed).is_none());
+
+        let mut bad = Writer::default();
+        bad.add(1, &src);
+        bad.add_bytes(5, vec![8, 0, 0, 0, 0, 0, 0]);
+        assert!(read(Box::leak(bad.finish().into_boxed_slice()), &source, &tokens).is_none());
+        let mut bad = Writer::default();
+        bad.add_bytes(6, vec![0, 0, 0]);
+        bad.add(2, &toks);
+        assert!(read(Box::leak(bad.finish().into_boxed_slice()), &source, &tokens).is_none());
+
+        // The graph recording keeps only headers after publication. Drop our last
+        // reference to the decoded scan and verify that the writer releases it.
+        let session = Arc::new(crate::Session::default());
+        let cfg = CfgSet::host(&session, &[]);
+        let context = crate::source_context::Context::new("file.rs", Default::default(), &session);
+        let mut scan = scan_text_mode("file.rs", ".", "test", "test", 2021, &cfg,
+            Vec::new().into(), &context, true).unwrap();
+        scan.src = bytes;
+        scan.toks = restored;
+        let scan = Arc::new(scan);
+        let weak = Arc::downgrade(&scan);
+        let mut part = DemandPart::default();
+        part.scans.push(("file.rs".into(), String::new(), Some(17), Some(scan), Default::default(), Vec::new()));
+        let headers = vec![Arc::new(part.header(17))];
+        let image = DemandImage { recording: Some(Arc::new(Recording {
+            pending: Default::default(), ready: relax_session::sync::Mutex::new(vec![Arc::new(part)]), kept_delta: None,
+        })), ..Default::default() };
+        context.release_prescan();
+        image.recording_written(headers);
+        assert!(weak.upgrade().is_none());
+
+        // Older demand images and main-image source prefixes use the original raw sections.
+        let mut legacy = Writer::default();
+        legacy.add(1, &src);
+        legacy.add(2, &toks);
+        let mapped: &'static [u8] = Box::leak(legacy.finish().into_boxed_slice());
+        let (_, _, bytes, restored) = read(mapped, &source, &tokens).unwrap();
+        assert!(matches!(bytes, ScanBytes::Mapped(_)) && restored.is_mapped());
+        assert_eq!(&*restored, &toks);
+
+        let mut main = Writer::default();
+        main.add(1, &src);
+        let packed = crate::packed::PackedToks::encode(&toks);
+        main.add(2, packed.words());
+        let mapped = Box::leak(main.finish().into_boxed_slice());
+        let prefix = DemandSlice { len: 7, hash: demand_token_hash(&toks[..7]), ..tokens.clone() };
+        assert_eq!(&*read(mapped, &source, &prefix).unwrap().3, &toks[..7]);
+        assert!(read(mapped, &source, &DemandSlice { start: toks.len(), ..prefix }).is_none());
+
+        let one = [Tok { kind: T::Ident, lo: 0, hi: 2 }];
+        let image: &'static [u8] = Box::leak(demand_surface_image(b"x", &one).finish().into_boxed_slice());
+        let source = DemandSlice { len: 1, hash: file_hash("", b"x"), ..source };
+        let tokens = DemandSlice { len: 1, hash: demand_token_hash(&one), ..tokens };
+        assert!(read(image, &source, &tokens).is_none(), "a correctly hashed token still must fit its source");
+    }
 }
 impl DemandPart {
     pub fn encode_body(&self, images: &mut dyn DemandWriter, profile: bool, name: &str) -> Option<(u128, Vec<u8>)> {
         let _mem = crate::memstat::tag(crate::memstat::Tag::Planner);
-        let mut w = Vec::new();
+        let mut w = vec![0; 4];
         PART_VERSION.put(&mut w);
         self.inputs.put(&mut w);
         self.probes.put(&mut w);
         self.late_inputs.put(&mut w);
         images.store_name().to_owned().put(&mut w);
+        let header_len = u32::try_from(w.len()).ok()?;
+        w[..4].copy_from_slice(&header_len.to_le_bytes());
         let mut sizes = BTreeMap::<&str, (usize, usize)>::new();
         sizes.insert("header", (w.len(), w.len()));
         let start = w.len();
@@ -183,19 +291,31 @@ impl DemandPart {
         Self { key, inputs: self.inputs.clone(), probes: self.probes.clone(),
             late_inputs: self.late_inputs.clone(), ..Self::default() }
     }
-    /// The crate store a part's payload takes its images from (its sources, tokens, macro
-    /// definitions): the front store it was encoded against.
-    pub fn image_store(bytes: &[u8]) -> Option<String> {
-        let mut r = Decode::new(bytes);
-        if u32::get(&mut r)? != PART_VERSION { return None; }
-        let _: Self = Self { inputs: Codec::get(&mut r)?, probes: Codec::get(&mut r)?, late_inputs: Codec::get(&mut r)?, ..Self::default() };
-        String::get(&mut r)
+    /// New records begin with the exact byte count through the store name. Legacy
+    /// records start directly with version 15. Even an empty new header exceeds 15 bytes.
+    fn inputs_header(key: u128, r: &mut Decode<'_>) -> Option<(Self, String)> {
+        let start = r.bytes.len();
+        let size = u32::get(r)?;
+        let legacy = size == LEGACY_PART_VERSION;
+        if !legacy && (size as usize > start || u32::get(r)? != PART_VERSION) { return None; }
+        let part = Self { key, inputs: Codec::get(r)?, probes: Codec::get(r)?,
+            late_inputs: Codec::get(r)?, ..Self::default() };
+        let store = String::get(r)?;
+        if !legacy && start - r.bytes.len() != size as usize { return None; }
+        Some((part, store))
     }
+
+    /// The crate store that owns the source, token and macro images.
+    pub fn image_store(bytes: &[u8]) -> Option<String> {
+        Self::inputs_header(0, &mut Decode::new(bytes)).map(|(_, store)| store)
+    }
+
     pub fn read_header(key: u128, bytes: &[u8]) -> Option<Self> {
-        let mut r = Decode::new(bytes);
-        if u32::get(&mut r)? != PART_VERSION { return None; }
-        Some(Self { key, inputs: Codec::get(&mut r)?, probes: Codec::get(&mut r)?,
-            late_inputs: Codec::get(&mut r)?, ..Self::default() })
+        Self::inputs_header(key, &mut Decode::new(bytes)).map(|(part, _)| part)
+    }
+
+    pub fn legacy_header(bytes: &[u8]) -> bool {
+        bytes.first_chunk::<4>().is_some_and(|v| u32::from_le_bytes(*v) == LEGACY_PART_VERSION)
     }
     /// The part of the crate at load position `ci`: a part is order-free (its files are its own
     /// crate's, its dependencies a set of surface identities, its namespace spellings), so one
@@ -203,10 +323,7 @@ impl DemandPart {
     pub fn read(key: u128, bytes: &[u8], ci: usize, images: &mut Resolve<'_>) -> Option<Self> {
         if crate::crate_image::file_hash(PART_DOMAIN, bytes) != key { return None; }
         let mut r = Decode::new(bytes);
-        if u32::get(&mut r)? != PART_VERSION { return None; }
-        let mut part = Self { key, inputs: Codec::get(&mut r)?, probes: Codec::get(&mut r)?,
-            late_inputs: Codec::get(&mut r)?, ..Self::default() };
-        let store = String::get(&mut r)?;
+        let (mut part, store) = Self::inputs_header(key, &mut r)?;
         let mut definitions = HashMap::default();
         let n = usize::get(&mut r)?;
         if n > r.bytes.len() { return None; }
@@ -260,14 +377,14 @@ pub(super) struct MacroPart {
     aliases: Arc<HashMap<String, (String, String)>>,
     uses: Vec<String>,
     modules: Option<Arc<crate::macros::CrateMods>>,
-    expansions: Arc<HashMap<(String, String), Vec<String>>>,
+    expansions: Arc<HashMap<(String, String), Vec<crate::macros::ExpUse>>>,
     s2_fmt: bool,
 }
 fields!(MacroPart, definitions, aliases, uses, modules, expansions, s2_fmt);
 impl MacroPart {
     pub(super) fn definitions(&self) -> &[Arc<crate::macros::MacroDef>] { &self.definitions }
-    /// The crate's expansion-made imports ((module, binding) -> path), as its outline found them.
-    pub(super) fn expansions(&self) -> &Arc<HashMap<(String, String), Vec<String>>> { &self.expansions }
+    /// The crate's expansion-made imports ((module, binding) -> import paths and visibilities), as its outline found them.
+    pub(super) fn expansions(&self) -> &Arc<HashMap<(String, String), Vec<crate::macros::ExpUse>>> { &self.expansions }
     fn referenced_size(&self) -> usize {
         4 + self.definitions.len() * 16 + self.aliases.plain_size() + self.uses.plain_size()
             + self.modules.plain_size() + self.expansions.plain_size() + 1
@@ -420,7 +537,7 @@ impl DemandImage {
     }
     /// The imports the expansions of crate `ci`'s outline wrote (`pub use internal as name;`
     /// beside a generated `macro_rules! internal`), under the same conditions as outline_macros.
-    pub(crate) fn outline_expansions(&self, ci: usize) -> Option<Arc<HashMap<(String, String), Vec<String>>>> {
+    pub(crate) fn outline_expansions(&self, ci: usize) -> Option<Arc<HashMap<(String, String), Vec<crate::macros::ExpUse>>>> {
         let recording = self.recording.as_ref()?;
         if let Some((_, _, parts)) = recording.pending.lock().unwrap().as_ref() {
             return parts.get(ci).map(|p| p.macros.expansions().clone());

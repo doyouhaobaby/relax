@@ -39,7 +39,7 @@ impl Blocks {
     /// that took the lost brace's partner.
     fn suspicious(&self, src: &[u8]) -> Option<(u32, u32)> {
         let mut blocks: Vec<(u32, u32, bool)> = self.closed.iter().map(|&(o, c)| (o, c, margin(src, o) == margin(src, c))).collect();
-        blocks.sort_by_key(|b| b.0);
+        blocks.sort_unstable_by_key(|b| b.0);
         for i in 0..blocks.len() {
             let (_, close, same) = blocks[i];
             if same {

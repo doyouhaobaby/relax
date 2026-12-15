@@ -58,17 +58,18 @@ impl<'a> Paths<'a> {
         let segs = ast.segs(p.segs);
         // generic arguments of every segment
         for s in segs {
-            if let Some(ga) = ast.gargs(s.args()) {
-                match *ga {
-                    GenericArgs::Angle(l) => for a in ast.list(l) {
-                        match *a {
-                            GenericArg::Type(t) => self.ty(t),
-                            GenericArg::Binding(_, _, t) => self.ty(t),
-                            GenericArg::Constraint(_, _, bs) => self.bounds(bs),
+            if let Some(ga) = ast.gargs(ast.seg_args(*s)) {
+                match ga.kind() {
+                    GenericArgsKind::Angle(l) => for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Type(t) => self.ty(t),
+                            GenericArgKind::Binding(row) => self.ty(ast.row(row).ty),
+                            GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds),
                             _ => {}
                         }
                     },
-                    GenericArgs::Paren(ins, out) => {
+                    GenericArgsKind::Paren(row) => {
+                        let crate::ast::ParenArgsRow { inputs: ins, ret: out } = *ast.row(row);
                         for &t in ast.list(ins) { self.ty(t); }
                         if let Some(t) = out.get() { self.ty(t); }
                     }
@@ -77,7 +78,7 @@ impl<'a> Paths<'a> {
         }
         // a lone type parameter is no item
         if segs.len() == 1 {
-            let n = self.prog.files[self.file as usize].text(segs[0].name);
+            let n = self.prog.files[self.file as usize].seg_text(segs[0]);
             if self.params.iter().any(|x| x == n) || n == "Self" { return; }
         }
         let d = self.tcx.resolve_type_path_def(self.prog, self.file, self.module, p).or_else(|| {
@@ -112,11 +113,11 @@ impl<'a> Paths<'a> {
     }
 }
 
-/// Runs the pass over the impls of the checked crates marked in `own`.
-pub fn check(prog: &Program, tcx: &Tcx, own: &[bool]) {
+/// Runs the pass over the impls of the checked crates marked in `own` the files `files` hold (None: all).
+pub fn check_in(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     for i in 0..prog.defs.len() {
         let d = prog.defs[i];
-        if d.kind != DefKind::Impl || !own.get(d.krate as usize).copied().unwrap_or(false) { continue; }
+        if d.kind != DefKind::Impl || !own.get(d.krate as usize).copied().unwrap_or(false) || !lint::in_files(files, d.file) { continue; }
         let id = DefId(i as u32);
         // the bodies around the impl
         let mut depth = 0;

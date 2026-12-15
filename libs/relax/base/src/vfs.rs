@@ -111,9 +111,27 @@ static ANY_FOLDER: AtomicBool = AtomicBool::new(false);
 static EDITS: RwLock<Option<std::path::PathBuf>> = RwLock::new(None);
 // A verified binary std always reads the store bytes that were compared, even with app edits.
 static FROZEN: RwLock<Vec<String>> = RwLock::new(Vec::new());
+/// A verified std's files the edits folder changed when it was verified ([`verify_std`]): path
+/// (normalized) -> the bytes compared (None: deleted there). Its reads give those, whatever the
+/// edits folder holds later.
+static STD_VIEW: RwLock<BTreeMap<String, Option<Arc<[u8]>>>> = RwLock::new(BTreeMap::new());
+static ANY_STD_VIEW: AtomicBool = AtomicBool::new(false);
+/// The places in the edits folder the program wrote, removed or made ([`relax_vfs_edit`]), and
+/// their folders: a live session tells the program of a file it read that a save changed, never of
+/// its own writes ([`program_edited`]). A game that keeps its store in its home was told of 17 of
+/// its own writes (its objects, their temporary parts, its session files) in its first minute
+/// (11-22).
+static PROGRAM_EDITS: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
 
 /// Verify a complete subtree directly from the store (no disk/edits reads), then protect it
 /// from the app's edit overlay. Paths and bytes use the same digest as the compiler build.
+///
+/// A binary built from a tree with std edits (a lane's own JIT, built when its edits reach the
+/// JIT's inputs) matches the store's std with the edits folder's std files laid over it: those
+/// are compared then, and its reads give the bytes compared ([`STD_VIEW`]). Every run of such a
+/// binary on its lane's overlay fell back to the disk std of the tree it was built in, absent on
+/// another box or once that tree went ("std digest mismatch", then "std/core/lib.rs: No such
+/// file", 11-22).
 pub fn verify_std(path: &str, expected: &str) -> Result<(), String> {
     // process state: built in the kept heap
     let _k = crate::zone_alloc::kept();
@@ -130,20 +148,79 @@ pub fn verify_std(path: &str, expected: &str) -> Result<(), String> {
     if files.is_empty() {
         return Err("mounted commit has no Relax std".into());
     }
-    let actual = crate::std_digest::digest(files);
+    let path = normalize_path(path);
+    let actual = crate::std_digest::digest(files.clone());
+    let mut view = Vec::new();
     if actual != expected {
-        return Err(format!("std digest mismatch (binary {expected}, store {actual})"));
+        view = std_edits(&path);
+        if view.is_empty() {
+            return Err(format!("std digest mismatch (binary {expected}, store {actual})"));
+        }
+        let mut tree: BTreeMap<String, Vec<u8>> = files.into_iter().collect();
+        for (rel, bytes) in &view {
+            match bytes {
+                Some(b) => { tree.insert(rel.clone(), b.to_vec()); }
+                None => { tree.remove(rel); }
+            }
+        }
+        let edited = crate::std_digest::digest(tree.into_iter().collect());
+        if edited != expected {
+            return Err(format!("std digest mismatch (binary {expected}, store {actual}, with its {} edited files {edited})", view.len()));
+        }
     }
     // A nested mount would change what readers see after verification.
-    let path = normalize_path(path);
     if MOUNTS.read().unwrap().iter().any(|m| relative(&m.root, &path).is_some_and(|r| !r.is_empty())) {
         return Err("std contains a nested mount".into());
     }
+    let mut held = STD_VIEW.write().unwrap();
+    held.retain(|p, _| relative(p, &path).is_none());
+    for (rel, bytes) in view {
+        held.insert(format!("{path}/{rel}"), bytes);
+    }
+    ANY_STD_VIEW.store(!held.is_empty(), Ordering::Release);
+    drop(held);
     let mut frozen = FROZEN.write().unwrap();
     if !frozen.contains(&path) {
         frozen.push(path);
     }
     Ok(())
+}
+
+/// The edits folder's files and whiteouts under the std at `path` (normalized), each by its path
+/// in that std: what a tree built with them had there (None: no file). Read only when the store's
+/// std alone does not match.
+fn std_edits(path: &str) -> Vec<(String, Option<Arc<[u8]>>)> {
+    let Some(dir) = EDITS.read().unwrap().clone() else { return Vec::new() };
+    let Some(rel) = outer_rel(path) else { return Vec::new() };
+    let base = if rel.is_empty() { dir.clone() } else { dir.join(&rel) };
+    let mut out = Vec::new();
+    let mut todo = vec![(base, String::new())];
+    while let Some((at, under)) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&at) else { continue };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".makepad-run-") { continue; }
+            let inner = if under.is_empty() { name } else { format!("{under}/{name}") };
+            match e.file_type() {
+                Ok(t) if t.is_dir() => todo.push((e.path(), inner)),
+                Ok(t) if t.is_file() => if let Ok(bytes) = std::fs::read(e.path()) { out.push((inner, Some(Arc::from(bytes)))) },
+                _ => {}
+            }
+        }
+    }
+    let prefix = if rel.is_empty() { String::new() } else { format!("{rel}/") };
+    for gone in deleted_paths(&dir).iter() {
+        if let Some(inner) = gone.strip_prefix(&prefix).filter(|i| !i.is_empty() && !out.iter().any(|(p, _)| p == i)) {
+            out.push((inner.to_string(), None));
+        }
+    }
+    out
+}
+
+/// What a read of `path` gives in a verified std the edits folder changed ([`verify_std`]).
+fn std_view(path: &str) -> Option<Option<Arc<[u8]>>> {
+    if !ANY_STD_VIEW.load(Ordering::Acquire) { return None; }
+    STD_VIEW.read().unwrap().get(&normalize_path(path)).cloned()
 }
 
 /// Serves `root` (a folder that does not exist on disk) from `store` at `commit`.
@@ -175,22 +252,34 @@ pub fn mount_folder(root: &str, folder: &std::path::Path) {
     ANY.store(true, Ordering::Release);
 }
 
+#[inline(always)]
+#[track_caller]
+fn mount_read<T>(table: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    let guard = table.read().unwrap();
+    #[cfg(test)]
+    tests::pause_after_first_mount_read();
+    guard
+}
+
 /// The folder mount whose root is the innermost mount containing `p` (normalized): (root, disk
 /// folder, `p` relative to the root). A store mount inside it wins for its own folder.
 fn folder_mount(p: &str) -> Option<(String, std::path::PathBuf, String)> {
     if !ANY_FOLDER.load(Ordering::Acquire) {
         return None;
     }
-    let folders = FOLDER_MOUNTS.read().unwrap();
+    // MOUNTS before FOLDER_MOUNTS, the order find nests its reads in: opposite orders deadlock
+    // once a writer queues on each (a_folder_mount_is_its_folder_under_another_name).
+    let mounts = mount_read(&MOUNTS);
+    let folders = mount_read(&FOLDER_MOUNTS);
     let (root, dir, rel) = folders.iter().find_map(|(r, d)| relative(p, r).map(|rel| (r, d, rel)))?;
-    if MOUNTS.read().unwrap().iter().any(|m| m.root.len() > root.len() && relative(p, &m.root).is_some()) {
+    if mounts.iter().any(|m| m.root.len() > root.len() && relative(p, &m.root).is_some()) {
         return None;
     }
     Some((root.clone(), dir.clone(), rel.to_string()))
 }
 
 /// The disk path of `path` when it lies under a folder mount.
-fn folder_path(path: &str) -> Option<std::path::PathBuf> {
+pub fn folder_path(path: &str) -> Option<std::path::PathBuf> {
     let (_, dir, rel) = folder_mount(&normalize_path(path))?;
     Some(if rel.is_empty() { dir } else { dir.join(rel) })
 }
@@ -240,6 +329,11 @@ pub fn virtual_of(path: &str) -> std::borrow::Cow<'_, str> {
 /// Whether a folder mount is in place (a shared workspace's run, SHARE).
 pub fn folder_mounted() -> bool {
     ANY_FOLDER.load(Ordering::Acquire)
+}
+
+/// The physical roots served by folder mounts, in their original OS spelling.
+pub fn folder_mount_paths() -> Vec<std::path::PathBuf> {
+    FOLDER_MOUNTS.read().unwrap().iter().map(|(_, disk)| disk.clone()).collect()
 }
 
 /// The disk folders of the folder mounts (a shared workspace's checkout, SHARE), sorted.
@@ -398,10 +492,10 @@ fn relative<'a>(path: &'a str, root: &str) -> Option<&'a str> {
 /// A path whose innermost mount is a folder mount has none ([`folder_path`]).
 fn find(path: &str) -> Option<(Arc<Mount>, String)> {
     let p = normalize_path(path);
-    let m = MOUNTS.read().unwrap();
+    let m = mount_read(&MOUNTS);
     for mount in m.iter() {
         if let Some(rest) = relative(&p, &mount.root) {
-            if ANY_FOLDER.load(Ordering::Acquire) && FOLDER_MOUNTS.read().unwrap().iter().any(|(r, _)| r.len() > mount.root.len() && relative(&p, r).is_some()) {
+            if ANY_FOLDER.load(Ordering::Acquire) && mount_read(&FOLDER_MOUNTS).iter().any(|(r, _)| r.len() > mount.root.len() && relative(&p, r).is_some()) {
                 return None;
             }
             return Some((mount.clone(), rest.to_string()));
@@ -463,15 +557,72 @@ fn edited_file(path: &str) -> Option<std::path::PathBuf> {
 /// The whiteout list changes on disk during a live run; stat it, parse only when it changes.
 static WHITEOUTS: RwLock<Option<(std::path::PathBuf, Option<FileStat>, Arc<BTreeSet<String>>)>> = RwLock::new(None);
 
-fn load_deleted(dir: &std::path::Path) -> BTreeSet<String> {
-    std::fs::read_to_string(dir.join(".makepad-run-deleted")).unwrap_or_default().lines()
-        .filter(|p| !p.is_empty()).map(str::to_string).collect()
+#[cfg(unix)]
+mod fork {
+    use super::*;
+    use std::cell::Cell;
+    use std::path::PathBuf;
+    use std::sync::RwLockWriteGuard as Write;
+
+    // Tuple fields drop in declaration order, the reverse of acquisition.
+    type Guards = (
+        Write<'static, BTreeSet<String>>,
+        Write<'static, Option<(PathBuf, Option<FileStat>, Arc<BTreeSet<String>>)>>,
+        Write<'static, BTreeMap<String, Option<Arc<[u8]>>>>,
+        Write<'static, Vec<String>>,
+        Write<'static, Option<PathBuf>>,
+        Write<'static, Vec<(String, PathBuf)>>,
+        Write<'static, Vec<Arc<Mount>>>,
+    );
+    thread_local! { static HELD: Cell<Option<Guards>> = const { Cell::new(None) }; }
+
+    /// Keep every mount and overlay table writable by the forking thread across a plain fork.
+    pub fn fork_prepare() {
+        let mounts = MOUNTS.write().unwrap_or_else(|e| e.into_inner());
+        let folders = FOLDER_MOUNTS.write().unwrap_or_else(|e| e.into_inner());
+        let edits = EDITS.write().unwrap_or_else(|e| e.into_inner());
+        let frozen = FROZEN.write().unwrap_or_else(|e| e.into_inner());
+        let view = STD_VIEW.write().unwrap_or_else(|e| e.into_inner());
+        let whiteouts = WHITEOUTS.write().unwrap_or_else(|e| e.into_inner());
+        let program = PROGRAM_EDITS.write().unwrap_or_else(|e| e.into_inner());
+        HELD.with(|h| h.set(Some((program, whiteouts, view, frozen, edits, folders, mounts))));
+    }
+
+    /// Release the forking thread's VFS guards in the parent.
+    pub fn fork_parent() { drop(HELD.with(Cell::take)); }
+    /// Release the surviving thread's VFS guards in the child.
+    pub fn fork_child() { drop(HELD.with(Cell::take)); }
+
+    // The compiler's integration test links this crate as an ordinary dependency.
+    #[doc(hidden)]
+    pub fn fork_locks_available(exclusive: bool) -> [bool; 7] {
+        macro_rules! probe { ($lock:ident) => {
+            if exclusive { $lock.try_write().is_ok() } else { $lock.try_read().is_ok() }
+        }; }
+        [probe!(MOUNTS), probe!(FOLDER_MOUNTS), probe!(EDITS), probe!(FROZEN),
+         probe!(STD_VIEW), probe!(WHITEOUTS), probe!(PROGRAM_EDITS)]
+    }
+}
+#[cfg(unix)]
+pub use fork::{fork_prepare, fork_parent, fork_child, fork_locks_available};
+
+/// The edits folder's whiteouts (`.makepad-run-deleted`): each deleted file's place there, as
+/// [`edit_rel`] gives it; none without an edits folder. One read of the list.
+pub fn edits_deleted() -> BTreeSet<String> {
+    EDITS.read().unwrap().clone().map(|d| load_deleted(&d)).unwrap_or_default()
 }
 
-fn save_deleted(dir: &std::path::Path, deleted: &BTreeSet<String>) -> io::Result<()> {
-    let tmp = dir.join(".makepad-run-deleted.tmp");
-    std::fs::write(&tmp, deleted.iter().map(|p| format!("{p}\n")).collect::<String>())?;
-    std::fs::rename(tmp, dir.join(".makepad-run-deleted"))
+fn load_deleted(dir: &std::path::Path) -> BTreeSet<String> {
+    try_load_deleted(dir).unwrap_or_default()
+}
+
+fn try_load_deleted(dir: &std::path::Path) -> io::Result<BTreeSet<String>> {
+    Ok(read_ledger(dir, ".makepad-run-deleted")?.lines()
+        .filter(|p| !p.is_empty()).map(str::to_string).collect())
+}
+
+fn save_deleted(held: &LedgerLock, deleted: &BTreeSet<String>) -> io::Result<()> {
+    held.replace(".makepad-run-deleted", &deleted.iter().map(|p| format!("{p}\n")).collect::<String>())
 }
 
 fn deleted_paths(dir: &std::path::Path) -> Arc<BTreeSet<String>> {
@@ -519,8 +670,10 @@ pub fn release_read(path: Option<&str>) {
     ANY_LANDING_READ.store(!reads.is_empty(), Ordering::Release);
 }
 
-/// What a read of `path` gives while a landing holds it back ([`hold_read`]).
+/// What a read of `path` gives while a landing holds it back ([`hold_read`]), and in a verified
+/// std the edits folder changed ([`std_view`]).
 fn landing_read(path: &std::path::Path) -> Option<Option<Arc<[u8]>>> {
+    if let Some(held) = std_view(&path.to_string_lossy()) { return Some(held); }
     if !ANY_LANDING_READ.load(Ordering::Acquire) { return None; }
     LANDING_READS.lock().unwrap().get(&normalize_path(&path.to_string_lossy())).cloned()
 }
@@ -528,6 +681,10 @@ fn landing_read(path: &std::path::Path) -> Option<Option<Arc<[u8]>>> {
 /// Whether virtual files are writable (an edits folder is set).
 pub fn edits_enabled() -> bool {
     EDITS.read().unwrap().is_some()
+}
+
+pub fn edits_dir() -> Option<std::path::PathBuf> {
+    EDITS.read().unwrap().clone()
 }
 
 /// The edits folder from RELAX_EDITS (the runner sets it per licensed app).
@@ -627,7 +784,8 @@ impl Drop for ReadScope {
 
 #[derive(Default)]
 struct ReadEntry {
-    bytes: OnceLock<Result<Arc<[u8]>, (io::ErrorKind, String)>>,
+    // Keep the spelling used for a direct disk open, even if alias() later moves the entry.
+    bytes: OnceLock<Result<(Arc<[u8]>, Option<String>), (io::ErrorKind, String)>>,
     calls: std::sync::atomic::AtomicUsize,
     opens: std::sync::atomic::AtomicUsize,
 }
@@ -680,18 +838,24 @@ impl ReadSnapshot {
             if self.profile { paths.retired.push((key, entry)); }
         }
     }
-    fn read_shared(&self, path: &std::path::Path) -> io::Result<Arc<[u8]>> {
-        let key = Self::key(&path.to_string_lossy());
-        let (key, entry) = {
+    fn read_shared_with_origin(&self, path: &std::path::Path) -> io::Result<(Arc<[u8]>, bool)> {
+        let orig_key = Self::key(&path.to_string_lossy());
+        let (key, aliased, entry) = {
             let mut paths = self.paths.lock().unwrap();
-            let key = paths.aliases.get(&key).cloned().unwrap_or(key);
+            let aliased = paths.aliases.contains_key(&orig_key);
+            let key = paths.aliases.get(&orig_key).cloned().unwrap_or(orig_key);
             let entry = paths.files.entry(key.clone()).or_default().clone();
-            (key, entry)
+            (key, aliased, entry)
         };
         if self.profile { entry.calls.fetch_add(1, Ordering::Relaxed); }
-        entry.bytes.get_or_init(|| read_uncached(std::path::Path::new(&key), self.profile.then_some(&entry))
-            .map(Arc::from).map_err(|e| (e.kind(), e.to_string())))
-            .as_ref().map(Arc::clone).map_err(|(kind, message)| io::Error::new(*kind, message.clone()))
+        entry.bytes.get_or_init(|| {
+            read_uncached(std::path::Path::new(&key), self.profile.then_some(&entry))
+                .map(|(bytes, direct)| (Arc::from(bytes), direct.then_some(key)))
+                .map_err(|e| (e.kind(), e.to_string()))
+        }).as_ref().map(|(bytes, disk_key)| {
+            let direct = !aliased && disk_key.as_deref().is_some_and(|k| path.to_str() == Some(k));
+            (bytes.clone(), direct)
+        }).map_err(|(kind, message)| io::Error::new(*kind, message.clone()))
     }
     pub fn report(&self) {
         if !self.profile { return; }
@@ -727,13 +891,19 @@ fn read_disk(path: &std::path::Path, entry: Option<&ReadEntry>) -> io::Result<Ve
 /// Immutable file bytes, sharing a bound load snapshot's allocation. Callers
 /// that keep authored sources need not copy the snapshot into another Arc.
 pub fn read_shared(path: impl AsRef<std::path::Path>) -> io::Result<Arc<[u8]>> {
+    read_shared_with_origin(path).map(|(bytes, _)| bytes)
+}
+
+/// Whether these bytes came from a disk open at the requested path. Held, mounted and
+/// redirected inputs still share the normal read snapshot, but cannot back a disk source image.
+pub fn read_shared_with_origin(path: impl AsRef<std::path::Path>) -> io::Result<(Arc<[u8]>, bool)> {
     let path = path.as_ref();
-    if let Some(held) = landing_read(path) { return held.ok_or_else(|| not_found(&path.to_string_lossy())); }
+    if let Some(held) = landing_read(path) { return held.map(|bytes| (bytes, false)).ok_or_else(|| not_found(&path.to_string_lossy())); }
     if whiteout(&path.to_string_lossy()) { return Err(not_found(&path.to_string_lossy())); }
     let result = if let Some(snapshot) = read_snapshot() {
-        snapshot.read_shared(path)
+        snapshot.read_shared_with_origin(path)
     } else {
-        read_uncached(path, None).map(Arc::from)
+        read_uncached(path, None).map(|(bytes, direct)| (Arc::from(bytes), direct))
     };
     if result.is_ok() { crate::why::read(path); }
     result
@@ -750,12 +920,16 @@ pub fn read(path: impl AsRef<std::path::Path>) -> io::Result<Vec<u8>> {
 pub fn read_unheld(path: impl AsRef<std::path::Path>) -> io::Result<Vec<u8>> {
     let path = path.as_ref();
     if whiteout(&path.to_string_lossy()) { return Err(not_found(&path.to_string_lossy())); }
-    let result = if let Some(snapshot) = read_snapshot() { snapshot.read_shared(path).map(|bytes| bytes.to_vec()) } else { read_uncached(path, None) };
+    let result = if let Some(snapshot) = read_snapshot() {
+        snapshot.read_shared_with_origin(path).map(|(bytes, _)| bytes.to_vec())
+    } else {
+        read_uncached(path, None).map(|(bytes, _)| bytes)
+    };
     if result.is_ok() { crate::why::read(path); }
     result
 }
 
-fn read_uncached(path: &std::path::Path, entry: Option<&ReadEntry>) -> io::Result<Vec<u8>> {
+fn read_uncached(path: &std::path::Path, entry: Option<&ReadEntry>) -> io::Result<(Vec<u8>, bool)> {
     let r = read_uncached_inner(path, entry);
     if r.is_ok() {
         note(b'f', path);
@@ -763,23 +937,23 @@ fn read_uncached(path: &std::path::Path, entry: Option<&ReadEntry>) -> io::Resul
     r
 }
 
-fn read_uncached_inner(path: &std::path::Path, entry: Option<&ReadEntry>) -> io::Result<Vec<u8>> {
+fn read_uncached_inner(path: &std::path::Path, entry: Option<&ReadEntry>) -> io::Result<(Vec<u8>, bool)> {
     if !ANY.load(Ordering::Acquire) {
-        return read_disk(path, entry);
+        return read_disk(path, entry).map(|b| (b, true));
     }
     let s = path.to_string_lossy();
-    if let Some(p) = folder_path(&s) { return read_disk(&p, entry); }
+    if let Some(p) = folder_path(&s) { return read_disk(&p, entry).map(|b| (b, false)); }
     if whiteout(&s) { return Err(not_found(&s)); }
     match find(&s) {
-        None => read_disk(path, entry),
-        Some(_) if edited_file(&s).is_some() => read_disk(&edited_file(&s).unwrap(), entry),
+        None => read_disk(path, entry).map(|b| (b, true)),
+        Some(_) if edited_file(&s).is_some() => read_disk(&edited_file(&s).unwrap(), entry).map(|b| (b, false)),
         Some((m, rel)) => {
             let e = m.file(&rel).ok_or_else(|| not_found(&s))?;
             if e.mode == 0o160000 {
                 return Err(not_found(&s));
             }
             match m.store.object(&e.oid)? {
-                Some((_, data)) => Ok(data),
+                Some((_, data)) => Ok((data, false)),
                 None => Err(io::Error::new(io::ErrorKind::InvalidData, format!("{s}: object missing from {}", m.store.path.display()))),
             }
         }
@@ -828,6 +1002,12 @@ fn metadata_inner(path: &std::path::Path) -> io::Result<Metadata> {
         if let Some(edited) = edited_file(&s) { return metadata(edited); }
         let is_dir = mount.is_dir(&rel);
         let entry = mount.file(&rel);
+        // a verified std's edited file: the bytes it was compared with
+        if let Some(held) = std_view(&s) {
+            let len = held.ok_or_else(|| not_found(&s))?.len() as u64;
+            let modified = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(store_time_ns(&mount, entry));
+            return Ok(Metadata { len, modified, is_dir: false, is_file: true, is_symlink: false });
+        }
         if !is_dir && entry.is_none() { return Err(not_found(&s)); }
         return Ok(Metadata {
             len: if is_dir { 0 } else { read(path)?.len() as u64 },
@@ -1138,21 +1318,81 @@ pub fn modified(path: impl AsRef<std::path::Path>) -> Option<std::time::SystemTi
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// What a virtual path's content is fixed by: its mount's store and commit (None on disk, and under
-/// a folder mount: its content names it). Caches that would compare file times compare this
-/// instead.
+/// What a virtual path's content is fixed by: its mount's store and commit, and the edits of it
+/// and below it ([`edits_below`]; None on disk, and under a folder mount: its content names it).
+/// Caches that would compare file times compare this instead: a build script's rerun key (a file
+/// it names), the std a script tool is keyed by. The commit alone kept a script's output across
+/// every overlay edit of what it read.
 pub fn identity(path: &str) -> Option<String> {
+    identity_in(path, false)
+}
+
+/// [`identity`] of a package's folder by cargo's rule for its files: its target folders and
+/// hidden entries at its top are not its files (unitgraph.rs `newest_mtime_pkg`). The rerun key of
+/// a build script that names no input.
+pub fn package_identity(dir: &str) -> Option<String> {
+    identity_in(dir, true)
+}
+
+fn identity_in(path: &str, package: bool) -> Option<String> {
     if !ANY.load(Ordering::Acquire) {
         return None;
     }
     let (m, _) = find(path)?;
-    if whiteout(path) || edited_file(path).is_some() {
+    if std_view(path).is_some() {
         return None;
     }
-    Some(match m.store.range {
+    let mount = match m.store.range {
         Some((offset, len)) => format!("{}@{offset}+{len}@{}", m.store.path.display(), store::hex(&m.commit)),
         None => format!("{}@{}", m.store.path.display(), store::hex(&m.commit)),
+    };
+    Some(match edits_below(path, package) {
+        Some(edits) => format!("{mount}+edits {edits}"),
+        None => mount,
     })
+}
+
+/// The edits of virtual `path` and below it as a key, None when it has none: each file the edits
+/// folder holds there with its length and modification time (cargo's key of a package's files),
+/// and each whiteout there. One walk of the edits folder at that place: the few files edited
+/// there, never the store's files, and none read. `package`: not its top's target folders and
+/// hidden entries ([`package_identity`]).
+fn edits_below(path: &str, package: bool) -> Option<String> {
+    let (at, rel) = edit_path(path)?;
+    let dir = EDITS.read().unwrap().clone()?;
+    // (a name below `rel`, by its part below it; None: not below it)
+    fn below<'a>(rel: &str, d: &'a str) -> Option<&'a str> {
+        if rel.is_empty() { Some(d) } else if d == rel { Some("") } else { d.strip_prefix(rel).and_then(|x| x.strip_prefix('/')) }
+    }
+    let kept = |d: &str| below(&rel, d).is_some_and(|x| !package || !(x.starts_with("target") || x.starts_with('.')));
+    let mut lines = Vec::new();
+    let mut todo = vec![(at, rel.clone())];
+    while let Some((p, r)) = todo.pop() {
+        let Ok(m) = std::fs::metadata(&p) else { continue };
+        if m.is_dir() {
+            let Ok(entries) = std::fs::read_dir(&p) else { continue };
+            for e in entries.flatten() {
+                let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
+                // (the run's own records, at the folder's top)
+                if r.is_empty() && name.starts_with(".makepad-run-") {
+                    continue;
+                }
+                let r = if r.is_empty() { name } else { format!("{r}/{name}") };
+                if kept(&r) {
+                    todo.push((e.path(), r));
+                }
+            }
+        } else {
+            let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+            lines.push(format!("e {r} {} {t}", m.len()));
+        }
+    }
+    lines.extend(deleted_paths(&dir).iter().filter(|d| kept(d)).map(|d| format!("d {d}")));
+    if lines.is_empty() {
+        return None;
+    }
+    lines.sort_unstable();
+    Some(crate::sha256::sha256_hex(lines.join("\n").as_bytes())[..32].to_string())
 }
 
 // ---- the mount table as text (a child process started in a virtual folder mounts the same)
@@ -1378,47 +1618,92 @@ pub extern "C" fn relax_vfs_release(id: u64) {
 
 // ---- edits (RELAX_EDITS): writes into virtual folders
 
-/// The edits folder's records: edited path -> the store blob it was edited from (None: a file
-/// the store did not have).
-fn load_records(dir: &std::path::Path) -> BTreeMap<String, Option<Oid>> {
-    let mut out = BTreeMap::new();
-    if let Ok(t) = std::fs::read_to_string(dir.join(".makepad-run-edits")) {
-        for line in t.lines() {
-            if let Some((rel, oid)) = line.split_once('\t') {
-                out.insert(rel.to_string(), if oid == "new" { None } else { store::from_hex(oid) });
-            }
-        }
-    }
-    out
+fn ledger_temp(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    // Read bindings and temp names both need process-unique sequence numbers. Gaps are fine.
+    let seq = BIND_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{name}.tmp.{}.{seq:x}", std::process::id()))
 }
 
-fn save_records(dir: &std::path::Path, r: &BTreeMap<String, Option<Oid>>) -> io::Result<()> {
+/// The edits folder's cross-process lock, released when the file closes.
+/// Hold it only for ledger I/O and merging, with store and edited-file I/O outside the lock.
+pub struct LedgerLock {
+    dir: std::path::PathBuf,
+    _file: std::fs::File,
+}
+
+impl LedgerLock {
+    pub fn take(dir: &std::path::Path) -> io::Result<Self> {
+        #[cfg(test)]
+        tests::before_ledger_lock();
+        let path = dir.join(".makepad-run-lock");
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)
+            .and_then(|file| { file.lock()?; Ok(file) })
+            .map_err(|e| io::Error::new(e.kind(), format!("edits ledger lock {}: {e}", path.display())))?;
+        Ok(Self { dir: dir.to_path_buf(), _file: file })
+    }
+
+    /// Publishes a complete ledger by renaming a unique temp file into place.
+    pub fn replace(&self, name: &str, text: &str) -> io::Result<()> {
+        let tmp = ledger_temp(&self.dir, name);
+        let result = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, self.dir.join(name)));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+}
+
+fn read_ledger(dir: &std::path::Path, name: &str) -> io::Result<String> {
+    let path = dir.join(name);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(io::Error::new(e.kind(), format!("edits ledger {}: {e}", path.display()))),
+    }
+}
+
+/// The edits folder's records: edited path -> the store blob it was edited from (None: a file
+/// the store did not have).
+fn try_load_records(dir: &std::path::Path) -> io::Result<BTreeMap<String, Option<Oid>>> {
+    let mut out = BTreeMap::new();
+    for line in read_ledger(dir, ".makepad-run-edits")?.lines() {
+        if let Some((rel, oid)) = line.split_once('\t') {
+            out.insert(rel.to_string(), if oid == "new" { None } else { store::from_hex(oid) });
+        }
+    }
+    Ok(out)
+}
+
+fn load_records(dir: &std::path::Path) -> BTreeMap<String, Option<Oid>> {
+    try_load_records(dir).unwrap_or_default()
+}
+
+fn save_records(held: &LedgerLock, r: &BTreeMap<String, Option<Oid>>) -> io::Result<()> {
     let text: String = r.iter().map(|(rel, oid)| format!("{}\t{}\n", rel, oid.as_ref().map(store::hex).unwrap_or_else(|| "new".into()))).collect();
-    let tmp = dir.join(".makepad-run-edits.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, dir.join(".makepad-run-edits"))
+    held.replace(".makepad-run-edits", &text)
 }
 
 static EDIT_LOCK: relax_session::sync::Mutex<()> = relax_session::sync::Mutex::new(());
 
 /// The files `seed_edits` wrote: path -> the store blob written.
-fn load_seeded(dir: &std::path::Path) -> BTreeMap<String, Oid> {
+fn try_load_seeded(dir: &std::path::Path) -> io::Result<BTreeMap<String, Oid>> {
     let mut out = BTreeMap::new();
-    if let Ok(t) = std::fs::read_to_string(dir.join(".makepad-run-seeded")) {
-        for line in t.lines() {
-            if let Some((rel, oid)) = line.split_once('\t').and_then(|(r, o)| Some((r, store::from_hex(o)?))) {
-                out.insert(rel.to_string(), oid);
-            }
+    for line in read_ledger(dir, ".makepad-run-seeded")?.lines() {
+        if let Some((rel, oid)) = line.split_once('\t').and_then(|(r, o)| Some((r, store::from_hex(o)?))) {
+            out.insert(rel.to_string(), oid);
         }
     }
-    out
+    Ok(out)
 }
 
-fn save_seeded(dir: &std::path::Path, s: &BTreeMap<String, Oid>) -> io::Result<()> {
+#[cfg(test)]
+fn load_seeded(dir: &std::path::Path) -> BTreeMap<String, Oid> {
+    try_load_seeded(dir).unwrap_or_default()
+}
+
+fn save_seeded(held: &LedgerLock, s: &BTreeMap<String, Oid>) -> io::Result<()> {
     let text: String = s.iter().map(|(rel, oid)| format!("{}\t{}\n", rel, store::hex(oid))).collect();
-    let tmp = dir.join(".makepad-run-seeded.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, dir.join(".makepad-run-seeded"))
+    held.replace(".makepad-run-seeded", &text)
 }
 
 /// git's blob id of `data`.
@@ -1435,7 +1720,7 @@ pub fn seed_edits(folders: &[String]) -> io::Result<usize> {
     let Some(dir) = EDITS.read().unwrap().clone() else { return Ok(0) };
     let Some(outer) = MOUNTS.read().unwrap().iter().map(|x| x.root.clone()).min_by_key(|r| r.len()) else { return Ok(0) };
     let _g = EDIT_LOCK.lock().unwrap();
-    let mut seeded = load_seeded(&dir);
+    let mut added = BTreeMap::new();
     let records = load_records(&dir);
     let mut wrote = 0;
     for folder in folders {
@@ -1466,12 +1751,15 @@ pub fn seed_edits(folders: &[String]) -> io::Result<usize> {
                 std::fs::create_dir_all(p)?;
             }
             std::fs::write(&disk, &data)?;
-            seeded.insert(rel, e.oid);
+            added.insert(rel, e.oid);
             wrote += 1;
         }
     }
     if wrote > 0 {
-        save_seeded(&dir, &seeded)?;
+        let held = LedgerLock::take(&dir)?;
+        let mut seeded = try_load_seeded(&dir)?;
+        seeded.extend(added);
+        save_seeded(&held, &seeded)?;
     }
     Ok(wrote)
 }
@@ -1494,8 +1782,12 @@ pub fn prepare_edit(path: &str, keep: bool) -> io::Result<std::path::PathBuf> {
     }
     let _g = EDIT_LOCK.lock().unwrap();
     let dir = EDITS.read().unwrap().clone().unwrap();
-    let mut deleted = load_deleted(&dir);
-    if deleted.remove(&rel) { save_deleted(&dir, &deleted)?; }
+    if load_deleted(&dir).contains(&rel) {
+        let held = LedgerLock::take(&dir)?;
+        let mut deleted = try_load_deleted(&dir)?;
+        deleted.remove(&rel);
+        save_deleted(&held, &deleted)?;
+    }
     if disk.is_file() {
         return Ok(disk);
     }
@@ -1504,28 +1796,28 @@ pub fn prepare_edit(path: &str, keep: bool) -> io::Result<std::path::PathBuf> {
     }
     let (m, mrel) = find(path).ok_or_else(|| not_found(path))?;
     let entry = m.file(&mrel).filter(|e| e.mode != 0o160000).cloned();
-    let mut records = load_records(&dir);
-    match &entry {
-        Some(e) => {
-            let data = match m.store.object(&e.oid)? {
-                Some((_, d)) => d,
-                None => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{path}: object missing"))),
-            };
-            let base = dir.join(".makepad-run-base").join(&rel);
-            if let Some(bp) = base.parent() {
-                std::fs::create_dir_all(bp)?;
-            }
-            std::fs::write(&base, &data)?;
-            if keep {
-                std::fs::write(&disk, &data)?;
-            }
-            records.insert(rel.clone(), Some(e.oid));
+    if let Some(e) = &entry {
+        let data = match m.store.object(&e.oid)? {
+            Some((_, d)) => d,
+            None => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{path}: object missing"))),
+        };
+        let base = dir.join(".makepad-run-base").join(&rel);
+        if let Some(bp) = base.parent() {
+            std::fs::create_dir_all(bp)?;
         }
-        None => {
-            records.entry(rel.clone()).or_insert(None);
+        std::fs::write(&base, &data)?;
+        if keep {
+            std::fs::write(&disk, &data)?;
         }
     }
-    save_records(&dir, &records)?;
+    let held = LedgerLock::take(&dir)?;
+    let mut records = try_load_records(&dir)?;
+    if let Some(e) = entry {
+        records.insert(rel, Some(e.oid));
+    } else {
+        records.entry(rel).or_insert(None);
+    }
+    save_records(&held, &records)?;
     Ok(disk)
 }
 
@@ -1539,13 +1831,40 @@ pub fn edits_ledger_stamp() -> Option<(std::time::SystemTime, u64)> {
 }
 
 /// The disk path of `path` in the edits folder when it is an edited file or folder there
-/// (removing or renaming an edited file).
+/// (removing or renaming an edited file). A symlink the run made there is one whether its target
+/// exists or not: removing a dangling one removes the link, as on the disk (it was NotFound, so a
+/// folder holding one could not be removed, 11-25).
 pub fn edited_disk_path(path: &str) -> Option<std::path::PathBuf> {
+    let present = |p: &std::path::Path| p.symlink_metadata().is_ok();
     if let Some(disk) = folder_path(path) {
-        return disk.exists().then_some(disk);
+        return present(&disk).then_some(disk);
     }
     let (p, rel) = edit_path(path)?;
-    (!rel.starts_with(".makepad-run-") && p.exists()).then_some(p)
+    (!rel.starts_with(".makepad-run-") && present(&p)).then_some(p)
+}
+
+/// The disk file a read-only open of the virtual `path` reads, so that it sees later writes as it
+/// would natively: a file the run wrote (its edits folder's copy) or a folder mount's file. None
+/// while a held landing answers the file's reads ([`hold_read`]), which every read then gives
+/// alike, and for a file only the store holds (read from a copy).
+pub fn read_disk_path(path: &str) -> Option<std::path::PathBuf> {
+    if landing_read(std::path::Path::new(path)).is_some() {
+        return None;
+    }
+    edited_disk_path(path)
+}
+
+/// Whether `path`'s edit is gone from the edits folder while the ledger still names it and no
+/// whiteout does: taken back, its ledger not rewritten yet. devhub's ship-done removes such a
+/// file first, then renames the ship's files in, the whiteouts and the ledger last, so until then
+/// the rest of that ship may not be in place.
+pub fn take_back_pending(path: &str) -> bool {
+    let Some((disk, rel)) = edit_path(path) else { return false };
+    if rel.is_empty() || rel.starts_with(".makepad-run-") || disk.exists() {
+        return false;
+    }
+    let Some(dir) = EDITS.read().unwrap().clone() else { return false };
+    load_records(&dir).contains_key(&rel) && !load_deleted(&dir).contains(&rel)
 }
 
 /// The edits folder as one look found it: each file and folder in it (the run's own
@@ -1624,21 +1943,27 @@ pub fn prepare_edit_dir(path: &str) -> io::Result<std::path::PathBuf> {
 /// Returns one line per conflict (for the run's report); nothing when there are no edits.
 pub fn reconcile_edits() -> Vec<String> {
     let Some(dir) = EDITS.read().unwrap().clone() else { return Vec::new() };
-    reconcile_seeded(&dir);
-    if !dir.join(".makepad-run-edits").is_file() {
-        return Vec::new();
+    let mut out: Vec<String> = reconcile_seeded(&dir).into_iter().collect();
+    if let Err(e) = reconcile_records(&dir, &mut out) {
+        out.push(e.to_string());
+    }
+    out
+}
+
+fn reconcile_records(dir: &std::path::Path, out: &mut Vec<String>) -> io::Result<()> {
+    if matches!(dir.join(".makepad-run-edits").try_exists(), Ok(false)) {
+        return Ok(());
     }
     let _g = EDIT_LOCK.lock().unwrap();
-    let mut records = load_records(&dir);
-    let mut deleted = load_deleted(&dir);
-    let mut out = Vec::new();
+    let mut records = try_load_records(dir)?;
+    let mut deleted = try_load_deleted(dir)?;
     let mut changed = false;
     let roots: Vec<String> = {
         let m = MOUNTS.read().unwrap();
         let outer = m.iter().map(|x| x.root.clone()).min_by_key(|r| r.len());
         outer.into_iter().collect()
     };
-    let Some(outer) = roots.first().cloned() else { return Vec::new() };
+    let Some(outer) = roots.first().cloned() else { return Ok(()) };
     for (rel, base) in records.clone() {
         let disk = dir.join(&rel);
         if !disk.is_file() && !deleted.contains(&rel) {
@@ -1693,23 +2018,35 @@ pub fn reconcile_edits() -> Vec<String> {
         }
     }
     if changed {
-        if let Err(e) = save_deleted(&dir, &deleted) { out.push(format!("whiteouts: {e}")); }
-        let _ = save_records(&dir, &records);
+        // Cross-process race left open (a design question): this pass decides from the snapshot it
+        // loaded and changes disk during the pass (renames, removals, rewrites), so a merge at commit
+        // cannot make it safe, and holding the ledger lock for the whole pass would make a UI-thread
+        // writer in another process (a file created in an editor) wait for it. The lock covers only
+        // this save: records another process wrote since the snapshot are lost here.
+        let held = LedgerLock::take(dir)?;
+        if let Err(e) = save_deleted(&held, &deleted) { out.push(format!("whiteouts: {e}")); }
+        let _ = save_records(&held, &records);
     }
-    out
+    Ok(())
 }
 
 /// The seeded files against the release being run: one still holding its seeded blob is brought
 /// to the release's file (removed when the release has none); one whose bytes changed becomes an
 /// edit from its seeded blob (then reconciled as every edit); one removed is forgotten.
-fn reconcile_seeded(dir: &std::path::Path) {
-    let mut seeded = load_seeded(dir);
+fn reconcile_seeded(dir: &std::path::Path) -> Option<String> {
+    let mut seeded = match try_load_seeded(dir) {
+        Ok(s) => s,
+        Err(e) => return Some(e.to_string()),
+    };
     if seeded.is_empty() {
-        return;
+        return None;
     }
-    let Some(outer) = MOUNTS.read().unwrap().iter().map(|x| x.root.clone()).min_by_key(|r| r.len()) else { return };
+    let outer = MOUNTS.read().unwrap().iter().map(|x| x.root.clone()).min_by_key(|r| r.len())?;
     let _g = EDIT_LOCK.lock().unwrap();
-    let mut records = load_records(dir);
+    let mut records = match try_load_records(dir) {
+        Ok(r) => r,
+        Err(e) => return Some(e.to_string()),
+    };
     let mut records_changed = false;
     for (rel, oid) in seeded.clone() {
         let disk = dir.join(&rel);
@@ -1738,23 +2075,60 @@ fn reconcile_seeded(dir: &std::path::Path) {
             }
         }
     }
-    let _ = save_seeded(dir, &seeded);
+    // Cross-process race left open (a design question): this pass decides from the snapshot it
+    // loaded and changes disk during the pass (renames, removals, rewrites), so a merge at commit
+    // cannot make it safe, and holding the ledger lock for the whole pass would make a UI-thread
+    // writer in another process (a file created in an editor) wait for it. The lock covers only
+    // this save: records another process wrote since the snapshot are lost here.
+    let held = match LedgerLock::take(dir) {
+        Ok(held) => held,
+        Err(e) => return Some(e.to_string()),
+    };
+    let _ = save_seeded(&held, &seeded);
     if records_changed {
-        let _ = save_records(dir, &records);
+        let _ = save_records(&held, &records);
+    }
+    None
+}
+
+/// Whether the program wrote, removed or made the edits folder's `rel` (or a file in it, for a
+/// folder): its change there is the program's own, no save's.
+pub fn program_edited(rel: &str) -> bool {
+    PROGRAM_EDITS.read().unwrap().contains(rel)
+}
+
+/// The program's write, removal or new folder at `disk` ([`PROGRAM_EDITS`]): its place in the
+/// edits folder and the folders above it (none for a folder mount's path, which writes in place).
+fn program_edit(disk: &std::path::Path) {
+    let Some(dir) = EDITS.read().unwrap().clone() else { return };
+    let Ok(rel) = disk.strip_prefix(&dir) else { return };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    if PROGRAM_EDITS.read().unwrap().contains(&rel) { return; }
+    let mut edited = PROGRAM_EDITS.write().unwrap();
+    let mut at = rel.as_str();
+    // (a place's folders went in with it)
+    while !at.is_empty() && !edited.contains(at) {
+        edited.insert(at.to_string());
+        at = at.rsplit_once('/').map_or("", |(up, _)| up);
     }
 }
 
 /// std's write into a virtual path (fs_vfs.rs): mode 0 the edited file or folder if any, 1 a
-/// write keeping the content, 2 a write replacing it, 3 a folder. The disk path, held until
-/// `relax_vfs_release`; 0 when the path cannot be written.
+/// write keeping the content, 2 a write replacing it, 3 a folder; and its read-only open, mode 4:
+/// the disk file it opens ([`read_disk_path`]). The disk path, held until `relax_vfs_release`; 0
+/// when there is none (the path cannot be written, or a read-only open reads a copy). A write,
+/// removal or folder (modes 0 to 3) is the program's own ([`program_edited`]).
 pub extern "C" fn relax_vfs_edit(p: *const u8, n: usize, mode: u32, out: *mut *const u8, out_len: *mut usize) -> u64 {
     let path = unsafe { path_arg(p, n) };
     let r = match mode {
         0 => edited_disk_path(path).ok_or_else(|| not_found(path)),
         1 => prepare_edit(path, true),
         2 => prepare_edit(path, false),
-        _ => prepare_edit_dir(path),
+        3 => prepare_edit_dir(path),
+        4 => read_disk_path(path).ok_or_else(|| not_found(path)),
+        _ => Err(io::Error::new(io::ErrorKind::Unsupported, "an unknown edit mode")),
     };
+    if let (Ok(disk), 0..=3) = (&r, mode) { program_edit(disk); }
     match r {
         Ok(d) => hold(d.to_string_lossy().into_owned().into_bytes(), out, out_len),
         Err(_) => 0,
@@ -1768,16 +2142,184 @@ mod test_store;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::Cell, sync::mpsc, thread, time::{Duration, Instant}};
 
     /// The mounts' outermost root and the edits folder are process state: the tests that set
     /// them run one at a time.
     static EDITS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    thread_local! {
+        static FIRST_MOUNT_READ: Cell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = const { Cell::new(None) };
+        static TAKE_HOOK: Cell<Option<fn()>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn before_ledger_lock() {
+        if let Some(hook) = TAKE_HOOK.with(Cell::take) {
+            hook();
+        }
+    }
+
+    const LEDGER_CHILD: &str = "RELAX_VFS_LEDGER_CHILD_STORE";
+
+    #[test]
+    fn ledger_lock_child() {
+        use std::io::Write;
+        let Some(path) = std::env::var_os(LEDGER_CHILD).map(std::path::PathBuf::from) else { return };
+        let _one = EDITS_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let store = Arc::new(Store::open(&path).unwrap().expect("the child opens the parent's fixture store"));
+        let commit = store.index.refs[0].commit;
+        let root = "/ledger-test/vfs/m";
+        mount(root, store, &commit).unwrap();
+        let edits = path.with_extension("edits");
+        set_edits(Some(edits.clone()));
+        let probe = std::fs::OpenOptions::new().write(true).open(edits.join(".makepad-run-lock")).unwrap();
+        match probe.try_lock() {
+            Ok(()) => println!("ledger-lock: taken"),
+            Err(std::fs::TryLockError::WouldBlock) => println!("ledger-lock: would block"),
+            Err(std::fs::TryLockError::Error(e)) => panic!("the child can probe the parent's lock: {e}"),
+        }
+        std::io::stdout().flush().unwrap();
+        drop(probe);
+        TAKE_HOOK.with(|slot| slot.set(Some(|| {
+            println!("ledger-lock: taking");
+            std::io::stdout().flush().unwrap();
+        })));
+        let disk = prepare_edit(&format!("{root}/two.rs"), false).unwrap();
+        std::fs::write(disk, b"edited two").unwrap();
+        set_edits(None);
+        MOUNTS.write().unwrap().retain(|m| m.root != root);
+    }
+
+    #[test]
+    fn a_second_process_is_refused_the_ledger_lock_and_both_records_stay() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        fn next_marker(reader: &mut impl BufRead) -> io::Result<String> {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "child exited before the ledger-lock marker"));
+                }
+                if let Some((_, marker)) = line.split_once("ledger-lock: ") {
+                    return Ok(marker.trim_end().to_string());
+                }
+            }
+        }
+
+        let _one = EDITS_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = test_store::Fixture::new(&[("one.rs", b"one"), ("two.rs", b"two")]);
+        let edits = fixture.store.path.with_extension("edits");
+        std::fs::create_dir(&edits).unwrap();
+        let name = ".makepad-run-edits";
+        assert!(try_load_records(&edits).expect("a missing ledger loads successfully").is_empty(), "a missing ledger has no records");
+        let held = LedgerLock::take(&edits).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "vfs::tests::ledger_lock_child", "--nocapture", "--test-threads=1", "--format=terse"])
+            .env(LEDGER_CHILD, &fixture.store.path).stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let first = ("one.rs".to_owned(), Some(blob_oid(b"one")));
+        let second = ("two.rs".to_owned(), Some(blob_oid(b"two")));
+        let publish = (|| -> io::Result<()> {
+            let probe = next_marker(&mut stdout)?;
+            if probe != "would block" {
+                return Err(io::Error::other(format!("the parent lock must refuse the child; child printed ledger-lock: {probe}")));
+            }
+            let commit = next_marker(&mut stdout)?;
+            if commit != "taking" {
+                return Err(io::Error::other(format!("the child must reach its records commit before the parent publishes; child printed ledger-lock: {commit}")));
+            }
+            let mut records = try_load_records(&edits)?;
+            records.insert(first.0.clone(), first.1);
+            save_records(&held, &records)
+        })();
+        drop(held);
+        let exit = child.wait().unwrap();
+        publish.expect("the child's probe and commit hook precede the parent's publication");
+        assert!(exit.success(), "the child completes its real edit after the parent unlocks: {exit}");
+        assert_eq!(try_load_records(&edits).unwrap(), BTreeMap::from([first, second]), "both records survive the child's commit");
+
+        let a = ledger_temp(&edits, name);
+        let b = ledger_temp(&edits, name);
+        assert_ne!(a, b, "each ledger replacement gets a distinct temp name");
+        let prefix = format!("{name}.tmp.{}.", std::process::id());
+        for path in [a, b] {
+            let seq = path.file_name().unwrap().to_str().unwrap().strip_prefix(&prefix)
+                .expect("the temp name contains the ledger name and decimal process ID");
+            assert!(!seq.is_empty() && seq.bytes().all(|c| c.is_ascii_hexdigit()), "the temp sequence is nonempty hexadecimal");
+        }
+        let path = edits.join(name);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let err = try_load_records(&edits).expect_err("a directory at the ledger path fails the reload");
+        assert_eq!(err.kind(), std::fs::read_to_string(&path).unwrap_err().kind(), "the loader preserves the read error kind");
+        assert!(err.to_string().contains(&format!("edits ledger {}", path.display())), "the read error identifies the ledger path: {err}");
+    }
+
+    pub(super) fn pause_after_first_mount_read() {
+        if let Some((held, release)) = FIRST_MOUNT_READ.with(Cell::take) {
+            held.send(()).unwrap();
+            release.recv().unwrap();
+        }
+    }
+
+    fn paused_mount_lookup(held: mpsc::Sender<()>, lookup: impl FnOnce() + Send + 'static) -> (mpsc::Sender<()>, thread::JoinHandle<()>) {
+        let (release, wait) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            FIRST_MOUNT_READ.with(|p| p.set(Some((held, wait))));
+            lookup();
+        });
+        (release, reader)
+    }
+
+    #[test]
+    fn read_shared_with_origin_tracks_disk_vs_overlays_and_snapshot() {
+        let _one = EDITS_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("relax-vfs-origin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = normalize_path(&dir.join("a").to_string_lossy());
+        let b = normalize_path(&dir.join("b").to_string_lossy());
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let check = |path: &str, expected: &[u8], direct| {
+            let (bytes, origin) = read_shared_with_origin(path).unwrap();
+            assert_eq!((&*bytes, origin), (expected, direct), "{path}");
+        };
+        let root = normalize_path(&dir.join("mount").to_string_lossy());
+        mount_folder(&root, &dir);
+        for bound in [false, true] {
+            let snapshot = ReadSnapshot::new(false);
+            let _scope = bound.then(|| snapshot.bind());
+            for _ in 0..2 {
+                check(&a, b"a", true);
+                check(&format!("{root}/a"), b"a", false);
+            }
+            if bound { check(&format!("{a}/."), b"a", false); }
+            hold_read(&a, Some(Arc::from(&b"held"[..])));
+            check(&a, b"held", false);
+            release_read(Some(&a));
+            check(&a, b"a", true);
+        }
+        for first in [None, Some(&a), Some(&b)] {
+            let snapshot = ReadSnapshot::new(false);
+            let _scope = snapshot.bind();
+            if let Some(first) = first { check(first, if first == &a { b"a" } else { b"b" }, true); }
+            snapshot.alias(a.as_ref(), b.as_ref());
+            let moved = first == Some(&a);
+            check(&a, if moved { b"a" } else { b"b" }, false);
+            check(&b, if moved { b"a" } else { b"b" }, !moved);
+        }
+        FOLDER_MOUNTS.write().unwrap().retain(|m| m.0 != root);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// A held landing's files read as they were before it: changed, removed (still there) and
     /// added (not there yet) alike, through every read; the live watch reads them as they are; a
     /// release gives the disk back.
     #[test]
     fn a_held_landings_files_read_as_they_were_before_it() {
+        let _one = EDITS_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("relax-vfs-landing-hold-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (changed, removed, added) = (dir.join("changed.rs"), dir.join("removed.rs"), dir.join("added.rs"));
@@ -1798,6 +2340,20 @@ mod tests {
         assert_eq!(read(&removed).unwrap(), b"was here", "one release, one file");
         release_read(None);
         assert!(!exists(&removed) && read(&added).unwrap() == b"new");
+        // A read-only open of a held file under a folder mount reads what every other read gives
+        // (std reads the held copy): no disk file while it is held, the disk's after the release.
+        {
+            let root = normalize_path(&dir.join("vfs/share/held").to_string_lossy());
+            mount_folder(&root, &dir);
+            let virt = format!("{root}/changed.rs");
+            assert_eq!(read_disk_path(&virt), Some(dir.join("changed.rs")), "an unheld folder-mount file opens on the disk");
+            hold_read(&virt, Some(Arc::from(&b"before"[..])));
+            assert_eq!(read_disk_path(&virt), None, "a held file has no disk file to open");
+            assert_eq!(read(&virt).unwrap(), b"before");
+            release_read(Some(&virt));
+            assert_eq!(read_disk_path(&virt), Some(dir.join("changed.rs")), "released, it opens on the disk again");
+            FOLDER_MOUNTS.write().unwrap().retain(|m| m.0 != root);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1993,6 +2549,17 @@ mod tests {
     /// dependency's `src/lib.rs` from the checkout's).
     #[test]
     fn a_folder_mount_is_its_folder_under_another_name() {
+        // If the readers deadlock, leave their threads in this test's process so the
+        // remaining VFS tests can still use both mount tables.
+        const CHILD: &str = "RELAX_VFS_MOUNT_ORDER_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "vfs::tests::a_folder_mount_is_its_folder_under_another_name", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("test result: ok. 1 passed"),
+                "folder mount test failed: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
         let _one = EDITS_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join(format!("relax-vfs-folder-{}", std::process::id()));
         let checkout = base.join("checkout");
@@ -2050,9 +2617,62 @@ mod tests {
         mount_text(&format!("{other}\t{}\tdir\n", checkout.display())).unwrap();
         assert_eq!(read_to_string(format!("{other}/Cargo.toml")).unwrap(), "[package]", "the table's text mounts it again");
 
+        let writer_root = format!("{other}/extra");
+        {
+            const DEADLOCK: &str = "deadlock: folder_mount and find took MOUNTS and FOLDER_MOUNTS in opposite orders";
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let remaining = || deadline.saturating_duration_since(Instant::now());
+            let wait_tick = || {
+                let left = remaining();
+                assert!(!left.is_zero(), "{DEADLOCK}");
+                thread::sleep(Duration::from_millis(2).min(left));
+            };
+            let (ready, reached) = mpsc::channel();
+            let wait_ready = || reached.recv_timeout(remaining()).expect(DEADLOCK);
+
+            let (release_a, a) = paused_mount_lookup(ready.clone(), move || {
+                assert_eq!(folder_mount(&lib).unwrap().2, "src/lib.rs");
+            });
+            wait_ready();
+            let nested_file = format!("{inner_root}/src/lib.rs");
+            let (release_b, b) = paused_mount_lookup(ready.clone(), move || {
+                assert_eq!(find(&nested_file).unwrap().1, "src/lib.rs");
+            });
+            wait_ready();
+            // Both readers should hold MOUNTS. Keep the folder writer queued even in
+            // that case. With the old order A itself holds FOLDER_MOUNTS for read.
+            let mounts_first = FOLDER_MOUNTS.try_write().is_ok();
+            let folders = FOLDER_MOUNTS.read().unwrap();
+            let (store_root, store, commit) = (dep_root.clone(), dep.store.clone(), dep.commit);
+            let mounting = ready.clone();
+            let c = thread::spawn(move || {
+                mounting.send(()).unwrap();
+                mount(&store_root, store, &commit).unwrap();
+            });
+            let folder_root = writer_root.clone();
+            let d = thread::spawn(move || {
+                ready.send(()).unwrap();
+                mount_folder(&folder_root, &checkout);
+            });
+            wait_ready();
+            wait_ready();
+            thread::sleep(Duration::from_millis(50).min(remaining()));
+            // Each table still has a reader, so a refused read here observes a queued
+            // writer. A descheduled writer cannot let the old order slip through.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            while MOUNTS.try_read().is_ok() || FOLDER_MOUNTS.try_read().is_ok() { wait_tick(); }
+            drop(folders);
+            release_a.send(()).unwrap();
+            release_b.send(()).unwrap();
+
+            let workers = [a, b, c, d];
+            while !workers.iter().all(thread::JoinHandle::is_finished) { wait_tick(); }
+            for worker in workers { worker.join().unwrap(); }
+            assert!(mounts_first, "both readers must take MOUNTS first even if the backend admits a reader past a queued writer");
+        }
         MOUNTS.write().unwrap().retain(|m| m.root != dep_root && m.root != inner_root);
         let mut folders = FOLDER_MOUNTS.write().unwrap();
-        folders.retain(|(r, _)| *r != root && *r != other);
+        folders.retain(|(r, _)| *r != root && *r != other && *r != writer_root);
         if folders.is_empty() {
             ANY_FOLDER.store(false, Ordering::Release);
         }
@@ -2185,12 +2805,14 @@ mod tests {
         let disk = prepare_edit(&path, true).unwrap();
         assert_eq!(std::fs::read(&disk).unwrap(), bytes);
         std::fs::write(&disk, b"edited").unwrap();
+        let edited_identity = super::identity(&path).unwrap();
+        assert_ne!(edited_identity, identity, "an edit moves the file's identity (a script's rerun key)");
         for root in roots {
             let path = format!("{root}/{file}");
             assert_eq!(read(&path).unwrap(), b"edited");
             assert_eq!(metadata(&path).unwrap().len, 6);
             assert_eq!(edited_disk_path(&path), Some(disk.clone()));
-            assert!(super::identity(&path).is_none());
+            assert_eq!(super::identity(&path).as_ref(), Some(&edited_identity), "{path}: every spelling, one identity");
             assert!(modified(&path).is_some());
             assert_eq!(prepare_edit_dir(&format!("{root}/new-dir")).unwrap(), edits.join("new-dir"));
         }
@@ -2198,6 +2820,23 @@ mod tests {
         let digest = crate::std_digest::digest(vec![("counter.rs".into(), bytes.to_vec())]);
         assert_eq!(verify_std(&format!("{}/examples/counter/src", roots[0]), &digest).unwrap_err(), "std contains a nested mount");
         MOUNTS.write().unwrap().retain(|m| m.commit != nested.commit);
+        // A binary built with std edits (a lane's own JIT): the store's std with the edits
+        // folder's over it is what matches, and its reads give the bytes compared, whatever the
+        // folder holds later; a digest neither matches is refused, naming both.
+        let src = format!("{}/examples/counter/src", roots[0]);
+        let edited = crate::std_digest::digest(vec![("counter.rs".into(), b"edited".to_vec())]);
+        let refused = verify_std(&src, "neither").unwrap_err();
+        assert!(refused.starts_with(&format!("std digest mismatch (binary neither, store {digest}, with its 1 edited files ")), "{refused}");
+        verify_std(&src, &edited).unwrap();
+        std::fs::write(&disk, b"later").unwrap();
+        for root in roots {
+            let path = format!("{root}/{file}");
+            assert_eq!(read(&path).unwrap(), b"edited", "{path}");
+            assert_eq!(metadata(&path).unwrap().len, 6, "{path}");
+            assert!(exists(&path) && is_file(&path) && super::identity(&path).is_none(), "{path}");
+            assert_eq!(prepare_edit(&path, true).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
+        // verified again, it is what that verify compared
         verify_std(&format!("{}/examples/counter/src", roots[0]), &digest).unwrap();
         for root in roots {
             assert_eq!(read(format!("{root}/{file}")).unwrap(), bytes);
@@ -2215,4 +2854,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&HELD, relax_session::sync::Mutex::new(Vec::new()));
     reset(&LANDING_READS, relax_session::sync::Mutex::new(BTreeMap::new()));
     reset(&ANY_LANDING_READ, AtomicBool::new(false));
+    reset(&STD_VIEW, RwLock::new(BTreeMap::new()));
+    reset(&ANY_STD_VIEW, AtomicBool::new(false));
+    reset(&PROGRAM_EDITS, RwLock::new(BTreeSet::new()));
 }

@@ -6,11 +6,172 @@ use std::sync::{Arc, OnceLock};
 // Same-build data: the definition is Copy and contains only enums and integer IDs.
 unsafe impl crate::image::Pod for Def {}
 
+/// The id of a collected Program image's last component, its late names
+const LATE_NAMES: u32 = 0x4c41_5445;
+
 crate::collected_fields!(Def, kind, name, parent, file, item, sub, is_pub, krate, scope);
-crate::collected_fields!(Module, def, lexical_parent, normal, parent_mod, krate, file,
-    types, values, macros, globs, anon_traits, import_pub);
-crate::collected_fields!(ImplData, def, file, item, module, items);
-crate::collected_fields!(Import, module, global, segs, bind, glob, is_pub, done, file, pos, ext, bound);
+
+fn put_sym_def_map(map: &SymMap, w: &mut Vec<u8>) {
+    let mut entries: Vec<(Sym, DefId)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+    entries.sort_unstable_by_key(|&(k, _)| k);
+    crate::collected::put_var(w, entries.len() as u64);
+    let mut prev_k = 0u32;
+    let mut prev_v = 0u32;
+    for (k, v) in entries {
+        crate::collected::put_var(w, (k - prev_k) as u64);
+        crate::collected::put_var(w, crate::collected::zz32(v.0.wrapping_sub(prev_v)));
+        prev_k = k;
+        prev_v = v.0;
+    }
+}
+
+fn get_sym_def_map(r: &mut Decode<'_>) -> Option<SymMap> {
+    let n = usize::try_from(crate::collected::get_var(r)?).ok()?;
+    if n > r.bytes.len() { return None; }
+    let mut map = SymMap::default();
+    map.reserve(n);
+    let mut prev_k = 0u32;
+    let mut prev_v = 0u32;
+    for _ in 0..n {
+        let dk = u32::try_from(crate::collected::get_var(r)?).ok()?;
+        let dv = crate::collected::unzz32(crate::collected::get_var(r)?);
+        let k = prev_k.checked_add(dk)?;
+        let v = prev_v.wrapping_add(dv);
+        map.insert(k, DefId(v));
+        prev_k = k;
+        prev_v = v;
+    }
+    Some(map)
+}
+
+impl Codec for Module {
+    fn put(&self, w: &mut Vec<u8>) {
+        let flags = (self.lexical_parent.is_some() as u8)
+            | ((self.parent_mod.is_some() as u8) << 1)
+            | ((!self.types.is_empty() as u8) << 2)
+            | ((!self.values.is_empty() as u8) << 3)
+            | ((!self.macros().is_empty() as u8) << 4)
+            | ((!self.globs().is_empty() as u8) << 5)
+            | ((!self.anon_traits().is_empty() as u8) << 6)
+            | ((self.extra.as_ref().is_some_and(|e| !e.import_pub.is_empty()) as u8) << 7);
+        flags.put(w);
+        crate::collected::put_var(w, self.def.0 as u64);
+        if let Some(lp) = self.lexical_parent { crate::collected::put_var(w, lp as u64); }
+        crate::collected::put_var(w, self.normal as u64);
+        if let Some(pm) = self.parent_mod { crate::collected::put_var(w, pm as u64); }
+        crate::collected::put_var(w, self.krate as u64);
+        crate::collected::put_var(w, self.file as u64);
+        if !self.types.is_empty() { put_sym_def_map(&self.types, w); }
+        if !self.values.is_empty() { put_sym_def_map(&self.values, w); }
+        if let Some(e) = &self.extra {
+            if flags & 16 != 0 { put_sym_def_map(&e.macros, w); }
+            if flags & 32 != 0 { e.globs.put(w); }
+            if flags & 64 != 0 { e.anon_traits.put(w); }
+            if flags & 128 != 0 { e.import_pub.put(w); e.import_vis.put(w); }
+        }
+    }
+    fn get(r: &mut Decode<'_>) -> Option<Self> {
+        let flags = u8::get(r)?;
+        let def = DefId(u32::try_from(crate::collected::get_var(r)?).ok()?);
+        let lexical_parent = if flags & 1 != 0 { Some(u32::try_from(crate::collected::get_var(r)?).ok()?) } else { None };
+        let normal = u32::try_from(crate::collected::get_var(r)?).ok()?;
+        let parent_mod = if flags & 2 != 0 { Some(u32::try_from(crate::collected::get_var(r)?).ok()?) } else { None };
+        let krate = u32::try_from(crate::collected::get_var(r)?).ok()?;
+        let file = u32::try_from(crate::collected::get_var(r)?).ok()?;
+        let types = if flags & 4 != 0 { get_sym_def_map(r)? } else { Default::default() };
+        let values = if flags & 8 != 0 { get_sym_def_map(r)? } else { Default::default() };
+        let extra = if flags & (16 | 32 | 64 | 128) != 0 {
+            let mut e = Box::<ModExtra>::default();
+            if flags & 16 != 0 { e.macros = get_sym_def_map(r)?; }
+            if flags & 32 != 0 { e.globs = Codec::get(r)?; }
+            if flags & 64 != 0 { e.anon_traits = Codec::get(r)?; }
+            if flags & 128 != 0 { e.import_pub = Codec::get(r)?; e.import_vis = Codec::get(r)?; }
+            Some(e)
+        } else { None };
+        Some(Self { def, lexical_parent, normal, parent_mod, krate, file, types, values, extra })
+    }
+}
+
+impl Codec for ImplData {
+    fn put(&self, w: &mut Vec<u8>) {
+        crate::collected::put_var(w, self.def.0 as u64);
+        crate::collected::put_var(w, self.file as u64);
+        crate::collected::put_var(w, self.item.0 as u64);
+        crate::collected::put_var(w, self.module as u64);
+        crate::collected::put_var(w, self.items.len() as u64);
+        let mut prev = self.def.0;
+        for &d in &self.items {
+            crate::collected::put_var(w, crate::collected::zz32(d.0.wrapping_sub(prev)));
+            prev = d.0;
+        }
+    }
+    fn get(r: &mut Decode<'_>) -> Option<Self> {
+        let def = DefId(u32::try_from(crate::collected::get_var(r)?).ok()?);
+        let file = u32::try_from(crate::collected::get_var(r)?).ok()?;
+        let item = ItemId(u32::try_from(crate::collected::get_var(r)?).ok()?);
+        let module = u32::try_from(crate::collected::get_var(r)?).ok()?;
+        let n = usize::try_from(crate::collected::get_var(r)?).ok()?;
+        if n > r.bytes.len() { return None; }
+        let mut items = Vec::with_capacity(n);
+        let mut prev = def.0;
+        for _ in 0..n {
+            let cur = prev.wrapping_add(crate::collected::unzz32(crate::collected::get_var(r)?));
+            items.push(DefId(cur));
+            prev = cur;
+        }
+        Some(Self { def, file, item, module, items })
+    }
+}
+
+impl Codec for Import {
+    fn put(&self, w: &mut Vec<u8>) {
+        let flags = (self.global as u8)
+            | ((self.glob as u8) << 1)
+            | ((self.is_pub as u8) << 2)
+            | ((self.done as u8) << 3)
+            | ((self.ext as u8) << 4)
+            | ((self.bind.is_some() as u8) << 5);
+        flags.put(w);
+        self.bound.put(w);
+        crate::collected::put_var(w, self.module as u64);
+        crate::collected::put_var(w, self.file as u64);
+        crate::collected::put_var(w, self.pos as u64);
+        if let Some(bind) = self.bind { crate::collected::put_var(w, bind as u64); }
+        crate::collected::put_var(w, self.segs.len() as u64);
+        for &(kind, sym) in &self.segs {
+            let tag = match kind {
+                SegKind::Ident => 0u64, SegKind::SelfValue => 1, SegKind::SelfType => 2,
+                SegKind::Super => 3, SegKind::Crate => 4,
+            };
+            crate::collected::put_var(w, ((sym as u64) << 3) | tag);
+        }
+    }
+    fn get(r: &mut Decode<'_>) -> Option<Self> {
+        let flags = u8::get(r)?;
+        if flags & !0x3f != 0 { return None; }
+        let bound = u8::get(r)?;
+        let module = u32::try_from(crate::collected::get_var(r)?).ok()?;
+        let file = u32::try_from(crate::collected::get_var(r)?).ok()?;
+        let pos = u32::try_from(crate::collected::get_var(r)?).ok()?;
+        let bind = if flags & 32 != 0 { Some(u32::try_from(crate::collected::get_var(r)?).ok()?) } else { None };
+        let n = usize::try_from(crate::collected::get_var(r)?).ok()?;
+        if n > r.bytes.len() { return None; }
+        let mut segs = Vec::with_capacity(n);
+        for _ in 0..n {
+            let v = crate::collected::get_var(r)?;
+            let kind = match v & 7 {
+                0 => SegKind::Ident, 1 => SegKind::SelfValue, 2 => SegKind::SelfType,
+                3 => SegKind::Super, 4 => SegKind::Crate, _ => return None,
+            };
+            let sym = u32::try_from(v >> 3).ok()?;
+            segs.push((kind, sym));
+        }
+        Some(Self {
+            module, global: flags & 1 != 0, segs, bind, glob: flags & 2 != 0,
+            is_pub: flags & 4 != 0, done: flags & 8 != 0, file, pos, ext: flags & 16 != 0, bound,
+        })
+    }
+}
 
 /// Binding tables read in place from the image (ImageMap).
 macro_rules! tables { ($op:ident) => { $op!(block_mods, block_owner, item_defs, node_id_to_def_id, legacy_const_args, def_id_to_node_id, impl_trait_in_trait_data, associated_types_for_impl_traits, opaque_to_rpitit, opaque_types_defined_by, trait_item_def_id, def_disambiguators, child_definitions); }; }
@@ -50,7 +211,7 @@ impl Program {
     pub fn seed_collected_symbols(&mut self, saved: &Self) {
         self.syms = Interner::default();
         for s in saved.syms.names() { self.syms.intern(s); }
-        for s in &saved.syms.late.lock().unwrap_or_else(|e| e.into_inner()).1 { self.syms.intern_late(s); }
+        for s in saved.syms.late_names() { self.syms.intern_late(s); }
     }
 
     /// The on-demand definitions of the retained crates that sit after the suffix start
@@ -136,7 +297,7 @@ impl Program {
         // retained rows of its image: ImageMap::remove_from; the retained crates' on-demand tail
         // goes by its definitions' own rows)
         let tail: Vec<DefId> = (s.defs..self.defs.len()).map(|i| DefId(i as u32)).filter(|&d| (self.def(d).krate as usize) < crates).collect();
-        self.node_id_to_def_id.remove_from((s.files as u128) << 64);
+        self.node_id_to_def_id.remove_from((s.files as u128) << 35);
         for &t in &tail {
             if let Some(&node) = self.def_id_to_node_id.get(&t) {
                 if self.node_id_to_def_id.get(&node) == Some(&t) { self.node_id_to_def_id.remove(&node); }
@@ -162,17 +323,18 @@ impl Program {
         self.repeat_expr_counts.remove_from(s.defs as u128);
         self.collected_definitions.remove_from(s.defs as u128);
         self.legacy_call_names.retain(|d, _| (d.0 as usize) < s.defs);
-        self.def_disambiguators.remove_from((s.defs as u128) << 64);
+        self.def_disambiguators.remove_from((s.defs as u128) << 39);
         for &(parent, first) in &relink.ordinals {
             let key = (parent, DefKind::AnonConst, None);
             if first == 0 { self.def_disambiguators.remove(&key); } else { self.def_disambiguators.insert(key, first); }
         }
         // (child keys lead with the parent: ImageKey of (DefId, DefKind, Option<Sym>, u32))
-        self.child_definitions.remove_from((s.defs as u128) << 96);
+        self.child_definitions.remove_from((s.defs as u128) << 71);
+        self.body_defs.truncate(s.defs);
         let mut parents: Vec<DefId> = tail.iter().map(|&t| self.def(t).parent).filter(|&p| p != NO_DEF && (p.0 as usize) < s.defs).collect();
         parents.sort_unstable_by_key(|p| p.0); parents.dedup();
         for p in parents {
-            self.child_definitions.remove_in((p.0 as u128) << 96, ((p.0 as u128) + 1) << 96, |_, child| (child.0 as usize) >= s.defs);
+            self.child_definitions.remove_in((p.0 as u128) << 71, ((p.0 as u128) + 1) << 71, |_, child| (child.0 as usize) >= s.defs);
         }
         self.crates.truncate(crates);
         self.load_recipe.truncate(crates);
@@ -183,14 +345,18 @@ impl Program {
         };
         self.mods.truncate(s.mods); self.variants.truncate(s.variants);
         self.impls.truncate(s.impls); self.traits.truncate(s.traits); self.imports.truncate(s.imports);
-        self.files.truncate(s.files); self.file_paths.truncate(s.files);
+        self.files.truncate(s.files);
+        self.recount_lazy_files();
+        self.file_pre_defs.retain(|&f, _| (f as usize) < s.files);
+        self.rsim_ext_cache.retain(|&m, _| (m as usize) < s.mods);
+        self.file_paths.truncate(s.files);
         self.file_crate.truncate(s.files); self.file_blocks.truncate(s.files);
         self.global_asms.retain(|&(f, _, m)| (f as usize) < s.files && (m as usize) < s.mods);
         self.lines_loaded = s.lines;
         self.reload = OnceLock::new();
         self.block_mods.retain(|(f, _), m| (*f as usize) < s.files && (*m as usize) < s.mods);
         self.block_owner.remove_from(s.mods as u128);
-        self.item_defs.remove_from((s.files as u128) << 64);
+        self.item_defs.remove_from((s.files as u128) << 32);
         self.imports_of_module.retain(|m, _| (*m as usize) < s.mods);
         self.part_interned.get_mut().ok()?.retain(|(f, _)| (*f as usize) < s.files);
         self.front_ahead.truncate(crates); self.front_restored.truncate(crates);
@@ -272,11 +438,7 @@ impl Program {
                 || d.scope as usize >= self.mods.len() || d.file as usize >= self.files.len()
                 || (d.parent != NO_DEF && d.parent.0 as usize >= self.defs.len())) { return None; }
         let mut w = Vec::new();
-        6u32.put(&mut w);
-        let late = self.syms.late.lock().unwrap_or_else(|e| e.into_inner());
-        late.1.len().put(&mut w);
-        for s in &late.1 { s.to_string().put(&mut w); }
-        drop(late);
+        8u32.put(&mut w);
         self.crates.len().put(&mut w);
         for c in &self.crates {
             c.name.put(&mut w); c.root_mod.put(&mut w); c.edition.put(&mut w);
@@ -328,6 +490,17 @@ impl Program {
         lists!(list);
         self.repeat_expr_counts.write_image(&mut image, &mut id);
         self.collected_definitions.write_image(&mut image, &mut id);
+        // the late names last: a body parsed meanwhile (a lazy compile beside a capture under a
+        // front read) interns its expansions' names and marks its part interned, which the head
+        // above records; its names are here then too. The list only grows: a longer one is harmless.
+        let mut names = Vec::new();
+        let late = self.syms.late_names();
+        late.len().put(&mut names);
+        for s in late {
+            s.len().put(&mut names);
+            names.extend_from_slice(s.as_bytes());
+        }
+        image.add_bytes(LATE_NAMES, names);
         Some(image)
     }
 
@@ -364,12 +537,28 @@ impl Program {
         note("repeat_expr_counts", self.repeat_expr_counts.adopt(t, retired));
         let t = crate::collected::ImageSet::read_image(&image, &mut k, &mut id)?;
         note("collected_definitions", self.collected_definitions.adopt(t, retired));
-        (k == image.len()).then_some(())
+        // (then the late names)
+        (k + 1 == image.len()).then_some(())
     }
 
+    /// As `restore_collected_batch`, its files restored one by one in file order: `file(index,
+    /// crate, the crate's cfg, metadata)`.
     pub fn restore_collected(
         session: &Arc<crate::Session>, bytes: &'static [u8], pre: &[crate::preload::PreCrate],
         mut file: impl FnMut(usize, u32, &CfgSet, &mut FileMeta) -> Option<ParsedFile>,
+    ) -> Option<Self> {
+        Self::restore_collected_batch(session, bytes, pre, |crates, metas| {
+            metas.into_iter().enumerate().map(|(i, (k, mut meta))| Some(Arc::new(file(i, k, &crates[k as usize].cfg, &mut meta)?))).collect()
+        })
+    }
+
+    /// The program of a collected image. `files` restores all its files at once: it gets the
+    /// crates and, per file in file order, its crate (an index into them) and its metadata, and
+    /// gives the parsed files in that order (None: one did not restore, and neither does the
+    /// program). The caller may restore them on several threads.
+    pub fn restore_collected_batch(
+        session: &Arc<crate::Session>, bytes: &'static [u8], pre: &[crate::preload::PreCrate],
+        files: impl FnOnce(&[CrateInfo], Vec<(u32, FileMeta)>) -> Option<Vec<Arc<ParsedFile>>>,
     ) -> Option<Self> {
         let started = std::time::Instant::now();
         let phase = |name: &str| if crate::preload::trace() {
@@ -377,16 +566,21 @@ impl Program {
         };
         let image = crate::image::Reader::new(bytes)?;
         let mut r = Decode::new(image.bytes(0, 0)?);
-        if u32::get(&mut r)? != 6 { return None; }
+        if u32::get(&mut r)? != 8 { return None; }
         let mut p = Program::new(session);
         p.syms = Interner::from_image(&image, 3, 3)?;
-        for s in Vec::<String>::get(&mut r)? { p.syms.intern_late(&s); }
+        // the late names are the image's last component (collected_writer_with)
+        let mut late = Decode::new(image.bytes(image.len().checked_sub(1)?, LATE_NAMES)?);
+        for s in Vec::<String>::get(&mut late)? { p.syms.intern_late(&s); }
+        if !late.bytes.is_empty() { return None; }
         phase("symbols");
         let n = usize::get(&mut r)?;
         if n > r.bytes.len() || n != pre.len() { return None; }
         let contexts = crate::source_context::Context::for_crates(pre, p.sources.clone(), session);
         p.load_recipe = pre.to_vec();
-        for context in contexts {
+        let context_count = contexts.len();
+        for (i, context) in contexts.into_iter().enumerate() {
+            let pc = pre.get(i).unwrap_or_else(|| panic!("restore_collected: {context_count} contexts but {} recipe crates", pre.len()));
             let name = Codec::get(&mut r)?;
             let root_mod = Codec::get(&mut r)?;
             let edition = Codec::get(&mut r)?;
@@ -398,7 +592,7 @@ impl Program {
             context.restore_fingerprint(selection_hash);
             p.crates.push(CrateInfo {
                 name, root_mod, edition, recursion_limit: 128, deps, cfg: CfgSet { set, session: session.clone() },
-                proc_macro, is_bin: false, harness: false, validate: false, rustc_laid: false, relaxed: OnceLock::new(), export_opt_level: OnceLock::new(), features: OnceLock::new(), impl_view: OnceLock::new(), root_path, context,
+                proc_macro, is_bin: pc.is_bin, harness: pc.harness, validate: false, rustc_laid: false, relaxed: OnceLock::new(), export_opt_level: OnceLock::new(), features: OnceLock::new(), impl_view: OnceLock::new(), root_path, context,
             });
         }
         macro_rules! get { ($($f:ident),+) => { $(p.$f = Codec::get(&mut r)?;)+ }; }
@@ -417,13 +611,15 @@ impl Program {
         lists!(list);
         p.repeat_expr_counts = crate::collected::ImageSet::read_image(&image, &mut k, &mut id)?;
         p.collected_definitions = crate::collected::ImageSet::read_image(&image, &mut k, &mut id)?;
-        if k != image.len() { return None; }
+        // (then the late names, read first)
+        if k + 1 != image.len() { return None; }
         phase("bindings");
         let n = usize::get(&mut r)?;
         if n != p.file_paths.len() || n != p.file_crate.len() || n != p.file_blocks.len() { return None; }
-        p.files.reserve(n);
+        let mut metas = Vec::with_capacity(n);
+        let mut seeds: Vec<(u128, u128)> = Vec::with_capacity(n);
         for i in 0..n {
-            let mut meta = FileMeta {
+            let meta = FileMeta {
                 path: p.file_paths[i].clone(), module: String::new(), hash: Codec::get(&mut r)?, numbering: Codec::get(&mut r)?,
                 edition: Codec::get(&mut r)?, src_len: Codec::get(&mut r)?, token_input: Codec::get(&mut r)?,
                 lazy: { let n = usize::get(&mut r)?; crate::parser::FileLazy::mapped(r.take(n)?) }, shared: false,
@@ -432,9 +628,21 @@ impl Program {
                 replay: Default::default(),
             };
             let k = p.file_crate[i];
-            let c = p.crates.get(k as usize)?;
-            p.files.push(Arc::new(file(i, k, &c.cfg, &mut meta)?));
+            if k as usize >= p.crates.len() { return None; }
+            seeds.push((meta.hash, meta.numbering));
+            metas.push((k, meta));
         }
+        phase("file metadata");
+        p.files = files(&p.crates, metas)?;
+        if p.files.len() != n { return None; }
+        // each file's source hash as the recording run wrote it (`source_hash` of this text and
+        // path), and its numbering: the cache's file identities take them instead of hashing
+        // every file again
+        for (i, (h, num)) in seeds.into_iter().enumerate() {
+            p.files[i].seed_source_hash(p.file_paths[i].clone(), h);
+            p.files[i].seed_numbering(num);
+        }
+        p.recount_lazy_files();
         phase("files");
         for krate in &mut p.crates {
             krate.recursion_limit = recursion_limit(&p.files[p.mods[krate.root_mod as usize].file as usize]);
@@ -450,6 +658,8 @@ impl Program {
 }
 
 impl crate::collected::ImageKey for crate::def_collector::NodeId {
+    const BITS: u32 = 35;
+    const RECONSTRUCT: bool = true;
     fn image_key(&self) -> u128 {
         use crate::def_collector::NodeId::*;
         let (tag, id) = match *self {
@@ -458,14 +668,38 @@ impl crate::collected::ImageKey for crate::def_collector::NodeId {
         };
         tag << 32 | id as u128
     }
+    fn from_image_key(key: u128) -> Option<Self> {
+        use crate::def_collector::NodeId::*;
+        let id = key as u32;
+        Some(match key >> 32 {
+            0 => AnonConst(ExprId(id)), 1 => InlineConst(ExprId(id)), 2 => OpaqueTy(TyId(id)),
+            3 => AsyncReturn(ItemId(id)), 4 => AsyncBody(ItemId(id)), 5 => Closure(ExprId(id)),
+            6 => Field(id), _ => return None,
+        })
+    }
 }
 impl crate::collected::ImageKey for (DefId, DefKind, Option<Sym>) {
+    const BITS: u32 = 71;
+    const RECONSTRUCT: bool = true;
     fn image_key(&self) -> u128 {
-        ((self.0.0 as u128) << 64) | (def_kind_key(self.1) << 33) | self.2.map_or(0, |s| s as u128 + 1)
+        ((self.0.0 as u128) << 39) | (def_kind_key(self.1) << 33) | self.2.map_or(0, |s| s as u128 + 1)
+    }
+    fn from_image_key(key: u128) -> Option<Self> {
+        let parent = DefId(u32::try_from(key >> 39).ok()?);
+        let kind = def_kind_from_key((key >> 33) & 0x3f)?;
+        let raw_sym = key & ((1u128 << 33) - 1);
+        let sym = if raw_sym == 0 { None } else { Some(u32::try_from(raw_sym - 1).ok()?) };
+        Some((parent, kind, sym))
     }
 }
 impl crate::collected::ImageKey for (DefId, DefKind, Option<Sym>, u32) {
+    const BITS: u32 = 103;
+    const RECONSTRUCT: bool = true;
     fn image_key(&self) -> u128 { (self.0, self.1, self.2).image_key() << 32 | self.3 as u128 }
+    fn from_image_key(key: u128) -> Option<Self> {
+        let (p, dk, sym) = <(DefId, DefKind, Option<Sym>)>::from_image_key(key >> 32)?;
+        Some((p, dk, sym, key as u32))
+    }
 }
 
 fn def_kind_key(kind: DefKind) -> u128 {
@@ -492,6 +726,170 @@ fn def_kind_key(kind: DefKind) -> u128 {
         DefKind::Closure => 19,
         DefKind::Field => 20,
         DefKind::MacroRules => 21,
-        DefKind::Prim(p) => 22 | ((p as u128) << 8),
+        DefKind::Prim(p) => 22 + p as u128,
+    }
+}
+
+fn def_kind_from_key(k: u128) -> Option<DefKind> {
+    Some(match k {
+        0 => DefKind::Mod,
+        1 => DefKind::Fn,
+        2 => DefKind::Struct,
+        3 => DefKind::Union,
+        4 => DefKind::Enum,
+        5 => DefKind::Variant,
+        6 => DefKind::Const,
+        7 => DefKind::Static,
+        8 => DefKind::Trait,
+        9 => DefKind::Impl,
+        10 => DefKind::TypeAlias,
+        11 => DefKind::AssocFn,
+        12 => DefKind::AssocConst,
+        13 => DefKind::AssocTy,
+        14 => DefKind::ForeignFn,
+        15 => DefKind::ForeignStatic,
+        16 => DefKind::ForeignTy,
+        17 => DefKind::AnonConst,
+        18 => DefKind::OpaqueTy,
+        19 => DefKind::Closure,
+        20 => DefKind::Field,
+        21 => DefKind::MacroRules,
+        22 => DefKind::Prim(Prim::Bool),
+        23 => DefKind::Prim(Prim::Char),
+        24 => DefKind::Prim(Prim::Str),
+        25 => DefKind::Prim(Prim::I8),
+        26 => DefKind::Prim(Prim::I16),
+        27 => DefKind::Prim(Prim::I32),
+        28 => DefKind::Prim(Prim::I64),
+        29 => DefKind::Prim(Prim::I128),
+        30 => DefKind::Prim(Prim::Isize),
+        31 => DefKind::Prim(Prim::U8),
+        32 => DefKind::Prim(Prim::U16),
+        33 => DefKind::Prim(Prim::U32),
+        34 => DefKind::Prim(Prim::U64),
+        35 => DefKind::Prim(Prim::U128),
+        36 => DefKind::Prim(Prim::Usize),
+        37 => DefKind::Prim(Prim::F32),
+        38 => DefKind::Prim(Prim::F64),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod collected_key_tests {
+    use super::*;
+    use crate::collected::ImageKey;
+    use crate::def_collector::{LegacyConstArgs, LegacyOwner, NodeId};
+
+    #[test]
+    fn image_keys_round_trip_and_fit_compact_widths() {
+        let nodes = [
+            NodeId::AnonConst(ExprId(0)), NodeId::AnonConst(ExprId(u32::MAX)),
+            NodeId::InlineConst(ExprId(7)), NodeId::OpaqueTy(TyId(99)),
+            NodeId::AsyncReturn(ItemId(3)), NodeId::AsyncBody(ItemId(4)),
+            NodeId::Closure(ExprId(555)), NodeId::Field(12345),
+        ];
+        for n in nodes {
+            let k = (42u32, n).image_key();
+            assert!(k <= u64::MAX as u128, "small file + NodeId fits in u64");
+            assert_eq!(<(u32, NodeId)>::from_image_key(k), Some((42u32, n)));
+            let wide = (u32::MAX, n).image_key();
+            assert_eq!(<(u32, NodeId)>::from_image_key(wide), Some((u32::MAX, n)));
+        }
+        let all_kinds: Vec<DefKind> = [
+            DefKind::Mod, DefKind::Fn, DefKind::Struct, DefKind::Union, DefKind::Enum, DefKind::Variant,
+            DefKind::Const, DefKind::Static, DefKind::Trait, DefKind::Impl, DefKind::TypeAlias,
+            DefKind::AssocFn, DefKind::AssocConst, DefKind::AssocTy, DefKind::ForeignFn,
+            DefKind::ForeignStatic, DefKind::ForeignTy, DefKind::AnonConst, DefKind::OpaqueTy,
+            DefKind::Closure, DefKind::Field, DefKind::MacroRules,
+        ].into_iter().chain(PRIMS.iter().map(|&(_, p)| DefKind::Prim(p))).collect();
+        for kind in all_kinds {
+            for sym in [None, Some(0), Some(123_456), Some(crate::program::LATE_SYM + 9), Some(u32::MAX)] {
+                let d3 = (DefId(500_000), kind, sym);
+                let k3 = d3.image_key();
+                assert!(k3 <= u64::MAX as u128, "normal DefId + DefKind + Option<Sym> fits in u64");
+                assert_eq!(<(DefId, DefKind, Option<Sym>)>::from_image_key(k3), Some(d3));
+                let d3_max = (DefId(u32::MAX), kind, sym);
+                assert_eq!(<(DefId, DefKind, Option<Sym>)>::from_image_key(d3_max.image_key()), Some(d3_max));
+                let d4 = (DefId(500_000), kind, sym, 77u32);
+                assert_eq!(<(DefId, DefKind, Option<Sym>, u32)>::from_image_key(d4.image_key()), Some(d4));
+            }
+        }
+    }
+
+    #[test]
+    fn compact_codecs_round_trip() {
+        // LegacyOwner: empty (2-3 bytes!) and populated
+        let empty_owner = LegacyOwner { file: 4200, ranges: vec![], calls: Default::default(), children: vec![], restricted: vec![] };
+        let eb = crate::crate_image::encode(&empty_owner);
+        assert!(eb.len() <= 3, "empty LegacyOwner should encode in <=3 bytes, got {}", eb.len());
+        let eback: LegacyOwner = crate::crate_image::decode(&eb).unwrap();
+        assert_eq!(eback.file, 4200);
+        assert!(eback.ranges.is_empty() && eback.calls.is_empty() && eback.children.is_empty() && eback.restricted.is_empty());
+
+        let mut calls = HashMap::default();
+        calls.insert(ExprId(9), LegacyConstArgs { callee: DefId(3), positions: vec![1], const_args: vec![ExprId(10)], value_args: vec![ExprId(11)], invalid: false });
+        let full_owner = LegacyOwner { file: 7, ranges: vec![(1, 20)], calls, children: vec![(ExprId(10), DefId(88))], restricted: vec![4, 8] };
+        let fb = crate::crate_image::encode(&full_owner);
+        let fback: LegacyOwner = crate::crate_image::decode(&fb).unwrap();
+        assert_eq!((fback.file, &fback.ranges, &fback.children, &fback.restricted), (7, &vec![(1, 20)], &vec![(ExprId(10), DefId(88))], &vec![4, 8]));
+        assert_eq!(fback.calls[&ExprId(9)].callee, DefId(3));
+
+        // ImplData
+        let imp = ImplData { def: DefId(100), file: 12, item: ItemId(34), module: 5, items: vec![DefId(101), DefId(102), DefId(99), DefId(105)] };
+        let ib = crate::crate_image::encode(&imp);
+        let iback: ImplData = crate::crate_image::decode(&ib).unwrap();
+        assert_eq!((iback.def, iback.file, iback.item, iback.module, iback.items), (imp.def, imp.file, imp.item, imp.module, imp.items));
+
+        // Import
+        let im = Import { module: 9, global: true, segs: vec![(SegKind::Crate, 1), (SegKind::Ident, 200), (SegKind::Super, 3)], bind: Some(400), glob: false, is_pub: true, done: true, file: 15, pos: 9876, ext: false, bound: 3 };
+        let imb = crate::crate_image::encode(&im);
+        let imback: Import = crate::crate_image::decode(&imb).unwrap();
+        assert_eq!((imback.module, imback.global, &imback.segs, imback.bind, imback.glob, imback.is_pub, imback.done, imback.file, imback.pos, imback.ext, imback.bound),
+            (im.module, im.global, &im.segs, im.bind, im.glob, im.is_pub, im.done, im.file, im.pos, im.ext, im.bound));
+
+    }
+
+    #[test]
+    fn module_size_and_codec_wire_roundtrip() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<Module>(), 56);
+        fn roundtrip(m: &Module, flags: u8) -> Module {
+            let bytes = crate::crate_image::encode(m);
+            assert_eq!(bytes[0], flags, "module wire flags");
+            let back: Module = crate::crate_image::decode(&bytes).unwrap();
+            assert_eq!((back.def, back.normal, back.krate, back.file, back.lexical_parent, back.parent_mod),
+                (m.def, m.normal, m.krate, m.file, m.lexical_parent, m.parent_mod));
+            assert_eq!((&back.types, &back.values, back.macros()), (&m.types, &m.values, m.macros()));
+            assert_eq!((back.globs(), back.anon_traits()), (m.globs(), m.anon_traits()));
+            assert_eq!(back.extra.as_ref().map(|e| (&e.import_pub, &e.import_vis)),
+                m.extra.as_ref().map(|e| (&e.import_pub, &e.import_vis)));
+            assert_eq!(crate::crate_image::encode(&back), bytes);
+            back
+        }
+        let mut m = Module { def: DefId(1), normal: 0, krate: 2, file: 3, lexical_parent: None, parent_mod: Some(0),
+            types: SymMap::default(), values: SymMap::default(), extra: None };
+        assert_eq!(crate::crate_image::encode(&m), [2, 1, 0, 0, 2, 3]);
+        assert!(roundtrip(&m, 2).extra.is_none());
+
+        // The original wire order sorts symbols and delta-encodes symbols and definitions.
+        m.types.insert(20, DefId(48));
+        m.types.insert(10, DefId(50));
+        assert_eq!(crate::crate_image::encode(&m), [6, 1, 0, 0, 2, 3, 2, 10, 100, 10, 3]);
+        assert!(roundtrip(&m, 6).extra.is_none());
+
+        m.anon_traits_mut().push((DefId(7), true));
+        roundtrip(&m, 6 | 64);
+        m.lexical_parent = Some(3);
+        for i in 0..9 { m.values.insert(i, DefId(i + 63)); }
+        m.macros_mut().insert(100, DefId(19));
+        m.globs_mut().extend([(DefId(4), None), (DefId(5), Some(3))]);
+        m.set_import_pub((10, true), IMPORT_PUB, None);
+        m.set_import_pub((10, false), IMPORT_RESTRICTED, Some(7));
+        let back = roundtrip(&m, 255);
+        assert!(matches!(back.values.0.as_deref(), Some(SymMapInner::Large(_))));
+        assert_eq!(back.import_vis_get(&(10, false)), Some(7));
+        m.set_import_pub((10, false), IMPORT_PUB, None);
+        assert_eq!(roundtrip(&m, 255).import_vis_get(&(10, false)), None);
     }
 }

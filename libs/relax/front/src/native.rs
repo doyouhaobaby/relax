@@ -10,8 +10,8 @@
 //! their build scripts run verbatim: `cargo check --release -p <package> --message-format=json`
 //! in the run's workspace, same Cargo.lock, same cargo flags. Cargo's `RUSTC_WRAPPER` is this
 //! executable (`wrapper`): it compiles with the real rustc only what the native scripts need (the
-//! scripts of the native packages and their build-dependency closure) and answers every other
-//! crate with empty outputs, so cargo decides features, cfgs and env for the whole graph and
+//! scripts of the native packages and their build-dependency closure, host units only) and
+//! answers every other crate with empty outputs, so cargo decides features, cfgs and env for the whole graph and
 //! Relax compiles the Rust. Target scripts query Relax's compiler interface even when Cargo
 //! compiles their executable; scripts feeding native host dependencies query the native rustc.
 //! Cargo's `build-script-executed` messages give the cfgs, rustc-env and
@@ -269,7 +269,7 @@ fn hash_dir(dir: &std::path::Path, h: &mut u64) {
         Ok(rd) => rd.flatten().collect(),
         Err(_) => return,
     };
-    entries.sort_by_key(|e| e.file_name());
+    entries.sort_unstable_by_key(|e| e.file_name());
     for e in entries {
         let n = e.file_name();
         let n = n.to_string_lossy();
@@ -295,11 +295,11 @@ fn hash_dir(dir: &std::path::Path, h: &mut u64) {
 fn resolved_packages_key<'a>(raw: impl IntoIterator<Item = &'a crate::unitgraph::RawUnit>) -> u64 {
     let mut packages: Vec<_> = raw.into_iter().map(|unit| {
         let mut features = unit.features.clone();
-        features.sort();
+        features.sort_unstable();
         features.dedup();
         ((crate::dirs::anchored(&unit.pkg.0).into_owned(), unit.pkg.1.clone(), unit.pkg.2.clone()), features)
     }).collect();
-    packages.sort();
+    packages.sort_unstable();
     packages.dedup();
     fnv(format!("{packages:?}").as_bytes(), 0xcbf29ce484222325)
 }
@@ -312,7 +312,7 @@ fn closure_path_dirs(raw: &[crate::unitgraph::RawUnit], names: &[String], native
         .filter(|u| u.path_source && names.binary_search(&u.pkg.1).is_ok() && !natives.contains(&u.pkg.0.as_str()))
         .map(|u| u.pkg.0.clone())
         .collect();
-    dirs.sort();
+    dirs.sort_unstable();
     dirs.dedup();
     dirs
 }
@@ -353,7 +353,8 @@ struct Plan {
 fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
     let pk = |bs: &BuildScript| g.pkg[bs.krate].clone();
     // packages whose script runs for real: the native ones and the build-dependency closure of
-    // those; packages whose lib compiles for real: that closure
+    // those; packages whose lib compiles for real (its host unit: the wrapper stubs a target one):
+    // that closure
     let mut script_pkgs: Vec<String> = Vec::new();
     let mut lib_pkgs: Vec<String> = Vec::new();
     for &s in seeds {
@@ -371,8 +372,8 @@ fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
             }
         }
     }
-    script_pkgs.sort();
-    lib_pkgs.sort();
+    script_pkgs.sort_unstable();
+    lib_pkgs.sort_unstable();
     // cargo flags without `--release` (cargo check runs the release profile below)
     let flags: Vec<String> = req.cargo_flags.iter().filter(|f| f.as_str() != "--release").cloned().collect();
 
@@ -403,7 +404,7 @@ fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
         // (vfs: a shared workspace's config is a folder mount's file)
         native_env.push((file.clone(), crate::vfs::read_to_string(&file).unwrap_or_default().into_bytes()));
     }
-    native_env.sort();
+    native_env.sort_unstable();
     for (k, v) in native_env {
         h = fnv(k.as_bytes(), h);
         h = fnv(b"\0", h);
@@ -422,11 +423,11 @@ fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
     let mut native_packages: Vec<_> = seeds.iter().map(|&s| {
         let bs = &g.build_scripts[s];
         let mut features = bs.features.clone();
-        features.sort();
+        features.sort_unstable();
         features.dedup();
         (pk(bs), features, g.crates[bs.krate].registry)
     }).collect();
-    native_packages.sort();
+    native_packages.sort_unstable();
     native_packages.dedup();
     let mut names: Vec<String> = Vec::new();
     for ((dir, name, ver), features, registry) in native_packages {
@@ -444,7 +445,7 @@ fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
     for dir in closure_path_dirs(&g.raw, &script_pkgs, &native_dirs) {
         hash_package_dir(&dir, &mut h);
     }
-    names.sort();
+    names.sort_unstable();
     names.dedup();
     let dir = format!("{}/native/{:016x}", req.relax_dir, h);
     let messages_path = format!("{}/messages.jsonl", dir);
@@ -724,7 +725,7 @@ fn declared_env(out_dir: &str) -> Vec<(String, Option<String>)> {
     let mut names: Vec<&str> = output.lines().filter_map(|l| {
         l.strip_prefix("cargo::").or_else(|| l.strip_prefix("cargo:"))?.strip_prefix("rerun-if-env-changed=")
     }).map(str::trim_end).collect();
-    names.sort();
+    names.sort_unstable();
     names.dedup();
     names.into_iter().map(|k| (k.to_string(), std::env::var(k).ok())).collect()
 }
@@ -875,7 +876,7 @@ fn optimize_later(g: &Graph, req: &Request, exe: std::path::PathBuf, flags: &[&S
     let (workspace, package, relax_dir, triple, resolvable) = (req.workspace.to_string(), req.package.to_string(), req.relax_dir.to_string(), req.triple.to_string(), req.resolvable);
     let said = |o: &Outputs| -> Vec<(usize, bool, Vec<String>, Vec<(String, String)>)> {
         let mut v: Vec<_> = o.scripts.iter().map(|s| (s.krate, s.host, s.cfgs.clone(), s.env.clone())).collect();
-        v.sort();
+        v.sort_unstable();
         v
     };
     let want = said(fast);
@@ -915,9 +916,71 @@ fn run_cargo(g: &Graph, req: &Request, exe: &std::path::Path, flags: &[&String],
     run_cargo_with(&g.pkg, &script_table(g), req.workspace, req.package, req.relax_dir, req.triple, exe, flags, script_pkgs, lib_pkgs, seeds, tier)
 }
 
+/// The workspace lockfiles this process's own native builds keep: cargo brings the lock up to date,
+/// and makes one in a tree without it (module doc). Per lockfile, how many cargo runs of theirs are
+/// on it now, and its stamp (modified time, length) as the last of them left it. That lock is the
+/// run's own doing, no edit of the person's: the live watcher takes it as it is (reload.rs; a
+/// fixture's first run made its lock beside the running program, and the watcher said "1
+/// manifest(s) changed" in the program's output).
+static OWN_LOCKS: std::sync::Mutex<Vec<OwnLock>> = std::sync::Mutex::new(Vec::new());
+
+type Stamp = Option<(std::time::SystemTime, u64)>;
+
+struct OwnLock {
+    path: std::path::PathBuf,
+    running: u32,
+    left: Stamp,
+}
+
+/// What this process's own native builds did to the lockfile `path` ([`OWN_LOCKS`]).
+#[derive(Debug, PartialEq)]
+pub enum OwnLockState {
+    /// a cargo of theirs runs on it now: what the file says may still change
+    Building,
+    /// the stamp it had when the last of them returned
+    Left(Stamp),
+}
+
+/// [`OwnLockState`] of `path`; None when no native build of this process ran cargo on it.
+pub fn own_lock(path: &str) -> Option<OwnLockState> {
+    let path = std::path::Path::new(path);
+    let locks = OWN_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.iter().find(|l| l.path == path).map(|l| if l.running > 0 { OwnLockState::Building } else { OwnLockState::Left(l.left) })
+}
+
+/// One cargo run's hold on its workspace's lockfile ([`OWN_LOCKS`]): from before cargo starts to
+/// the lock's stamp once cargo has returned, whichever way the build ends.
+struct LockRun(std::path::PathBuf);
+
+impl LockRun {
+    fn start(workspace: &str) -> LockRun {
+        let path = std::path::Path::new(workspace).join("Cargo.lock");
+        let mut locks = OWN_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        match locks.iter_mut().find(|l| l.path == path) {
+            Some(l) => l.running += 1,
+            None => locks.push(OwnLock { path: path.clone(), running: 1, left: None }),
+        }
+        LockRun(path)
+    }
+}
+
+impl Drop for LockRun {
+    fn drop(&mut self) {
+        let left = std::fs::metadata(&*crate::vfs::on_disk(&self.0.to_string_lossy())).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+        let mut locks = OWN_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        // (a run's end in place may have cleared the list while this cargo ran)
+        match locks.iter_mut().find(|l| l.path == self.0) {
+            Some(l) => { l.running = l.running.saturating_sub(1); l.left = left; }
+            None => locks.push(OwnLock { path: self.0.clone(), running: 0, left }),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_cargo_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<String>)], workspace: &str, package: &str, relax_dir: &str, triple: &str, exe: &std::path::Path,
     flags: &[&String], script_pkgs: &[String], lib_pkgs: &[String], seeds: &[usize], tier: Tier) -> Result<String, String> {
+    // (cargo metadata and cargo check below may each write the lock)
+    let _lock = LockRun::start(workspace);
     // Cargo does not track the wrapper's selection environment. An empty stub
     // from another selection must never count as a fresh real library.
     let selection = selection_key(script_pkgs, lib_pkgs, c_toolchain());
@@ -1049,7 +1112,7 @@ fn run_cargo_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<St
                 let is_lib = j.get("target").and_then(|t| t.get("kind")).is_some_and(|k| k.arr().iter().any(|x| x.str() == "lib" || x.str() == "rlib"));
                 if is_lib {
                     let mut cargo_feats: Vec<String> = j.get("features").map(|a| a.arr().iter().map(|x| x.str().to_string()).collect()).unwrap_or_default();
-                    cargo_feats.sort();
+                    cargo_feats.sort_unstable();
                     cargo_sets.push((n.clone(), v.clone(), cargo_feats));
                 }
             }
@@ -1063,7 +1126,7 @@ fn run_cargo_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<St
             continue;
         }
         let mut ours = scripts_of[s].1.clone();
-        ours.sort();
+        ours.sort_unstable();
         if !built.iter().any(|c| **c == ours) {
             return Err(format!("--allow-c: cargo and Relax resolve `{} {}` with different features (cargo {:?}, relax {:?})", p.1, p.2, built, ours));
         }
@@ -1748,13 +1811,19 @@ pub fn wrapper() -> Option<i32> {
     };
     let is_print = rest.iter().any(|a| a == "--print" || a.starts_with("--print=") || a == "-vV" || a == "--version");
     let name = value("--crate-name");
+    // a unit cargo builds for the program's target (`--target`, which run_cargo_with always
+    // passes; cargo gives it no host unit): no native script runs it, so it is a stub, whatever its
+    // package. A package of the scripts' build-dependency closure that the program depends on too
+    // has one; built for real, it needed the target's own std, which a toolchain may not have
+    // (Windows: x86_64-pc-windows-gnu's beside an msvc toolchain, E0463 at the first such crate)
+    let target_unit = rest.iter().any(|a| a == "--target" || a.starts_with("--target="));
     let real = is_print || match &name {
         None => true,
         Some(n) if n == "___" => true,
         Some(n) => {
             let pkg = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
             let list = |v: &str| std::env::var(v).unwrap_or_default().split(',').any(|x| x == pkg);
-            if n.starts_with("build_script_") { scripts.split(',').any(|x| x == pkg) } else { list("RELAX_NATIVE_LIBS") }
+            if n.starts_with("build_script_") { scripts.split(',').any(|x| x == pkg) } else { !target_unit && list("RELAX_NATIVE_LIBS") }
         }
     };
     if real {
@@ -2013,11 +2082,14 @@ fn native_key_follows_the_resolved_closure_and_its_path_sources() {
             host: None, proc_macro: false, bin: false, harness: false, build_script: false, version: "1.0.0".into(), registry: false, host_only: false }],
         root: 0,
         build_scripts: vec![BuildScript { krate: 0, also: Vec::new(), src_path: at("n/build.rs"), edition: 2021,
-            features: n_features.iter().map(|f| f.to_string()).collect(), build_deps: vec![(3, "h".into()), (4, "cc".into())], links_deps: Vec::new(), kept: false, profile: crate::resolve::ScriptProfile::RUN, host: false }],
+            features: n_features.iter().map(|f| f.to_string()).collect(), build_deps: vec![(3, "h".into()), (4, "cc".into())], links_deps: Vec::new(), kept: false, wants_units: false, profile: crate::resolve::ScriptProfile::RUN, host: false }],
+        build_units: None,
         pkg: vec![(at("n"), "n".into(), "1.0.0".into())],
         cfgs: vec![Vec::new()],
         env: vec![Vec::new()],
         link_libs: Vec::new(),
+        link_search: Vec::new(),
+        workspace_root: String::new(),
         native: None,
         raw: vec![
             unit(root, at(root), &[], &[1, 5], true),
@@ -2261,6 +2333,8 @@ fn the_native_library_links_with_the_programs_c_compiler_linker() {
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
     reset(&STARTED, std::sync::atomic::AtomicBool::new(false));
+    // the next run snapshots its inputs anew (a cargo still running adds its lock back as it ends)
+    OWN_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     // read again by the next run: the toolchain may have been updated in between
     reset(&C_TOOLCHAIN, std::sync::OnceLock::new());
 }

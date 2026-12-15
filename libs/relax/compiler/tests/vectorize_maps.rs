@@ -465,3 +465,219 @@ fn vectorized_maps() {
     println!("| fails {}", fails);
     assert_eq!(fails, 0);
 }
+
+macro_rules! dot_chunks {
+    ($name:ident, $ty:ty) => {
+        #[inline(never)]
+        fn $name<const N: usize>(a: &[$ty], b: &[$ty]) -> [$ty; N] {
+            let mut acc = [-0.0; N];
+            for (a, b) in a.chunks_exact(N).zip(b.chunks_exact(N)) {
+                for i in 0..N {
+                    acc[i] += a[i] * b[i];
+                }
+            }
+            acc
+        }
+    };
+}
+dot_chunks!(dot_f32, f32);
+dot_chunks!(dot_f64, f64);
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[inline(never)]
+fn dot_stride8(a: &[f32], b: &[f32]) -> [f32; 8] {
+    #[cfg(target_arch = "aarch64")]
+    use core::arch::aarch64::{vaddq_f32 as add, vdupq_n_f32 as splat, vld1q_f32 as load, vmulq_f32 as mul, vst1q_f32 as store};
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::{_mm_add_ps as add, _mm_set1_ps as splat, _mm_loadu_ps as load, _mm_mul_ps as mul, _mm_storeu_ps as store};
+    let len = a.len().min(b.len());
+    unsafe {
+        let (mut lo, mut hi) = (splat(-0.0), splat(-0.0));
+        let mut i = 0;
+        while i + 8 <= len {
+            lo = add(lo, mul(load(a.as_ptr().add(i)), load(b.as_ptr().add(i))));
+            hi = add(hi, mul(load(a.as_ptr().add(i + 4)), load(b.as_ptr().add(i + 4))));
+            i += 8;
+        }
+        let mut acc = [0.0; 8];
+        store(acc.as_mut_ptr(), lo);
+        store(acc.as_mut_ptr().add(4), hi);
+        acc
+    }
+}
+
+#[inline(never)]
+fn shifted_pair(x: u64) -> (u64, u64) {
+    (x << 2, x.wrapping_add(4) << 2)
+}
+
+#[inline(never)]
+fn stepped_tail(mut i: u64, end: u64) -> u64 {
+    let mut count = 0;
+    loop {
+        count += 1;
+        i = i.wrapping_add(8);
+        if i > end { return count; }
+    }
+}
+
+#[inline(never)]
+fn escaped_lanes(input: &[f32]) -> [f32; 8] {
+    let mut acc = [0.0; 8];
+    for chunk in input.chunks_exact(8) {
+        for i in 0..8 { acc[i] += chunk[i]; }
+        black_box(&mut acc)[0] += 3.0;
+    }
+    acc
+}
+
+#[test]
+fn fixed_lane_dot_bits() {
+    let x = black_box(u64::MAX - 2);
+    assert_eq!(shifted_pair(x), (u64::MAX - 11, 4));
+    assert_eq!(stepped_tail(black_box(u64::MAX - 3), 16), 3);
+    assert_eq!(stepped_tail(black_box(0), 32), 5);
+    assert_eq!(escaped_lanes(black_box(&[2.0; 16])), [10.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0]);
+    let mut a = [0.0f32; 66];
+    let mut b = [0.0f32; 66];
+    let mut ad = [0.0f64; 66];
+    let mut bd = [0.0f64; 66];
+    for i in 0..66 {
+        let t = (i as f64 - 33.0) / 7.0;
+        let scale = if i % 3 == 0 { -2.0 } else { 1.0 };
+        a[i] = [t as f32, -0.0, f32::from_bits(1), f32::MAX, f32::NAN, t as f32, -1.0, 0.5][i % 8];
+        ad[i] = [t, -0.0, f64::from_bits(1), f64::MAX, f64::NAN, t, -1.0, 0.5][i % 8];
+        // Keep the sign of an overflowing lane stable across chunks.
+        b[i] = if i % 8 == 4 { 2.0 } else { scale as f32 };
+        bd[i] = b[i] as f64;
+    }
+    for n in [0, 1, 7, 8, 9, 15, 16, 65] {
+        let first = &a[..n];
+        let second = &b[1..];
+        let mut four = [-0.0f32; 4];
+        let mut eight = [-0.0f32; 8];
+        let mut double = [-0.0f64; 4];
+        for i in 0..n / 4 * 4 {
+            four[i % 4] += black_box(first[i] * second[i]);
+            double[i % 4] += black_box(ad[i] * bd[i + 1]);
+            if i < n / 8 * 8 { eight[i % 8] += black_box(first[i] * second[i]); }
+        }
+        let p = dot_f32::<4>(first, second).map(f32::to_bits);
+        let q = dot_f32::<8>(first, second).map(f32::to_bits);
+        let r = dot_f64::<4>(&ad[..n], &bd[1..]).map(f64::to_bits);
+        assert_eq!(p, four.map(f32::to_bits), "f32x4, length {n}");
+        assert_eq!(q, eight.map(f32::to_bits), "f32x8, length {n}");
+        assert_eq!(r, double.map(f64::to_bits), "f64x4, length {n}");
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        assert_eq!(dot_stride8(first, second).map(f32::to_bits), q, "intrinsic, length {n}");
+        println!("| dot {n} {p:x?} {q:x?} {r:x?}");
+    }
+}
+
+#[inline(never)]
+fn zip_copy<T: Copy>(dst: &mut [T], src: &[T]) {
+    for (d, s) in dst.iter_mut().zip(src) { *d = *s; }
+}
+
+#[test]
+fn paired_stream_tails() {
+    let src: Vec<f32> = (0..69).map(|i| (i as f32 - 22.0) * 0.125).collect();
+    let words: Vec<_> = src.iter().map(|x| x.to_bits()).collect();
+    let wide: Vec<_> = words.iter().map(|&w| (u64::from(w) << 32) + u64::from(!w)).collect();
+    let doubles: Vec<_> = src.iter().map(|&x| f64::from(x)).collect();
+    for n in 0..=65 {
+        let mut actual = [7.0; 69];
+        let mut expected = actual;
+        mul_add(&mut actual[1..1+n], &src[2..2+n], 1.25);
+        mul_add_ref(&mut expected[1..1+n], &src[2..2+n], 1.25);
+        assert_eq!(actual, expected);
+        let mut copied = [0xdeadbeef; 69];
+        let mut reference = copied;
+        zip_copy(&mut copied[2..], &words[1..1+n]);
+        reference[2..2+n].copy_from_slice(&words[1..1+n]);
+        assert_eq!(copied, reference);
+        let mut wide_copy = [u64::MAX; 69];
+        zip_copy(&mut wide_copy[1..], &wide[2..2+n]);
+        assert_eq!(&wide_copy[1..1+n], &wide[2..2+n]);
+        assert_eq!(wide_copy[n+1], u64::MAX);
+        let mut sums = [7.0f64; 69];
+        for (a, b) in sums[1..1+n].iter_mut().zip(&doubles[2..]) { *a += *b; }
+        for i in 0..n { assert_eq!(sums[i+1].to_bits(), (7.0 + doubles[i+2]).to_bits()); }
+    }
+}
+
+#[inline(never)]
+fn grid_f64(out: &mut [f64], n: usize, bias: f64) {
+    for i in 0..n {
+        let x = i as f64 + bias;
+        out[i] = x.abs().sqrt().max(x).min(bias);
+    }
+}
+
+#[inline(never)]
+fn grid_f32(out: &mut [f32], n: usize, bias: f32) {
+    for i in 0..n {
+        let x = i as f32 + bias;
+        out[i] = x.abs().sqrt().max(x).min(bias);
+    }
+}
+
+#[inline(never)]
+fn grid_indices_f64(mut dst: &mut [f64], mut i: u64, end: u64) {
+    while i < end {
+        let Some((first, rest)) = dst.split_first_mut() else { break };
+        *first = i.wrapping_add(3) as f64;
+        dst = rest;
+        i += 1;
+    }
+}
+
+#[inline(never)]
+fn grid_indices_f32<const SIGNED: bool>(mut dst: &mut [f32], mut i: u64, end: u64) {
+    while i < end {
+        let Some((first, rest)) = dst.split_first_mut() else { break };
+        *first = if SIGNED { (i as i64) as f32 } else { i.wrapping_add(3) as f32 };
+        dst = rest;
+        i += 1;
+    }
+}
+
+#[test]
+fn load_free_grid_tails() {
+    let mut hash = 0u64;
+    for n in [0, 1, 2, 3, 25] {
+        for b in [0.0f64, -0.0, 1.5, f64::from_bits(1), f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let a = if b.to_bits() == 1 { f32::from_bits(1) } else { b as f32 };
+            let mut doubles = [13.0; 26];
+            let mut singles = [13.0; 26];
+            grid_f64(&mut doubles, n, black_box(b));
+            grid_f32(&mut singles, n, black_box(a));
+            for i in 0..26 {
+                let x = black_box(i as f64) + b;
+                let y = black_box(i as f32) + a;
+                let d = if i < n { x.abs().sqrt().max(x).min(b) } else { 13.0 };
+                let s = if i < n { y.abs().sqrt().max(y).min(a) } else { 13.0 };
+                assert_eq!(doubles[i].to_bits(), d.to_bits());
+                assert_eq!(singles[i].to_bits(), s.to_bits());
+                hash = hash.rotate_left(9) ^ doubles[i].to_bits() ^ singles[i].to_bits() as u64;
+            }
+        }
+    }
+    for start in [0, (1 << 24) - 8, (1 << 24) + 1, (1 << 52) - 8,
+        (1 << 53) - 8, (1 << 53) + 1, i64::MAX as u64 - 8, u64::MAX - 25] {
+        let mut d = [0.0; 25];
+        let mut s = [0.0; 25];
+        grid_indices_f64(&mut d, black_box(start), start + 25);
+        let mut signed = [0.0; 25];
+        grid_indices_f32::<false>(&mut s, black_box(start), start + 25);
+        grid_indices_f32::<true>(&mut signed, black_box(start), start + 25);
+        for j in 0..25 {
+            let i = black_box(start + j as u64);
+            assert_eq!(d[j].to_bits(), (i.wrapping_add(3) as f64).to_bits());
+            assert_eq!(s[j].to_bits(), (i.wrapping_add(3) as f32).to_bits());
+            assert_eq!(signed[j].to_bits(), ((i as i64) as f32).to_bits());
+            hash = hash.rotate_left(9) ^ d[j].to_bits() ^ u64::from(s[j].to_bits());
+        }
+    }
+    println!("grid {hash:016x}");
+}

@@ -3,14 +3,54 @@
 // ported from N:rustc_middle/src/ty/consts/int.rs @8d1a764
 use crate::program::DefId;
 use crate::types::{BoundVar, DebruijnIndex, RegionId, TyId, Types, UniverseIndex};
+use crate::CachePadded;
+use relax_session::sync::Mutex;
 use std::num::NonZeroU8;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
 pub struct Const(pub u32);
 
+impl Const {
+    #[inline(always)]
+    pub fn is_scratch(self) -> bool { crate::types::scratch::is_scratch_raw(self.0) }
+}
+
+/// Interned as two words, `[tag, id]` (every variant has one u32 payload, so no byte is
+/// padding). The tags' high nibble (0x4) differs from every other list element's first word, so
+/// a list of arguments never shares words with a list of another element type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GenericArg { Lifetime(RegionId), Type(TyId), Const(Const) }
+#[repr(C, u32)]
+pub enum GenericArg {
+    Lifetime(RegionId) = 0x4000_0000,
+    Type(TyId) = 0x4000_0001,
+    Const(Const) = 0x4000_0002,
+}
+
+unsafe impl crate::types::ListElem for GenericArg {
+    const WORDS: usize = 2;
+    #[inline(always)]
+    fn is_scratch(self) -> bool {
+        match self {
+            GenericArg::Type(t) => t.is_scratch(),
+            GenericArg::Const(c) => c.is_scratch(),
+            GenericArg::Lifetime(_) => false,
+        }
+    }
+    #[inline(always)]
+    fn has_infer(self, tys: &Types) -> bool {
+        match self {
+            GenericArg::Type(t) => tys.flags(t).intersects(crate::types::TypeFlags::HAS_ANY_INFER),
+            GenericArg::Const(c) => tys.const_flags(c).0 & crate::types::TypeFlags::HAS_ANY_INFER.bits() != 0,
+            GenericArg::Lifetime(r) => tys.is_re_var(r),
+        }
+    }
+}
+const _: () = {
+    assert!(std::mem::size_of::<GenericArg>() == 8 && std::mem::align_of::<GenericArg>() == 4);
+    assert!(std::mem::size_of::<Const>() == 4 && std::mem::align_of::<Const>() == 4);
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ParamConst { pub index: u32 }
@@ -39,10 +79,45 @@ pub enum AliasConstKind {
     Anon { def_id: DefId },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct AliasConst { pub kind: AliasConstKind, pub args: Arc<[GenericArg]> }
+/// An `AliasConstKind` without its item (`AliasTerm::Const` keeps it apart from the item so
+/// the term stays three words).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AliasConstTag { Projection, InherentSelf, InherentImpl, Free, Anon }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AliasConst { pub kind: AliasConstKind, pub args: crate::types::List<GenericArg> }
+const _: () = assert!(std::mem::size_of::<AliasConst>() == 12);
+
+impl AliasConst {
+    #[inline]
+    pub fn new(tys: &Types, kind: AliasConstKind, args: &[GenericArg]) -> Self {
+        Self { kind, args: tys.mk_list(args) }
+    }
+    #[inline(always)]
+    pub fn args(self, tys: &Types) -> &[GenericArg] { tys.list(self.args) }
+}
 
 impl AliasConstKind {
+    #[inline(always)]
+    pub const fn tag(self) -> AliasConstTag {
+        match self {
+            Self::Projection { .. } => AliasConstTag::Projection,
+            Self::InherentSelf { .. } => AliasConstTag::InherentSelf,
+            Self::InherentImpl { .. } => AliasConstTag::InherentImpl,
+            Self::Free { .. } => AliasConstTag::Free,
+            Self::Anon { .. } => AliasConstTag::Anon,
+        }
+    }
+    #[inline(always)]
+    pub const fn from_tag(tag: AliasConstTag, def_id: DefId) -> Self {
+        match tag {
+            AliasConstTag::Projection => Self::Projection { def_id },
+            AliasConstTag::InherentSelf => Self::InherentSelf { def_id },
+            AliasConstTag::InherentImpl => Self::InherentImpl { def_id },
+            AliasConstTag::Free => Self::Free { def_id },
+            AliasConstTag::Anon => Self::Anon { def_id },
+        }
+    }
     pub fn def_id(self) -> DefId {
         match self {
             Self::Projection { def_id } | Self::InherentSelf { def_id } |
@@ -113,11 +188,11 @@ pub struct Value { pub ty: TyId, pub valtree: ValTree }
 /// lock of makepad run's parallel app check: a third of ~1M acquisitions waited.)
 pub(crate) struct ConstInterner {
     chunks: Box<[std::sync::atomic::AtomicPtr<ConstKind>]>,
-    len: std::sync::atomic::AtomicU32,
-    ids: Box<[relax_session::sync::Mutex<crate::fxhash::HashMap<ConstKind, Const>>]>,
+    len: CachePadded<std::sync::atomic::AtomicU32>,
+    ids: Box<[CachePadded<Mutex<crate::fxhash::HashMap<ConstKind, Const>>>]>,
     /// serialises chunk allocation and id assignment (ids stay dense)
-    grow: relax_session::sync::Mutex<()>,
-    valtrees: relax_session::sync::Mutex<crate::fxhash::HashMap<ValTreeKind, ValTree>>,
+    grow: CachePadded<Mutex<()>>,
+    valtrees: CachePadded<Mutex<crate::fxhash::HashMap<ValTreeKind, ValTree>>>,
 }
 
 const CONST_CHUNK_BITS: u32 = 12;
@@ -134,10 +209,10 @@ impl Default for ConstInterner {
     fn default() -> Self {
         ConstInterner {
             chunks: (0..CONST_MAX_CHUNKS).map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())).collect(),
-            len: std::sync::atomic::AtomicU32::new(0),
-            ids: (0..CONST_SHARDS).map(|_| relax_session::sync::Mutex::new(Default::default())).collect(),
-            grow: relax_session::sync::Mutex::new(()),
-            valtrees: relax_session::sync::Mutex::new(Default::default()),
+            len: CachePadded::new(std::sync::atomic::AtomicU32::new(0)),
+            ids: (0..CONST_SHARDS).map(|_| CachePadded::new(Mutex::new(Default::default()))).collect(),
+            grow: CachePadded::new(Mutex::new(())),
+            valtrees: CachePadded::new(Mutex::new(Default::default())),
         }
     }
 }
@@ -158,8 +233,21 @@ impl Drop for ConstInterner {
 }
 
 impl ConstInterner {
+    /// True iff `self`'s interned constants `0..c0` are an exact prefix of `live`'s.
+    /// Safe under concurrent interning into `live` (`len` is Acquire, chunks published before `len`).
+    pub(crate) fn is_prefix_of(&self, live: &ConstInterner) -> bool {
+        let (c0, c1) = (self.len(), live.len());
+        c0 <= c1 && (0..c0).all(|i| self.kind(Const(i as u32)) == live.kind(Const(i as u32)))
+    }
+
     fn len(&self) -> usize {
         self.len.load(std::sync::atomic::Ordering::Acquire) as usize
+    }
+
+    /// The argument lists of every interned `ConstKind::Alias` (a restored image checks they are
+    /// lists of its own arena).
+    pub(crate) fn alias_arg_lists(&self) -> impl Iterator<Item = crate::types::List<GenericArg>> + '_ {
+        (0..self.len() as u32).filter_map(|i| match self.kind(Const(i)) { ConstKind::Alias(_, alias) => Some(alias.args), _ => None })
     }
 
     fn kind(&self, ct: Const) -> &ConstKind {
@@ -172,6 +260,7 @@ impl ConstInterner {
     }
 
     fn intern(&self, kind: ConstKind) -> Const {
+        debug_assert!(!matches!(&kind, ConstKind::Alias(_, alias) if alias.args.is_scratch()), "relax: scratch alias arguments in the permanent const interner");
         use std::hash::{Hash, Hasher};
         let mut h = crate::fxhash::FxHasher::default();
         kind.hash(&mut h);
@@ -203,15 +292,57 @@ impl Types {
         self.consts.len()
     }
 
+    fn const_kind_scratch(&self, kind: &ConstKind) -> (bool, bool) {
+        let (mut has_scratch_id, mut has_infer) = (false, false);
+        match kind {
+            ConstKind::Infer(_) => {
+                has_infer = true;
+            }
+            ConstKind::Alias(_, alias) => {
+                // a list holding a scratch id is itself scratch, so this needs no arena read
+                if alias.args.is_scratch() {
+                    has_scratch_id = true;
+                } else {
+                    use crate::types::ListElem;
+                    has_infer = self.list(alias.args).iter().any(|a| a.has_infer(self));
+                }
+            }
+            ConstKind::Value(value) => {
+                has_scratch_id |= value.ty.is_scratch();
+                has_infer |= self.flags(value.ty).intersects(crate::types::TypeFlags::HAS_ANY_INFER);
+                if let Some(branches) = value.valtree.try_to_branch() {
+                    for &c in branches {
+                        has_scratch_id |= c.is_scratch();
+                        if !has_infer && !has_scratch_id {
+                            has_infer |= self.const_flags(c).0 & crate::types::TypeFlags::HAS_ANY_INFER.bits() != 0;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        (has_scratch_id, has_infer)
+    }
+
     pub fn intern_const(&self, kind: ConstKind) -> Const {
+        let (has_scratch_id, has_infer) = self.const_kind_scratch(&kind);
+        if has_scratch_id || (has_infer && self.scratch_active()) {
+            return crate::types::scratch::intern_const(self.instance_id(), kind);
+        }
         self.consts.intern(kind)
     }
 
     pub fn const_kind(&self, ct: Const) -> ConstKind {
+        if ct.is_scratch() {
+            return crate::types::scratch::const_kind_clone(self.instance_id(), ct);
+        }
         self.consts.kind(ct).clone()
     }
 
     fn intern_valtree(&self, kind: ValTreeKind) -> ValTree {
+        if matches!(&kind, ValTreeKind::Branch(b) if b.iter().any(|c| c.is_scratch() || (self.scratch_active() && c.has_non_region_infer(self)))) {
+            return ValTree(Arc::new(kind));
+        }
         let mut table = self.consts.valtrees.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(value) = table.get(&kind) { return value.clone(); }
         let value = ValTree(Arc::new(kind.clone()));
@@ -246,7 +377,7 @@ impl Const {
             match tys.const_kind(ct) {
                 ConstKind::Infer(_) => return true,
                 ConstKind::Alias(_, alias) => {
-                    for arg in &*alias.args {
+                    for arg in tys.list(alias.args) {
                         match arg {
                             GenericArg::Type(ty) => { if tys.has_infer(*ty) { return true; } }
                             GenericArg::Const(ct) => todo.push(*ct),
@@ -319,16 +450,16 @@ mod tests {
         let tys = Types::new();
         let region = tys.intern_region(RegionKind::ReStatic);
         let n = scalar(&tys, tys.usize_, 3, 8);
-        let args: Arc<[GenericArg]> = vec![GenericArg::Lifetime(region), GenericArg::Type(tys.bool_), GenericArg::Const(n)].into();
-        let alias = AliasConst { kind: AliasConstKind::Projection { def_id: DefId(1) }, args: args.clone() };
-        let a = tys.intern_const(ConstKind::Alias(IsRigid::No, alias.clone()));
-        assert_eq!(a, tys.intern_const(ConstKind::Alias(IsRigid::No, alias.clone())));
+        let args = tys.mk_list(&[GenericArg::Lifetime(region), GenericArg::Type(tys.bool_), GenericArg::Const(n)]);
+        let alias = AliasConst { kind: AliasConstKind::Projection { def_id: DefId(1) }, args };
+        let a = tys.intern_const(ConstKind::Alias(IsRigid::No, alias));
+        assert_eq!(a, tys.intern_const(ConstKind::Alias(IsRigid::No, alias)));
         assert_ne!(a, tys.intern_const(ConstKind::Alias(IsRigid::Yes, alias)));
         let b = tys.intern_const(ConstKind::Alias(IsRigid::No, AliasConst { kind: AliasConstKind::Anon { def_id: DefId(1) }, args }));
         assert_ne!(a, b);
         let ConstKind::Alias(_, alias) = tys.const_kind(a) else { panic!() };
-        assert_eq!(alias.args[0], GenericArg::Lifetime(region));
-        assert_eq!(alias.args[2], GenericArg::Const(n));
+        assert_eq!(alias.args(&tys)[0], GenericArg::Lifetime(region));
+        assert_eq!(alias.args(&tys)[2], GenericArg::Const(n));
     }
 }
 
@@ -449,7 +580,7 @@ mod array_tests {
     fn array_const_flags_and_region_folding_follow_alias_arguments() {
         let tys = Types::new();
         let region = tys.intern_region(RegionKind::ReLateParam(crate::types::RegionScope::Item(DefId(1)), crate::types::LateParamKind::Anon(0)));
-        let alias = AliasConst { kind: AliasConstKind::Anon { def_id: DefId(2) }, args: vec![GenericArg::Lifetime(region)].into() };
+        let alias = AliasConst::new(&tys, AliasConstKind::Anon { def_id: DefId(2) }, &[GenericArg::Lifetime(region)]);
         let ct = tys.intern_const(ConstKind::Alias(IsRigid::No, alias));
         let arr = tys.mk_array(tys.u8_, ct);
         assert!(tys.flags(arr).contains(TypeFlags::HAS_FREE_REGIONS));
@@ -459,7 +590,7 @@ mod array_tests {
         assert_eq!(tys.map_regions(arr, &|_, _| crate::types::RegionId::ERASED, 0), erased);
         let TyKind::Array(_, n) = tys.kind(erased) else { panic!() };
         let ConstKind::Alias(_, alias) = tys.const_kind(*n) else { panic!() };
-        assert_eq!(alias.args[0], GenericArg::Lifetime(crate::types::RegionId::ERASED));
+        assert_eq!(alias.args(&tys)[0], GenericArg::Lifetime(crate::types::RegionId::ERASED));
     }
 }
 

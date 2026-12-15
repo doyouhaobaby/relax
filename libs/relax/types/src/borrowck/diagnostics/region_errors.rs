@@ -11,6 +11,7 @@ use super::region_name::{give_region_a_name, get_var_name_and_span_for_region, E
 use super::{Diag, DiagCx};
 use crate::borrowck::constraints::{AnnotationSource, ConstraintCategory, OutlivesConstraint, RegionVid, ReturnConstraint};
 use crate::borrowck::region_infer::RegionErrorKind;
+use crate::infer::outlives::components::Callable;
 use crate::mir::{Local, Span};
 use crate::types::{RegionKind, TyKind};
 
@@ -66,13 +67,30 @@ pub fn report_region_errors(cx: &DiagCx<'_>, errors: &[RegionErrorKind]) -> Vec<
             }
         }
     }
+    report_advisories(cx);
     out
+}
+
+fn report_advisories(cx: &DiagCx<'_>) {
+    if !crate::lint::enabled() { return; }
+    // give_region_a_name requires a universal region; use the error path's conversion for inferred regions.
+    let name = |r| to_error_region_vid(cx, r).and_then(|r| give_region_a_name(cx, r)).map(|n| n.name).unwrap_or_else(|| "'_".into());
+    for &index in &cx.regions.regioncx.advisory_failures {
+        let a = &cx.regions.advisories[index];
+        let (sup, sub) = (name(a.sup), name(a.sub));
+        let (signature, value) = match a.callable {
+            Callable::FnItem(def) => (format!("the signature of `{}`", cx.prog.def_path(def)), "function item"),
+            Callable::Closure => ("this closure's signature".into(), "closure"),
+        };
+        let msg = format!("{signature} names `{sup}`, which is not known to outlive `{sub}`, a lifetime the {value} must outlive here -- note: a callable outlives a lifetime only if every lifetime its signature names does -- help: state the bound where both lifetimes are declared (`{sup}: {sub}`, naming the anonymous one first if needed, e.g. `fn f<'a, {sup}: 'a>(&'a self) -> impl .. + 'a`)");
+        crate::lint::emit(cx.prog, cx.owner, &crate::lint::CALLABLE_OUTLIVES, a.span.file, a.span.lo, &msg);
+    }
 }
 
 fn blame(cx: &DiagCx<'_>, from: RegionVid, to: RegionVid) -> (ConstraintCategory, Span, Vec<OutlivesConstraint>, bool) {
     let regioncx = &cx.regions.regioncx;
     let path = regioncx.constraint_path_to(from, |r| r == to, true).map(|p| p.0).unwrap_or_default();
-    match regioncx.best_blame_constraint(cx.tcx, from, regioncx.definitions[from].origin, to) {
+    match regioncx.best_blame_constraint(cx.tcx, from, regioncx.definitions[from as usize].origin, to) {
         Some(c) => (c.category, c.span, path, c.from_closure),
         None => (ConstraintCategory::Boring, Span::default(), path, false),
     }
@@ -203,7 +221,7 @@ fn try_report_named_anon_conflict(cx: &DiagCx<'_>, fr: RegionVid, outlived_fr: R
 fn report_erroneous_rvid_reaches_placeholder(cx: &DiagCx<'_>, longer_fr: RegionVid, error_vid: RegionVid) -> Diag {
     use crate::borrowck::type_check::UniverseInfo;
     let (_, span, _, _) = blame(cx, longer_fr, error_vid);
-    let universe = match cx.regions.regioncx.definitions[longer_fr].origin {
+    let universe = match cx.regions.regioncx.definitions[longer_fr as usize].origin {
         crate::borrowck::region_infer::NllRegionVariableOrigin::Placeholder(p) => match cx.tcx.tys.region_kind(p) {
             RegionKind::RePlaceholder { universe, .. } => Some(universe),
             _ => None,

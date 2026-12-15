@@ -9,6 +9,7 @@ members = [
     "libs/relax/codegen",
     "libs/relax/backend",
     "libs/relax/compiler",
+    "libs/relax/inspect",
     "libs/relax/native_macros",
     "libs/relax_api",
     "libs/relax_api/macro",
@@ -32,6 +33,7 @@ relax-base = { path = "libs/relax/base", version = "0.1.0" }
 relax-backend = { path = "libs/relax/backend", version = "0.1.0" }
 relax-codegen = { path = "libs/relax/codegen", version = "0.1.0" }
 relax-compiler = { path = "libs/relax/compiler", version = "0.1.0" }
+relax-inspect = { path = "libs/relax/inspect", version = "0.1.0" }
 relax-front = { path = "libs/relax/front", version = "0.1.0" }
 relax-light-http = { path = "tools/run/light_http", version = "0.1.0" }
 relax-native-macros = { path = "libs/relax/native_macros", version = "0.1.0" }
@@ -69,6 +71,8 @@ lto = "off"
 # instead of 70 s, a tools/run edit in 3 s instead of 39 s and a clean build in 73 s instead of 87 s;
 # the JIT compiles about 1.5% slower (selftest CPU 61.5 s -> 62.5 s), settles the same.
 [profile.release.package.relax-compiler]
+incremental = false
+[profile.release.package.relax-inspect]
 incremental = false
 [profile.release.package.relax-types]
 incremental = false

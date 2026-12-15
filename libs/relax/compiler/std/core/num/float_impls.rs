@@ -46,6 +46,16 @@ impl f64 {
     pub const fn round_ties_even(self) -> f64 { unsafe { intrinsics::rint_f64(self) } }
     pub const fn round(self) -> f64 { unsafe { intrinsics::round_f64(self) } }
     pub const fn fract(self) -> f64 { self - self.trunc() }
+    /// rustc 1.98.0 (float_algebraic): Floating-point addition allowing algebraic optimizations.
+    pub const fn algebraic_add(self, rhs: f64) -> f64 { self + rhs }
+    /// rustc 1.98.0 (float_algebraic): Floating-point subtraction allowing algebraic optimizations.
+    pub const fn algebraic_sub(self, rhs: f64) -> f64 { self - rhs }
+    /// rustc 1.98.0 (float_algebraic): Floating-point multiplication allowing algebraic optimizations.
+    pub const fn algebraic_mul(self, rhs: f64) -> f64 { self * rhs }
+    /// rustc 1.98.0 (float_algebraic): Floating-point division allowing algebraic optimizations.
+    pub const fn algebraic_div(self, rhs: f64) -> f64 { self / rhs }
+    /// rustc 1.98.0 (float_algebraic): Floating-point remainder allowing algebraic optimizations.
+    pub const fn algebraic_rem(self, rhs: f64) -> f64 { self % rhs }
     pub const fn min(self, other: f64) -> f64 { unsafe { intrinsics::fmin_f64(self, other) } }
     pub const fn max(self, other: f64) -> f64 { unsafe { intrinsics::fmax_f64(self, other) } }
     pub const fn minimum(self, other: f64) -> f64 { if self < other { self } else if other < self { other } else if self == other { if self.is_sign_negative() && other.is_sign_positive() { self } else { other } } else { self + other } }
@@ -76,6 +86,7 @@ impl f64 {
     pub fn tanh(self) -> f64 { unsafe { libm::tanh(self) } }
     pub fn atan2(self, other: f64) -> f64 { unsafe { libm::atan2(self, other) } }
     pub fn hypot(self, other: f64) -> f64 { unsafe { libm::hypot(self, other) } }
+    #[must_use = "method returns a new number and does not mutate the original value"] #[deprecated(since = "1.10.0", note = "you probably meant `(self - other).abs()`: this operation is `(self - other).max(0.0)` except that `abs_sub` also propagates NaNs (also known as `fdim` in C). If you truly need the positive difference, consider using that expression or the C function `fdim`, depending on how you wish to handle NaN (please consider filing an issue describing your use-case too).")] pub fn abs_sub(self, other: f64) -> f64 { unsafe { libm::fdim(self, other) } }
     pub fn log(self, base: f64) -> f64 { self.ln() / base.ln() }
     pub fn sin_cos(self) -> (f64, f64) { (self.sin(), self.cos()) }
     pub fn asinh(self) -> f64 { unsafe { libm::asinh(self) } }
@@ -91,7 +102,7 @@ impl f64 {
     pub const fn from_le_bytes(b: [u8; 8]) -> f64 { f64::from_bits(u64::from_le_bytes(b)) }
     pub const fn from_be_bytes(b: [u8; 8]) -> f64 { f64::from_bits(u64::from_be_bytes(b)) }
     pub const fn from_ne_bytes(b: [u8; 8]) -> f64 { f64::from_bits(u64::from_ne_bytes(b)) }
-    pub const fn midpoint(self, other: f64) -> f64 { ((self as f64 + other as f64) / 2.0) as f64 }
+    pub const fn midpoint(self, other: f64) -> f64 { const HI: f64 = f64::MAX * 0.5; let (a, b) = (self, other); let abs_a = a.abs(); let abs_b = b.abs(); if abs_a <= HI && abs_b <= HI { (a + b) * 0.5 } else { (a * 0.5) + (b * 0.5) } }
     pub unsafe fn to_int_unchecked<Int>(self) -> Int where Self: crate::convert::FloatToInt<Int> { unsafe { crate::convert::FloatToInt::<Int>::to_int_unchecked(self) } }
 }
 
@@ -134,6 +145,16 @@ impl f32 {
     pub const fn round_ties_even(self) -> f32 { unsafe { intrinsics::rint_f32(self) } }
     pub const fn round(self) -> f32 { unsafe { intrinsics::round_f32(self) } }
     pub const fn fract(self) -> f32 { self - self.trunc() }
+    /// rustc 1.98.0 (float_algebraic): Floating-point addition allowing algebraic optimizations.
+    pub const fn algebraic_add(self, rhs: f32) -> f32 { self + rhs }
+    /// rustc 1.98.0 (float_algebraic): Floating-point subtraction allowing algebraic optimizations.
+    pub const fn algebraic_sub(self, rhs: f32) -> f32 { self - rhs }
+    /// rustc 1.98.0 (float_algebraic): Floating-point multiplication allowing algebraic optimizations.
+    pub const fn algebraic_mul(self, rhs: f32) -> f32 { self * rhs }
+    /// rustc 1.98.0 (float_algebraic): Floating-point division allowing algebraic optimizations.
+    pub const fn algebraic_div(self, rhs: f32) -> f32 { self / rhs }
+    /// rustc 1.98.0 (float_algebraic): Floating-point remainder allowing algebraic optimizations.
+    pub const fn algebraic_rem(self, rhs: f32) -> f32 { self % rhs }
     pub const fn min(self, other: f32) -> f32 { unsafe { intrinsics::fmin_f32(self, other) } }
     pub const fn max(self, other: f32) -> f32 { unsafe { intrinsics::fmax_f32(self, other) } }
     pub const fn minimum(self, other: f32) -> f32 { if self < other { self } else if other < self { other } else if self == other { if self.is_sign_negative() && other.is_sign_positive() { self } else { other } } else { self + other } }
@@ -164,6 +185,7 @@ impl f32 {
     pub fn tanh(self) -> f32 { unsafe { libm::tanhf(self) } }
     pub fn atan2(self, other: f32) -> f32 { unsafe { libm::atan2f(self, other) } }
     pub fn hypot(self, other: f32) -> f32 { unsafe { libm::hypotf(self, other) } }
+    #[must_use = "method returns a new number and does not mutate the original value"] #[deprecated(since = "1.10.0", note = "you probably meant `(self - other).abs()`: this operation is `(self - other).max(0.0)` except that `abs_sub` also propagates NaNs (also known as `fdimf` in C). If you truly need the positive difference, consider using that expression or the C function `fdimf`, depending on how you wish to handle NaN (please consider filing an issue describing your use-case too).")] pub fn abs_sub(self, other: f32) -> f32 { unsafe { libm::fdimf(self, other) } }
     pub fn log(self, base: f32) -> f32 { self.ln() / base.ln() }
     pub fn sin_cos(self) -> (f32, f32) { (self.sin(), self.cos()) }
     pub fn asinh(self) -> f32 { unsafe { libm::asinhf(self) } }

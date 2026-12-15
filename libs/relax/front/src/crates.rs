@@ -73,11 +73,11 @@ pub fn disambiguate_multi_version_crates(units: &mut [CrateUnit]) {
         if idxs.iter().all(|&i| &units[i].src_path == first_src) {
             continue;
         }
-        idxs.sort_by(|&a, &b| {
+        idxs.sort_unstable_by(|&a, &b| {
             let key = |u: &CrateUnit| -> Vec<u64> {
                 u.version.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect()
             };
-            key(&units[a]).cmp(&key(&units[b])).then_with(|| units[a].version.cmp(&units[b].version)).then_with(|| units[a].src_path.cmp(&units[b].src_path))
+            key(&units[a]).cmp(&key(&units[b])).then_with(|| units[a].version.cmp(&units[b].version)).then_with(|| units[a].src_path.cmp(&units[b].src_path)).then(a.cmp(&b))
         });
         let keep = *idxs.last().unwrap();
         let mut used = std::collections::HashSet::new();
@@ -536,7 +536,7 @@ pub fn discover(sess: &std::sync::Arc<crate::Session>, crates: &[CrateUnit], cfg
     });
     let s = state.into_inner().unwrap();
     let mut files = s.files;
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path).then(a.crate_idx.cmp(&b.crate_idx)));
     (files, s.missing, s.errors)
 }
 

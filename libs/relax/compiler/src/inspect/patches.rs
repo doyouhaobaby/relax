@@ -86,7 +86,6 @@ fn active_entry(id: u32) -> Option<bool> {
     a.binary_search_by_key(&id, |x| x.0).ok().map(|k| a[k].1)
 }
 
-
 /// Is slot `id` instrumented now? (O3 / O2 installs keep its instruments)
 pub fn active(id: u32) -> bool {
     active_entry(id).is_some()
@@ -126,7 +125,7 @@ pub fn owner_slots(owner: Owner) -> Vec<(u32, &'static str, u64)> {
             Some((*id, role, s.before))
         })
         .collect();
-    v.sort();
+    v.sort_unstable();
     v
 }
 
@@ -147,7 +146,7 @@ static WATCHING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 static INLINED_NEW: Mutex<Vec<(u32, Owner, bool)>> = Mutex::new(Vec::new());
 
 /// Starts watching installs for inlined copies of `lines` (the owner's targets `targets`).
-pub(crate) fn watch(owner: Owner, lines: Vec<super::codever::Lines>, targets: Vec<u32>, pin: bool) {
+pub fn watch(owner: Owner, lines: Vec<super::codever::Lines>, targets: Vec<u32>, pin: bool) {
     if lines.is_empty() {
         return;
     }
@@ -165,16 +164,23 @@ fn unwatch(owner: Owner) {
     WATCHING.store(w.len(), std::sync::atomic::Ordering::Release);
 }
 
+/// Whether `code_installed` has anything to do: an inlined-copy watch or a field watch waiting
+/// for a writer's code. A batch install skips its per-slot calls when neither is on.
+#[inline]
+pub(crate) fn has_watchers() -> bool {
+    WATCHING.load(std::sync::atomic::Ordering::Acquire) != 0 || super::hooks::watch_waiting()
+}
+
 /// Every install (Unit::install, O3, the startup image): new code of slot `id` that holds an
 /// inlined copy of a watched target is rebuilt on the owner (an event says so). Cheap when
 /// nothing is watched.
 pub fn code_installed(u: &crate::jit::Unit, id: u32) {
     let watching = WATCHING.load(std::sync::atomic::Ordering::Acquire) != 0;
-    if !watching && !super::watch::waiting() || INSTRUMENTING.try_with(|c| c.get()).unwrap_or(false) {
+    if !watching && !super::hooks::watch_waiting() || INSTRUMENTING.try_with(|c| c.get()).unwrap_or(false) {
         return;
     }
     // a field watch waiting for a writer that had no code yet
-    super::watch::code_installed(u, id);
+    super::hooks::watch_code_installed(u, id);
     if !watching {
         return;
     }
@@ -398,7 +404,7 @@ unsafe fn rebuild(up: *mut crate::jit::Unit, id: u32, edits: &[(Owner, Edit)], u
     for k in 0..edits.len() {
         if let Edit::Watch { field } = &edits[k].1 {
             hits[k] = watched.iter().any(|w| w.0 == id);
-            super::watch::note_sites(field.idx, id, &watched);
+            super::hooks::watch_note_sites(field.idx, id, &watched);
         }
     }
     // the same tier as the code it replaced: an O3 build with the edits in its RIR before the O3
@@ -443,7 +449,7 @@ unsafe fn rebuild(up: *mut crate::jit::Unit, id: u32, edits: &[(Owner, Edit)], u
 /// Why a slot's inspect build is not at the tier of the code it replaced (patched_row says it).
 static NOTES: Mutex<Vec<(u32, &'static str)>> = Mutex::new(Vec::new());
 
-pub(crate) fn tier_note(id: u32) -> Option<String> {
+pub fn tier_note(id: u32) -> Option<String> {
     NOTES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|x| x.0 == id).map(|x| x.1.to_string())
 }
 
@@ -453,7 +459,7 @@ thread_local! {
 }
 
 /// Runs `f` with inspect builds at O1 (`tier=o1`) when `low`.
-pub(crate) fn with_low_tier<R>(low: bool, f: impl FnOnce() -> R) -> R {
+pub fn with_low_tier<R>(low: bool, f: impl FnOnce() -> R) -> R {
     let prev = LOW_TIER.try_with(|c| c.replace(low)).unwrap_or(false);
     let r = f();
     let _ = LOW_TIER.try_with(|c| c.set(prev));

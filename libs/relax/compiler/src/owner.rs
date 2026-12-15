@@ -28,8 +28,13 @@ pub enum Class {
     /// a bounded, guarded step (OWNERARCH.DESIGN.md rule I-PUB, `publish`): a back end's finish,
     /// background bookkeeping, the take of a background build. It runs
     /// no front, no initializer, no JIT code, no wait and no request, so it is never refused and is
-    /// served inside every pump. Served after the program's requests: a program thread waits for at
-    /// most the one publish running when it asks
+    /// served inside every pump. Served after the program's requests, except that a program request
+    /// the owner posted to itself (the next step of its own work, a real-time reach's) waits behind
+    /// the publishes queued when it was posted (`Req::own_ahead`). So a program thread waits for the
+    /// one publish running when it asks, plus those counted ahead of an owner step queued before
+    /// it; the main thread is exempt (main's requests go first). A publish in turn may wait for one
+    /// such step, and a step is not held to its budget: one compile can overrun it, and the step
+    /// that completes a reach also runs the reach's tail, up to about 3 s in all (11-18)
     Publish = 1,
     /// the program's threads (its main thread among them, in one FIFO: OWNERARCH.DESIGN.md step 6),
     /// patches, structural steps (loads, adopts), inspect
@@ -80,6 +85,8 @@ const RELEASED: u8 = 3;
 /// - the owner sleeps on `WAKE` only with `Q` held and `OWNER_ASLEEP` set, after finding the lanes
 ///   empty under `Q`; `push` adds under `Q` and then reads `OWNER_ASLEEP` (SeqCst), so a request
 ///   posted between the owner's check and its wait is either seen by the check or notifies.
+/// - the owner takes `ROLE` before checking the pause in `pick` and releases it on an empty
+///   pick before sleeping, so a pauser can drain even with held-back requests queued.
 const REQUESTER_SPIN_US: u32 = 60;
 const OWNER_SPIN_US: u32 = 60;
 /// The owner's spin after a request of the main thread: a lazy compile on the UI thread asks again
@@ -124,7 +131,7 @@ struct Req {
     ctx: *const (),
     /// the requester's compile record (jit::main_rec)
     rec: *const (),
-    budget_job: Option<std::sync::Arc<crate::pool::JobClass>>,
+    job: Option<std::sync::Arc<crate::pool::JobClass>>,
     state: AtomicU8,
     panic: Cell<Option<Box<dyn Any + Send>>>,
     /// where it panicked on the owner (lifeline's record there): the requester's own record when
@@ -153,6 +160,13 @@ struct Req {
     t_main: u64,
     t_serve: AtomicU64,
     t_done: AtomicU64,
+    /// a program request the owner posted to itself (post_queued on the owner: the next step of
+    /// its own work, a real-time reach's): the publishes queued when it was posted, which pick
+    /// serves before it. Program requests go before publishes (SERVICE_ORDER), so a walk that
+    /// posts its next step after every step kept the publish lane waiting for the walk's whole
+    /// length: a cold test binary's compile workers and test threads waited 76 s for their
+    /// publishes behind a 190k-slot reach, and two tests ran out of their own deadlines (11-18)
+    own_ahead: Cell<u32>,
     /// the requester sleeps on these until Done (no thread handle: a thread's TLS destructors
     /// compile too, after std::thread::current() is gone)
     done: Mutex<bool>,
@@ -161,9 +175,11 @@ struct Req {
 
 struct Queue {
     lanes: [VecDeque<usize>; CLASSES],
+    /// posted tasks go unrun (`void_posts`): read as the owner picks each request
+    void: bool,
 }
 
-static Q: Mutex<Queue> = Mutex::new(Queue { lanes: [const { VecDeque::new() }; CLASSES] });
+static Q: Mutex<Queue> = Mutex::new(Queue { lanes: [const { VecDeque::new() }; CLASSES], void: false });
 
 static WAKE: Condvar = Condvar::new();
 static STARTED: std::sync::Once = std::sync::Once::new();
@@ -188,6 +204,17 @@ static OWNER_SERVING: AtomicBool = AtomicBool::new(false);
 
 /// os thread id of the owner thread
 static OWNER_TID: AtomicU64 = AtomicU64::new(0);
+/// The owner holds its thread id here from before pick through its drains, and across a fork
+/// park. An empty pick or the end of that work frees it. Dekker pair: the owner stores ROLE
+/// then reads BG_PAUSE in pick, the pauser stores BG_PAUSE then reads ROLE. All four are
+/// SeqCst, so one sees the other while both claims stand.
+static ROLE: AtomicU64 = AtomicU64::new(0);
+struct RoleGuard;
+impl Drop for RoleGuard {
+    fn drop(&mut self) {
+        ROLE.store(0, Ordering::SeqCst);
+    }
+}
 static OWNER_THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 /// the threads ending the process (0: none): from then on only their requests (and Job / Finish
 /// ones) are served -- other threads' requests wait until the process is gone
@@ -205,6 +232,10 @@ pub static MAIN_ACC: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 /// requester the owner was serving when it began (a frame hitch: run summary)
 pub static MAIN_WAIT_MAX: AtomicU64 = AtomicU64::new(0);
 static MAIN_WAIT_BEHIND: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The owner's own work between requests now (0: none; 1 the real-time vtables, 2 the constants
+/// background fronts asked for, 3 the left-out O3 builds): what main's request queued behind when
+/// the owner served no request (RELAX_MAIN_COMPILE_LOG)
+static OWN_NOW: AtomicU8 = AtomicU8::new(0);
 /// what the owner serves now: class (u8::MAX: idle) and requester
 static NOW_CLASS: AtomicU8 = AtomicU8::new(u8::MAX);
 static NOW_FROM: AtomicU64 = AtomicU64::new(0);
@@ -700,10 +731,18 @@ pub fn forbid_in_publish(what: &'static str, slot: u32) {
             };
             BAILS[cause].fetch_add(1, Ordering::Relaxed);
             // RELAX_BAIL_TRACE: where a background take bailed (diagnosis of the bail rate)
-            if std::env::var_os("RELAX_BAIL_TRACE").is_some() {
+            static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TRACE.get_or_init(|| std::env::var_os("RELAX_BAIL_TRACE").is_some()) {
                 eprintln!("relax bail: {} (slot {}) at\n{}", what, slot, std::backtrace::Backtrace::force_capture());
+                eprintln!("{}", crate::inspect::report_stack());
             }
-            std::panic::resume_unwind(Box::new(PublishBail { what, slots: if slot == u32::MAX { Vec::new() } else { vec![slot] } }))
+            // (a wait's slot is the one in flight: no front of it helps)
+            let (slots, flight) = match slot {
+                u32::MAX => (Vec::new(), None),
+                s if what == "a wait" => (Vec::new(), Some(s)),
+                s => (vec![s], None),
+            };
+            std::panic::resume_unwind(Box::new(PublishBail { what, slots, builds: Vec::new(), flight }))
         }
         _ => {
             // said here, before it unwinds: on the owner the panic hook is silent (a request's
@@ -739,11 +778,21 @@ pub fn bailing() -> bool {
 /// an install. `f` may not run what `forbid_in_publish` guards; doing so panics.
 #[track_caller]
 pub fn publish<R>(f: impl FnOnce() -> R) -> R {
-    request(std::panic::Location::caller(), Class::Publish, None, false, false, move || {
+    let site = std::panic::Location::caller();
+    let mut f = Some(f);
+    let mut out: Option<R> = None;
+    publish_dyn(site, &mut || out = Some((f.take().unwrap())()));
+    out.unwrap()
+}
+
+/// `publish`, one copy for every closure.
+fn publish_dyn(site: &'static std::panic::Location<'static>, run: &mut dyn FnMut()) {
+    let ran = request_dyn(site, Class::Publish, None, false, false, &mut || {
         let _p = Publishing::enter(PUB_STRICT);
-        f()
-    })
-    .unwrap()
+        run()
+    });
+    // (no deadline and nothing to yield to: it ran)
+    assert!(ran, "relax: a publish came back unserved");
 }
 
 /// `publish` for the take of a background build (rule I-PURE): Err when `f` reached an operation
@@ -752,21 +801,30 @@ pub fn publish<R>(f: impl FnOnce() -> R) -> R {
 /// there): it runs as it is, unguarded.
 #[track_caller]
 pub fn publish_or_bail<R>(f: impl FnOnce() -> R) -> Result<R, PublishBail> {
-    if is_owner() || CHILD.load(Ordering::Relaxed) {
-        return Ok(f());
-    }
     let site = std::panic::Location::caller();
+    let mut f = Some(f);
+    let mut out: Option<R> = None;
+    publish_or_bail_dyn(site, &mut || out = Some((f.take().unwrap())()))?;
+    Ok(out.unwrap())
+}
+
+/// `publish_or_bail`, one copy for every closure.
+fn publish_or_bail_dyn(site: &'static std::panic::Location<'static>, run: &mut dyn FnMut()) -> Result<(), PublishBail> {
+    if is_owner() || CHILD.load(Ordering::Relaxed) {
+        run();
+        return Ok(());
+    }
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        request(site, Class::Publish, None, false, false, move || {
+        let ran = request_dyn(site, Class::Publish, None, false, false, &mut || {
             let _p = Publishing::enter(PUB_BAIL);
             let _ = take_needs();
             let _clear = ClearNeeds;
-            f()
-        })
-        .unwrap()
+            run()
+        });
+        assert!(ran, "relax: a publish came back unserved");
     }));
     match r {
-        Ok(r) => Ok(r),
+        Ok(()) => Ok(()),
         Err(p) => match p.downcast::<PublishBail>() {
             Ok(b) => Err(*b),
             Err(p) => resume_said(p),
@@ -840,6 +898,9 @@ fn me() -> u64 {
     crate::os::thread::current()
 }
 
+/// This thread's id as the owner's queue names requesters.
+pub(crate) fn current_thread() -> u64 { me() }
+
 /// Is this the owner thread (or the only thread of a forked child)?
 #[inline]
 /// On the owner, inside a request it serves (its panics resume in the requester).
@@ -859,6 +920,9 @@ pub fn serving() -> (Class, u64) {
 /// (tests) work the owner runs once between two requests, beside its drains (`owner_loop`)
 #[cfg(test)]
 pub(crate) static OWN_WORK_TEST: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+/// Runs once after the owner picks this thread's request and before it serves it.
+#[cfg(test)]
+pub(crate) static PICKED_TEST: std::sync::Mutex<Option<(u64, Box<dyn FnOnce() + Send>)>> = std::sync::Mutex::new(None);
 
 /// A request served inside an earlier request's wait, or inside a wait of the owner's own work
 /// between requests (owner only).
@@ -925,19 +989,21 @@ pub fn serving_detail() -> String {
     }
 }
 
-/// The request queue as a JSON object (makepad inspect; atomics only, never the queue's lock):
+/// The request queue as a JSON object (makepad inspect; without taking the queue's lock):
 /// queued requests, of which foreground (main + app) and main; and `demand`, 1 while a thread of
 /// the program is inside a demand compile (a first call's lazy compile, from its first request
 /// until it runs the code). A queued request is only part of that wait: once the owner served it,
 /// the thread still waits on its compile until it runs again, and an app whose threads
-/// wait so is not idle (makepad_test's idle rule reads it).
+/// wait so is not idle (makepad_test's idle rule reads it). `check` is 1 until the running app check
+/// publishes its verdict, even when the app has already presented.
 pub fn queued_note() -> String {
     format!(
-        "{{\"total\":{},\"foreground\":{},\"main\":{},\"demand\":{}}}",
+        "{{\"total\":{},\"foreground\":{},\"main\":{},\"demand\":{},\"check\":{}}}",
         QUEUED_N.load(Ordering::Relaxed),
         FOREGROUND.load(Ordering::Relaxed),
         MAIN_QUEUED.load(Ordering::Relaxed),
-        u8::from(crate::jit::demand_compile_age().0)
+        u8::from(crate::jit::demand_compile_age().0),
+        u8::from(crate::check::app_check_running())
     )
 }
 
@@ -976,7 +1042,6 @@ pub fn start() {
         let _k = crate::zone_alloc::kept();
         crate::query::set_wait_hook(crate::query::WaitHook { on_owner: is_owner, pump: pump_latch, wake, me });
         makepad_cpu_budget::set_wait_hook(crate::waits::token_wait);
-        crate::pool::set_job_lift(crate::jit::job_lift, crate::jit::job_back);
         let (tx, rx) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("run-owner".into())
@@ -991,7 +1056,8 @@ pub fn start() {
                 let _z = crate::zone_alloc::compiler_thread();
                 IS_OWNER.with(|o| o.set(true));
                 OWNER_TID.store(me(), Ordering::SeqCst);
-                crate::waits::register();
+                // (one of the JIT's own threads: it claims its row of the wait registry marked so)
+                crate::waits::mark_jit_thread();
                 let _ = OWNER_THREAD.set(std::thread::current());
                 crate::jit::ensure_altstack();
                 // the UI thread waits on this thread for every lazy compile: it runs in the UI's
@@ -1027,6 +1093,19 @@ pub(crate) fn stop() {
     if let Some(thread) = OWNER_JOIN.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = thread.join();
     }
+    Q.lock().unwrap_or_else(|e| e.into_inner()).void = false;
+}
+
+/// The run ends (`run_end`), its unit about to retire: every task posted to the owner (`post`,
+/// `post_queued`) and not yet run goes unrun from here, and so does any posted later, until the
+/// owner stops. They are the run's own work, and some hold its unit's address: a real-time reach's
+/// next step, posted by the step before it behind the unit's retirement, ran on the freed unit
+/// ("a posted compiler task panicked: write_code: ... is not code memory", a run that ended in
+/// place before its first frame, 11-21). A task running now ends first: the retirement is the
+/// owner's next request after it. The flag is the owner queue's (`Queue::void`), which the run's
+/// end resets with the queue (`reset_statics`): no static of its own for a restart to remember.
+pub(crate) fn void_posts() {
+    Q.lock().unwrap_or_else(|e| e.into_inner()).void = true;
 }
 
 /// Runs `f` on the owner thread and returns its result (its panic resumes here). On the owner it
@@ -1054,25 +1133,36 @@ pub fn call_within<R>(class: Class, ms: u64, f: impl FnOnce() -> R) -> Option<R>
     request(std::panic::Location::caller(), class, Some(std::time::Instant::now() + std::time::Duration::from_millis(ms.max(2))), false, ms == 0, f)
 }
 
+/// `request_dyn` for a closure's result. Generic only here: `f` is compiled once, in the closure
+/// both the owner's own path and the queued one call.
+#[inline]
 fn request<R>(site: &'static std::panic::Location<'static>, class: Class, deadline: Option<std::time::Instant>, yields: bool, probe: bool, f: impl FnOnce() -> R) -> Option<R> {
-    forbid_in_publish("a request", u32::MAX);
-    debug_assert!(!NO_WAIT.try_with(|n| n.get()).unwrap_or(false), "relax: a request to the compiler's owner on a JIT call's path (rule I-CALL: rt_hot waits for nothing)");
-    if is_owner() || CHILD.load(Ordering::Relaxed) {
-        return Some(f());
-    }
-    let mut out: Option<R> = None;
     let mut f = Some(f);
-    let mut run = || out = Some((f.take().unwrap())());
-    if !request_dyn(site, class, deadline, yields, probe, &mut run) {
+    let mut out: Option<R> = None;
+    if !request_dyn(site, class, deadline, yields, probe, &mut || out = Some((f.take().unwrap())())) {
         return None;
     }
     Some(out.unwrap())
 }
 
-/// `request` past its owner fast path, for every result type (one copy, not one per caller's
-/// closure): false when the request was withdrawn or given back, and the caller asks again.
+/// Runs `run` on the owner, for every caller and result type (one copy): at once on the owner,
+/// queued from any other thread. False when the request was withdrawn or given back (`run` did not
+/// run), and the caller asks again.
 fn request_dyn(site: &'static std::panic::Location<'static>, class: Class, deadline: Option<std::time::Instant>, yields: bool, probe: bool, run: &mut dyn FnMut()) -> bool {
+    forbid_in_publish("a request", u32::MAX);
+    debug_assert!(!NO_WAIT.try_with(|n| n.get()).unwrap_or(false), "relax: a request to the compiler's owner on a JIT call's path (rule I-CALL: rt_hot waits for nothing)");
+    if is_owner() || CHILD.load(Ordering::Relaxed) {
+        run();
+        return true;
+    }
+    request_queued(site, class, deadline, yields, probe, run)
+}
+
+/// `request_dyn` past the owner's own path.
+fn request_queued(site: &'static std::panic::Location<'static>, class: Class, deadline: Option<std::time::Instant>, yields: bool, probe: bool, run: &mut dyn FnMut()) -> bool {
     assert_no_leaf("a request to the compiler's owner");
+    // the owner may wait for that read to take a front write: a waited request here deadlocks
+    debug_assert!(!crate::run::capturing(), "relax: an owner request from the collected capture under its front read ({site})");
     // a front reader that must not wait (lowering ahead) gives the work back first; a back
     // end's finish is never refused (its slots stay in flight until it is served)
     if !class.is_finish() {
@@ -1098,7 +1188,7 @@ fn request_dyn(site: &'static std::panic::Location<'static>, class: Class, deadl
         bg: is_background_request(class),
         ctx: crate::query::context_ptr(),
         rec: crate::jit::main_rec_target(),
-        budget_job: crate::pool::current_job(),
+        job: crate::pool::current_job(),
         state: AtomicU8::new(QUEUED),
         panic: Cell::new(None),
         panic_at: Cell::new(crate::lifeline::NO_PANIC_AT),
@@ -1112,13 +1202,18 @@ fn request_dyn(site: &'static std::panic::Location<'static>, class: Class, deadl
         t_main: if main_after { crate::jit::wall_ns().max(1) } else { 0 },
         t_serve: AtomicU64::new(0),
         t_done: AtomicU64::new(0),
+        own_ahead: Cell::new(0),
         done: Mutex::new(false),
         wake: Condvar::new(),
     };
     let behind = NOW_CLASS.load(Ordering::Relaxed);
+    let behind_own = if behind == u8::MAX { OWN_NOW.load(Ordering::Relaxed) } else { 0 };
     let behind_from = NOW_FROM.load(Ordering::Relaxed);
     // SAFETY: only &'static Locations are stored
     let behind_site = unsafe { NOW_SITE.load(Ordering::Relaxed).as_ref() };
+    // a main-thread request asked while a real-time reach step runs (its queue delay is the
+    // reach's cost to main: the trace's line per reach)
+    let behind_rt = req.t_push != 0 && crate::jit::RT_STEPS_ON.load(Ordering::Relaxed) > 0;
     let t_req = std::time::Instant::now();
     let t0 = if main_wait { crate::jit::wall_ns() } else { 0 };
     if req.t_push != 0 {
@@ -1145,7 +1240,10 @@ fn request_dyn(site: &'static std::panic::Location<'static>, class: Class, deadl
         let served = req.t_serve.load(Ordering::Relaxed);
         if served != 0 {
             let q = served.saturating_sub(req.t_push);
-            crate::jit::main_rec_behind(q, behind, behind_from, behind_site);
+            crate::jit::main_rec_behind(q, behind, behind_from, behind_site, behind_own);
+            if behind_rt {
+                crate::jit::rt_main_waited(q);
+            }
         }
         crate::postframe::main_owner_wait(req.t_push, w);
     }
@@ -1225,22 +1323,27 @@ pub fn post(class: Class, f: impl FnOnce() + Send + 'static) {
 /// owner hands itself for later, after the requests waiting now.
 #[track_caller]
 pub fn post_queued(class: Class, f: impl FnOnce() + Send + 'static) {
+    let mut f = Some(f);
+    post_dyn(std::panic::Location::caller(), class, Box::new(move || (f.take().unwrap())()));
+}
+
+/// `post_queued`, one copy for every closure.
+fn post_dyn(site: &'static std::panic::Location<'static>, class: Class, mut run: Box<dyn FnMut() + Send>) {
     if CHILD.load(Ordering::Relaxed) {
-        f();
+        run();
         return;
     }
     start();
-    let mut f = Some(f);
-    let run: Box<dyn FnMut()> = Box::new(move || (f.take().unwrap())());
+    let run: Box<dyn FnMut()> = run;
     let req = Box::new(Req {
         run: Box::into_raw(run),
         class,
-        site: std::panic::Location::caller(),
+        site,
         from: me(),
         bg: is_background_request(class),
         ctx: std::ptr::null(),
         rec: std::ptr::null(),
-        budget_job: None,
+        job: None,
         state: AtomicU8::new(QUEUED),
         panic: Cell::new(None),
         panic_at: Cell::new(crate::lifeline::NO_PANIC_AT),
@@ -1254,6 +1357,7 @@ pub fn post_queued(class: Class, f: impl FnOnce() + Send + 'static) {
         t_main: 0,
         t_serve: AtomicU64::new(0),
         t_done: AtomicU64::new(0),
+        own_ahead: Cell::new(0),
         done: Mutex::new(false),
         wake: Condvar::new(),
     });
@@ -1262,6 +1366,10 @@ pub fn post_queued(class: Class, f: impl FnOnce() + Send + 'static) {
 
 fn push(r: usize, class: Class) {
     let mut q = Q.lock().unwrap_or_else(|e| e.into_inner());
+    if class == Class::Program && is_owner() {
+        let ahead = q.lanes[Class::Publish as usize].len().min(u32::MAX as usize) as u32;
+        unsafe { (*(r as *const Req)).own_ahead.set(ahead) };
+    }
     // a lane grows in the kept heap, whichever phase the requester is in
     crate::zone_alloc::kept_with(|| q.lanes[class as usize].push_back(r));
     if class == Class::Program {
@@ -1326,9 +1434,8 @@ fn wait(req: &Req, deadline: Option<std::time::Instant>) -> bool {
             std::hint::spin_loop();
         }
     }
-    // Asleep it keeps no CPU token: what it waits for may need one. A compile job's Job or Publish
-    // request keeps its job's: the owner runs on it, and every pump serves it.
-    let _budget = (req.budget_job.is_none() || !req.class.keeps_job()).then(crate::pool::suspend);
+    // A sleeping program thread lends its app token. A compile job holds none.
+    let _lent = crate::pool::suspend();
     let mut done = req.done.lock().unwrap_or_else(|e| e.into_inner());
     while !*done {
         match deadline {
@@ -1401,6 +1508,22 @@ fn pick(q: &mut Queue, mode: Mode) -> Option<usize> {
             if let Some(i) = lane.iter().position(|r| from_main(*r)) {
                 let r = lane.remove(i).unwrap();
                 dequeued(c, r);
+                if i > 0 || q.lanes.iter().enumerate().any(|(k, l)| k != c && !l.is_empty()) {
+                    MAIN_AHEAD.fetch_add(1, Ordering::Relaxed);
+                }
+                return Some(r);
+            }
+        }
+    }
+    // the owner's own next step (Req::own_ahead) at the head of the program lane: the publishes
+    // that were queued when it was posted go first, one per pick (a job's request still first)
+    if only == 0 && mode == Mode::Top && q.lanes[Class::Job as usize].is_empty() && !q.lanes[Class::Publish as usize].is_empty() {
+        if let Some(&h) = q.lanes[Class::Program as usize].front() {
+            let ahead = unsafe { &(*(h as *const Req)).own_ahead };
+            if ahead.get() > 0 {
+                ahead.set(ahead.get() - 1);
+                let r = q.lanes[Class::Publish as usize].pop_front().unwrap();
+                dequeued(Class::Publish as usize, r);
                 return Some(r);
             }
         }
@@ -1440,7 +1563,17 @@ fn pick(q: &mut Queue, mode: Mode) -> Option<usize> {
 /// run.rs flush_errors).
 pub static SERVED: AtomicU64 = AtomicU64::new(0);
 
-fn serve(r: usize) {
+/// The main thread's requests served ahead of other queued requests (pick's main-first rule):
+/// what a waiting request was passed over by (diagnostics)
+pub static MAIN_AHEAD: AtomicU64 = AtomicU64::new(0);
+
+/// Requests queued in `class`'s lane now (diagnostics).
+pub fn queued_in(class: Class) -> usize {
+    Q.lock().unwrap_or_else(|e| e.into_inner()).lanes[class as usize].len()
+}
+
+/// `void`: posted tasks go unrun (`Queue::void`, as the request was picked).
+fn serve(r: usize, void: bool) {
     let req = unsafe { &*(r as *const Req) };
     SERVED.fetch_add(1, Ordering::Relaxed);
     // served inside a pump, the owner runs: its row stops naming the pump's runner meanwhile (the
@@ -1455,7 +1588,7 @@ fn serve(r: usize) {
     if req.t_push != 0 || req.t_main != 0 {
         req.t_serve.store(t0.max(1), Ordering::Relaxed);
     }
-    let budget_context = crate::pool::enter_job(req.budget_job.clone());
+    let job_context = crate::pool::enter_job(req.job.clone());
     let prev_ctx = unsafe { crate::query::swap_context(req.ctx) };
     let prev = SERVING.with(|s| s.replace((req.class, req.from)));
     let prev_bg = SERVING_BG.with(|b| b.replace(req.bg));
@@ -1477,9 +1610,12 @@ fn serve(r: usize) {
     if traced {
         crate::inspect::timeline::push(crate::inspect::timeline::Kind::SpanBegin, SERVE_NAMES[req.class as usize], req.from, crate::inspect::pstream::SITE | (req.site as *const std::panic::Location<'static> as u64));
     }
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        unsafe { (*req.run)() }
-    }));
+    // (a run's end voided the posted tasks: this one goes unrun, `void_posts`)
+    let res = if !req.waited && void {
+        Ok(())
+    } else {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*req.run)() }))
+    };
     let busy = crate::jit::frame_leave(frame);
     if req.waited {
         OPEN_FOR.with(|o| o.borrow_mut().pop());
@@ -1532,8 +1668,7 @@ fn serve(r: usize) {
     if res.as_ref().is_err_and(|p| p.is::<ExitParked>()) {
         return;
     }
-    // Restore the requester's wake target before it can resume using its admission.
-    drop(budget_context);
+    drop(job_context);
     match req.waited {
         true => {
             if let Err(p) = res {
@@ -1571,6 +1706,7 @@ fn serve(r: usize) {
 
 fn owner_loop() {
     calibrate();
+    let tid = me();
     let mut main_last = false;
     loop {
         // idle: a short spin catches the next request of a burst without a sleep and wake (a wait of
@@ -1583,9 +1719,15 @@ fn owner_loop() {
             std::hint::spin_loop();
         }
         drop(spin);
-        let r = {
+        let (r, void, _role) = {
             let mut q = Q.lock().unwrap_or_else(|e| e.into_inner());
+            let mut role = None;
             loop {
+                role.get_or_insert_with(|| {
+                    let taken = ROLE.compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst);
+                    debug_assert!(taken.is_ok(), "only the owner takes the role");
+                    RoleGuard
+                });
                 // a fork: parked here, between two requests (no request's state half done)
                 if FORK.load(Ordering::SeqCst) == 1 {
                     drop(q);
@@ -1597,8 +1739,9 @@ fn owner_loop() {
                     continue;
                 }
                 if let Some(r) = pick(&mut q, Mode::Top) {
-                    break r;
+                    break (r, q.void, role);
                 }
+                drop(role.take());
                 if STOP.load(Ordering::SeqCst) {
                     return;
                 }
@@ -1613,8 +1756,18 @@ fn owner_loop() {
                 OWNER_ASLEEP.store(false, Ordering::SeqCst);
             }
         };
+        #[cfg(test)]
+        {
+            let hook = {
+                let mut picked = PICKED_TEST.lock().unwrap_or_else(|e| e.into_inner());
+                picked.take_if(|(tid, _)| *tid == unsafe { (*(r as *const Req)).from })
+            };
+            if let Some((_, hook)) = hook {
+                hook();
+            }
+        }
         main_last = from_main(r);
-        serve(r);
+        serve(r, void);
         crate::lifeline::beat();
         // between top-level requests: the vtables made for real-time trait-object types
         // (a panic in either is printed by the panic hook: the owner is not serving a request).
@@ -1622,15 +1775,19 @@ fn owner_loop() {
         // on the owner's stack: that request is cancelled and posted again, as inside a request)
         let frame = crate::jit::frame_enter(std::ptr::null());
         OWN_WORK.with(|w| w.set(true));
+        OWN_NOW.store(1, Ordering::Relaxed);
         if std::panic::catch_unwind(crate::jit::realtime_drain).is_err() {
             eprintln!("relax: the owner's real-time vtable drain panicked ({}); the owner goes on", crate::lifeline::panic_at());
         }
         // ... and the constants background builds' fronts found unevaluated
+        OWN_NOW.store(2, Ordering::Relaxed);
         if std::panic::catch_unwind(crate::jit::const_drain).is_err() {
             eprintln!("relax: the owner's constant drain panicked ({}); the owner goes on", crate::lifeline::panic_at());
         }
         // ... and the O3 builds that left a candidate out for what the drain makes
+        OWN_NOW.store(3, Ordering::Relaxed);
         let _ = crate::jit::left_out_drain();
+        OWN_NOW.store(0, Ordering::Relaxed);
         #[cfg(test)]
         {
             let work = OWN_WORK_TEST.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1675,7 +1832,7 @@ fn pump_wait_at(site: &'static std::panic::Location<'static>, row: (crate::waits
     if !is_owner() || CHILD.load(Ordering::Relaxed) {
         // a job waiting for another thread is not running meanwhile (jit::job_sleep's reason)
         let _idle = (!CHILD.load(Ordering::Relaxed)).then(crate::jit::JobIdle::enter);
-        let _budget = (!CHILD.load(Ordering::Relaxed)).then(crate::pool::suspend_program);
+        let _budget = (!CHILD.load(Ordering::Relaxed)).then(crate::pool::suspend);
         let t0 = std::time::Instant::now();
         while !done() {
             if CHILD.load(Ordering::Relaxed) && t0.elapsed().as_secs() >= 10 {
@@ -1710,7 +1867,7 @@ fn pump_wait_at(site: &'static std::panic::Location<'static>, row: (crate::waits
         let r = {
             let mut q = Q.lock().unwrap_or_else(|e| e.into_inner());
             match pick(&mut q, Mode::Pump) {
-                Some(r) => Some(r),
+                Some(r) => Some((r, q.void)),
                 None => {
                     // a latch completing or a request arriving wakes it; the timeout bounds a
                     // condition nothing announces (an in-flight flag cleared by a Finish)
@@ -1721,9 +1878,9 @@ fn pump_wait_at(site: &'static std::panic::Location<'static>, row: (crate::waits
                 }
             }
         };
-        if let Some(r) = r {
+        if let Some((r, void)) = r {
             let t = crate::jit::wall_ns();
-            serve(r);
+            serve(r, void);
             pumping.serving += crate::jit::wall_ns().saturating_sub(t);
         }
     }
@@ -1854,7 +2011,11 @@ pub fn wake() {
 /// exit helper's (and Job / Finish ones); other threads' requests stay queued until the process
 /// is gone.
 pub fn begin_exit() {
-    let _ = EXIT_TID.compare_exchange(0, me(), Ordering::AcqRel, Ordering::Acquire);
+    begin_exit_for(me());
+}
+
+pub fn begin_exit_for(tid: u64) {
+    let _ = EXIT_TID.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire);
     wake();
 }
 
@@ -1890,9 +2051,10 @@ pub fn park_for_exit() -> ! {
     std::panic::resume_unwind(Box::new(ExitParked))
 }
 
-/// The owner is serving a request of another thread than `tid` now.
+/// The role is held and the owner is not known to be serving `tid`'s request. This includes
+/// the gap from pick to serve and the owner's own work between requests.
 pub fn busy_for_other(tid: u64) -> bool {
-    NOW_CLASS.load(Ordering::Acquire) != u8::MAX && NOW_FROM.load(Ordering::Acquire) != tid
+    ROLE.load(Ordering::SeqCst) != 0 && !(NOW_CLASS.load(Ordering::SeqCst) != u8::MAX && NOW_FROM.load(Ordering::SeqCst) == tid)
 }
 
 /// The allocator swap ended: the owner serves everyone again.
@@ -1936,6 +2098,8 @@ pub fn fork_parent() {
 }
 
 pub fn fork_child() {
+    // The parked owner stayed in the parent. The child serves inline and never takes its role.
+    ROLE.store(0, Ordering::SeqCst);
     CHILD.store(true, Ordering::SeqCst);
     FORKING.store(false, Ordering::SeqCst);
     IS_OWNER.with(|o| o.set(true));
@@ -2200,9 +2364,9 @@ mod tests {
         if let Some(w) = waiter {
             w.join().unwrap();
         }
+        // (no wall-clock bound: a loaded box took 1.008 s; the 5 s `late` is the hang's mark)
         assert!(!TIMED_OUT.load(Ordering::SeqCst), "the nested constant waited for a query held up by the owner's own stack");
-        assert!(CANCELLED.load(Ordering::SeqCst) >= 1);
-        assert!(t0.elapsed().as_millis() < 1000, "{:?}", t0.elapsed());
+        assert!(CANCELLED.load(Ordering::SeqCst) >= 1, "the nested constant was cancelled, not waited out");
     }
 
     /// The owner-wait table's rows: a wait outside every request (the owner loop draining constants)
@@ -2259,12 +2423,15 @@ mod tests {
         while !ROW.load(Ordering::SeqCst) {
             std::thread::yield_now();
         }
-        let t0 = std::time::Instant::now();
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(Class::Program, || pump_latch(RUNNER.load(Ordering::SeqCst), &|| DONE.load(Ordering::SeqCst)))));
+        // the wait's end: whether the runner's query had ended by then
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(Class::Program, || {
+            pump_latch(RUNNER.load(Ordering::SeqCst), &|| DONE.load(Ordering::SeqCst));
+            DONE.load(Ordering::SeqCst)
+        })));
         runner.join().unwrap();
         let msg = r.as_ref().err().map(|p| p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default());
         assert!(r.is_ok(), "the outermost request stopped: {msg:?}");
-        assert!(t0.elapsed().as_millis() < 1000, "{:?}", t0.elapsed());
+        assert_eq!(r.ok(), Some(true), "the outermost request waited until the runner's query ended");
     }
 
     #[test]
@@ -2337,7 +2504,7 @@ mod tests {
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
-    reset(&Q, Mutex::new(Queue { lanes: [const { VecDeque::new() }; CLASSES] }));
+    reset(&Q, Mutex::new(Queue { lanes: [const { VecDeque::new() }; CLASSES], void: false }));
     reset(&STARTED, std::sync::Once::new());
     reset(&STOP, AtomicBool::new(false));
     reset(&FOREGROUND, AtomicU32::new(0));
@@ -2348,6 +2515,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&OWNER_ASLEEP, AtomicBool::new(false));
     reset(&OWNER_SERVING, AtomicBool::new(false));
     reset(&OWNER_TID, AtomicU64::new(0));
+    reset(&ROLE, AtomicU64::new(0));
     reset(&OWNER_THREAD, std::sync::OnceLock::new());
     reset(&EXIT_TID, AtomicU64::new(0));
     reset(&EXIT_HELPER, AtomicU64::new(0));
@@ -2356,6 +2524,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&MAIN_WAIT_MAX, AtomicU64::new(0));
     reset(&MAIN_WAIT_BEHIND, AtomicU64::new(u64::MAX));
     reset(&NOW_T0, AtomicU64::new(0));
+    reset(&OWN_NOW, AtomicU8::new(0));
     reset(&SITES, [const { SiteAcc { site: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()), class: AtomicU8::new(0), acc: [const { AtomicU64::new(0) }; SITE_FIELDS] } }; SITES_N]);
     reset(&PUMPS, [const { PumpAcc { site: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()), req: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()), acc: [const { AtomicU64::new(0) }; 4] } }; PUMPS_N]);
     reset(&MAIN_BEHIND, [const { [const { AtomicU64::new(0) }; 2] }; CLASSES + 1]);

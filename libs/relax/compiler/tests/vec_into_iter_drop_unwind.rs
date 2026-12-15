@@ -64,3 +64,35 @@ fn the_items_left_and_the_buffer_are_dropped_when_one_drop_panics() {
     assert_eq!(drop_with_a_panic(0, 0), (5, true), "the first item's drop panics: the other four drop and the buffer is freed");
     assert_eq!(drop_with_a_panic(3, 2), (5, true), "after two next()s a later item's drop panics: the rest drop and the buffer is freed");
 }
+
+#[inline(never)]
+fn push_rows(n: usize) -> Vec<[usize; 24]> {
+    let mut rows = Vec::new();
+    for i in 0..n { rows.push([i; 24]); }
+    rows.iter().filter(|r| r[23] % 2 == 0).map(|r| r[0])
+        .zip(&rows).map(|(a, b)| [a + b[0]; 24]).collect()
+}
+
+#[inline(never)]
+fn push_or_panic(v: &mut Vec<Bomb>, i: usize) {
+    v.push(Bomb { id: i as u32, bomb: u32::MAX });
+    if i == 8 { panic!("after push"); }
+}
+
+#[test]
+fn growth_and_unwind_keep_the_current_header() {
+    for n in [0, 1, 2, 17, 257] {
+        let rows = push_rows(n);
+        assert_eq!(rows.len(), (n + 1) / 2);
+        for (i, r) in rows.iter().enumerate() { assert_eq!(*r, [3*i; 24]); }
+    }
+    DROPS.with(|d| d.set(0));
+    let r = catch_unwind(|| {
+        let mut v = Vec::new();
+        for i in 0..16 {
+            if i % 4 == 0 { push_or_panic(&mut v, i); } else { v.push(Bomb { id: i as u32, bomb: u32::MAX }); }
+        }
+    });
+    assert!(r.is_err());
+    assert_eq!(DROPS.with(|d| d.get()), 9, "drop every completed push, including the last cold write");
+}

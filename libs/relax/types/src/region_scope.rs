@@ -40,7 +40,7 @@ impl ScopeTree {
     pub(crate) fn expr_span(&self, ast: &Ast, expr: ExprId) -> (u32, u32) {
         match self.parenthesized_spans.get(&expr.0) {
             Some(&span) => span,
-            None => { let e = ast.expr(expr); (e.lo, e.hi) }
+            None => ast.expr_span(expr),
         }
     }
     pub fn scope(&self, node: Node, data: ScopeData) -> Option<ScopeId> { self.nodes.get(&(node, data)).copied() }
@@ -104,10 +104,10 @@ pub fn region_scope_tree(prog: &Program, body: &Body) -> Result<ScopeTree, Strin
     // body of its own, resolved as a constant initializer (rustc region.rs resolve_body: a body
     // owner that is not a fn or closure)
     if d.kind == DefKind::AnonConst {
-        let Some((_, crate::def_collector::NodeId::AnonConst(e))) = prog.def_id_to_node_id.get(&body.def) else { return Err("anonymous constant without an expression".into()) };
+        let Some((_, crate::def_collector::NodeId::AnonConst(e))) = prog.def_node(body.def) else { return Err("anonymous constant without an expression".into()) };
         v.enter_body(Node::Expr(e.0), true);
-        v.extend_borrows(*e, None);
-        v.expr(*e, true);
+        v.extend_borrows(e, None);
+        v.expr(e, true);
         return Ok(v.tree);
     }
     match file.ast.item(d.item).kind {
@@ -143,12 +143,12 @@ struct Resolve<'a> {
 impl Resolve<'_> {
     fn unparen(&mut self, e: ExprId) -> ExprId {
         let ast = &self.file.ast;
-        let ExprKind::Paren(inner) = ast.expr(e).kind else { return e };
+        let ExprKind::Paren(inner) = ast.expr(e).kind() else { return e };
         let inner = self.unparen(inner);
         let (lo, hi) = self.tree.expr_span(ast, inner);
-        let outer = ast.expr(e);
-        if outer.lo <= lo && hi <= outer.hi {
-            self.tree.parenthesized_spans.insert(inner.0, (outer.lo, outer.hi));
+        let outer = ast.expr_span(e);
+        if outer.0 <= lo && hi <= outer.1 {
+            self.tree.parenthesized_spans.insert(inner.0, outer);
         }
         inner
     }
@@ -184,7 +184,7 @@ impl Resolve<'_> {
         self.node(Node::Block(b.0), terminating);
         self.cx.var_parent = self.cx.parent;
         let ast = &self.file.ast;
-        let statements = ast.block(b).stmts;
+        let statements = ast.block(b).stmts();
         for (i, stmt) in ast.list(statements).iter().enumerate() {
             if i + 1 == statements.len() {
                 if let Some((e, false)) = ast.stmt_expr(stmt) {
@@ -213,7 +213,7 @@ impl Resolve<'_> {
             let stmt_id = statements.lo + i as u32;
             // rustc region.rs resolve_stmt: a `super let` does not start a scope of its own (its
             // temporaries belong to the enclosing temporary scope); its node is a plain one here
-            let super_let = matches!(stmt, Stmt::Let(r) if ast.row(*r).super_);
+            let super_let = matches!(stmt, Stmt::Let(r) if ast.row(*r).is_super());
             self.node(Node::Statement(stmt_id), !super_let);
             match *stmt {
                 Stmt::Let(r) => {
@@ -275,8 +275,9 @@ impl Resolve<'_> {
                 if let Some(s) = sub.get() { self.pat(s); }
             }
             Pat::Ref(_, s) | Pat::Paren(s) | Pat::Box(s) => self.pat(s),
-            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) | Pat::TupleStruct(_, ps) => for p in ast.list(ps) { self.pat(*p); },
-            Pat::Struct(_, _, fs) => for f in ast.list(fs) { self.pat(f.pat); },
+            Pat::TupleStruct(r) => for p in ast.list(ast.row(r).fields) { self.pat(*p); },
+            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => for p in ast.list(ps) { self.pat(*p); },
+            Pat::Struct(r) => for f in ast.list(ast.row(r).fields()) { self.pat(f.pat); },
             // rustc_hir intravisit.rs:808-814 visits literal/path data, not expressions.
             // Neither creates scopes in this pass, including a negated literal's operand.
             Pat::Lit(_) | Pat::Range(..) => (),
@@ -287,17 +288,20 @@ impl Resolve<'_> {
         let ast = &self.file.ast;
         match *ast.pat(p) {
             Pat::Ident { by_ref, .. } => by_ref,
-            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) | Pat::TupleStruct(_, ps) => {
+            Pat::TupleStruct(r) => {
+                for p in ast.list(ast.row(r).fields) { if self.explicit_ref(*p) { return true; } } false
+            }
+            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => {
                 for p in ast.list(ps) { if self.explicit_ref(*p) { return true; } } false
             }
-            Pat::Struct(_, _, fs) => { for f in ast.list(fs) { if self.explicit_ref(f.pat) { return true; } } false }
+            Pat::Struct(r) => { for f in ast.list(ast.row(r).fields()) { if self.explicit_ref(f.pat) { return true; } } false }
             Pat::Paren(p) | Pat::Box(p) => self.explicit_ref(p),
             _ => false,
         }
     }
     fn condition(&mut self, e: ExprId) {
         let e = self.unparen(e);
-        let terminating = !matches!(self.file.ast.expr(e).kind, ExprKind::Let(..) | ExprKind::Binary(BinOp::And | BinOp::Or, ..));
+        let terminating = !matches!(self.file.ast.expr(e).kind(), ExprKind::Let(..) | ExprKind::Binary(BinOp::And | BinOp::Or, ..));
         self.expr(e, terminating);
     }
     fn if_then(&mut self, e: ExprId, cond: ExprId, then: BlockId) {
@@ -312,10 +316,10 @@ impl Resolve<'_> {
         let saved = self.cx;
         self.node(Node::Expr(e.0), terminating);
         let ast = &self.file.ast;
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Binary(BinOp::And | BinOp::Or, a, b) => {
                 self.condition(a);
-                self.expr(b, !matches!(ast.expr(crate::lit::strip_paren(ast, b)).kind, ExprKind::Let(..)));
+                self.expr(b, !matches!(ast.expr(crate::lit::strip_paren(ast, b)).kind(), ExprKind::Let(..)));
             }
             ExprKind::Assign(a, b) if self.destructuring(a) => {
                 // rustc_ast_lowering/src/expr.rs:1199: a let followed by individual assignments.
@@ -332,7 +336,7 @@ impl Resolve<'_> {
             }
             ExprKind::Assign(a, b) | ExprKind::AssignOp(_, a, b) => {
                 // rustc check/region.rs:350 walks RHS first; overloaded assignment uses typeck order.
-                if matches!(ast.expr(e).kind, ExprKind::AssignOp(..)) && self.body.binops.contains_key(&e.0) {
+                if matches!(ast.expr(e).kind(), ExprKind::AssignOp(..)) && self.body.binops.contains_key(&e.0) {
                     self.expr(a, false); self.expr(b, false);
                 } else { self.expr(b, false); self.expr(a, false); }
             }
@@ -417,7 +421,7 @@ impl Resolve<'_> {
             }
             ExprKind::Async(_, b) | ExprKind::ConstBlock(b) => {
                 let cx = self.cx;
-                let konst = matches!(ast.expr(e).kind, ExprKind::ConstBlock(_));
+                let konst = matches!(ast.expr(e).kind(), ExprKind::ConstBlock(_));
                 self.enter_body(Node::Block(b.0), konst);
                 if konst { if let Some(t) = self.block_tail(b) { self.extend_borrows(t, None); } }
                 self.block(b, true); self.cx = cx;
@@ -460,7 +464,9 @@ impl Resolve<'_> {
                 self.expr(count, true); self.cx = cx;
             }
             ExprKind::Struct(row) => {
-                let crate::ast::StructRow { fields, base, .. } = *ast.row(row);
+                let row = ast.row(row);
+                let crate::ast::StructRow { base, .. } = *row;
+                let fields = row.fields();
                 for f in ast.list(fields) { self.expr(f.expr, false); }
                 if let Some(x) = base.get() { self.expr(x, false); }
             }
@@ -472,21 +478,26 @@ impl Resolve<'_> {
         self.cx = saved;
     }
     fn destructuring(&self, e: ExprId) -> bool {
-        match self.file.ast.expr(e).kind {
+        match self.file.ast.expr(e).kind() {
             ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::Struct(..) | ExprKind::Underscore => true,
             ExprKind::Call(f, _) => self.constructor(f),
+            // `(..) = e`: the empty tuple pattern with a rest (rustc_ast_lowering's special case in
+            // destructure_assign), as lit::is_assignee_pattern
+            ExprKind::Paren(x) if matches!(self.file.ast.expr(x).kind(), ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)) => true,
             ExprKind::Paren(x) => self.destructuring(x),
             ExprKind::Path(_) => self.constructor(e),
             _ => false,
         }
     }
     fn assignee(&mut self, e: ExprId) {
+        // (with its parentheses: `(..)` is a pattern, its `..` no expression)
+        let pattern = self.destructuring(e);
         let e = self.unparen(e);
         let saved = self.cx;
         let ast = &self.file.ast;
-        if self.destructuring(e) {
+        if pattern {
             self.node(Node::Expr(e.0), false);
-            match ast.expr(e).kind {
+            match ast.expr(e).kind() {
                 ExprKind::Tuple(xs) | ExprKind::Array(xs) => for x in ast.list(xs) { self.assignee(*x); },
                 ExprKind::Call(f, xs) => {
                     // The constructor path is pattern syntax, not a runtime callee.
@@ -496,7 +507,7 @@ impl Resolve<'_> {
                     self.cx = cx;
                     for x in ast.list(xs) { self.assignee(*x); }
                 }
-                ExprKind::Struct(row) => for f in ast.list(ast.row(row).fields) { self.assignee(f.expr); },
+                ExprKind::Struct(row) => for f in ast.list(ast.row(row).fields()) { self.assignee(f.expr); },
                 _ => (),
             }
         } else {
@@ -511,7 +522,7 @@ impl Resolve<'_> {
     fn mac(&mut self, e: ExprId, m: MacCall) {
         let ast = &self.file.ast;
         if m.args == NO_MAC_ARGS { return; }
-        let name = ast.segs(m.path.segs).last().map(|s| self.file.text(s.name)).unwrap_or("");
+        let name = ast.segs(m.path.segs).last().map(|s| self.file.seg_text(*s)).unwrap_or("");
         let args = ast.mac_arg(m.args);
         let xs = ast.list(args.exprs);
         if matches!(name, "debug_assert" | "debug_assert_eq" | "debug_assert_ne") {
@@ -550,8 +561,8 @@ impl Resolve<'_> {
         }
     }
     fn constructor(&self, mut f: ExprId) -> bool {
-        while let ExprKind::Paren(x) = self.file.ast.expr(f).kind { f = x; }
-        if !matches!(self.file.ast.expr(f).kind, ExprKind::Path(_)) { return false; }
+        while let ExprKind::Paren(x) = self.file.ast.expr(f).kind() { f = x; }
+        if !matches!(self.file.ast.expr(f).kind(), ExprKind::Path(_)) { return false; }
         match self.body.res.get(&f.0) {
             Some(Res::Def(d)) => matches!(self.prog.def(*d).kind, DefKind::Struct | DefKind::Variant),
             _ => false,
@@ -562,7 +573,7 @@ impl Resolve<'_> {
         loop {
             e = self.unparen(e);
             self.tree.rvalue_scopes.insert(e.0, scope);
-            match self.file.ast.expr(e).kind {
+            match self.file.ast.expr(e).kind() {
                 ExprKind::AddrOf(_, _, x) | ExprKind::Unary(UnOp::Deref, x) | ExprKind::Field(x, _) |
                 ExprKind::TupleField(x, _) | ExprKind::Index(x, _) => e = x,
                 _ => break,
@@ -574,9 +585,9 @@ impl Resolve<'_> {
     fn extend_block(&mut self, b: BlockId, scope: Option<ScopeId>) {
         if let Some(t) = self.block_tail(b) { self.extend_borrows(t, scope); }
         let ast = &self.file.ast;
-        let statements = ast.block(b).stmts;
+        let statements = ast.block(b).stmts();
         for (i, stmt) in ast.list(statements).iter().enumerate() {
-            if matches!(stmt, Stmt::Let(r) if ast.row(*r).super_) {
+            if matches!(stmt, Stmt::Let(r) if ast.row(*r).is_super()) {
                 self.extended_super_lets.insert(statements.lo + i as u32, scope);
             }
         }
@@ -585,11 +596,11 @@ impl Resolve<'_> {
     /// rustc_hir_analysis/src/check/region.rs:620-684.
     fn extend_borrows(&mut self, e: ExprId, scope: Option<ScopeId>) {
         let ast = &self.file.ast;
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::AddrOf(_, _, x) => { self.extend_borrows(x, scope); self.extend_place(x, scope); }
             ExprKind::Paren(x) | ExprKind::Cast(x, _) => self.extend_borrows(x, scope),
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => for x in ast.list(xs) { self.extend_borrows(*x, scope); },
-            ExprKind::Struct(row) => for f in ast.list(ast.row(row).fields) { self.extend_borrows(f.expr, scope); },
+            ExprKind::Struct(row) => for f in ast.list(ast.row(row).fields()) { self.extend_borrows(f.expr, scope); },
             ExprKind::Call(f, args) if self.constructor(f) => for x in ast.list(args) { self.extend_borrows(*x, scope); },
             ExprKind::Block(b, _) | ExprKind::Unsafe(b) => self.extend_block(b, scope),
             ExprKind::If(_, b, els) => {

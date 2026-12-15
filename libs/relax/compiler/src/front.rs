@@ -8,7 +8,7 @@
 use crate::arena::Arena;
 use crate::image::{Reader, Writer};
 use crate::packed::PackedToks;
-use crate::parser::ParsedFile;
+use crate::parser::{FileSrc, ParsedFile};
 use crate::source::SourceRegistry;
 use crate::origin_table::{Table, Regions, Rules, Maps, Origins};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,14 +28,290 @@ const S_PM_EDITIONS: u32 = 10;
 /// `ParsedFile::numbering` of the parse the image holds (two u64 halves), after the editions: a
 /// record made over a parse (its file metadata) is restored over that parse's image only
 const S_NUMBERING: u32 = 11;
+/// `ParsedFile::meta_origin` (substituted fragments' `$x` positions), after the numbering
+const S_META_ORIGIN: u32 = 12;
+/// LZ4-framed `pf.src` (authored source + macro expansion tail)
+const S_SRC_LZ4: u32 = 13;
+/// Immutable-disk-backed authored source `0..src_len` (verified by hash) + optional LZ4 expansion tail
+const S_SRC_DISK: u32 = 14;
+/// Compact lossless `PackedToks` (retained O(1) AST runs + authored patches + stream-split LZ4 expansion)
+const S_TOKS_COMPACT: u32 = 15;
+/// `ParsedFile::skeleton_lex` (one word, 0 or 1), then `ParsedFile::lazy_flags` as
+/// (token index, flags) word pairs, after the meta origins (W2.3a)
+const S_LAZY_FLAGS: u32 = 16;
 /// tree arrays: 100 + index in AST_ARRAYS order
 const S_AST: u32 = 100;
+
+/// Only immutable external dependency paths (Cargo registry sources and rustup toolchains) may
+/// omit authored bytes from `front_run` (`S_SRC_DISK`). Workspace/temp files stay self-contained
+/// in `S_SRC_LZ4` so live reload (`reload::diff` reading `old.src` after an on-disk save) and
+/// in-place edits never lose or corrupt prior source snapshots.
+fn is_immutable_source_path(path: &str) -> bool {
+    if path.contains("/.cargo/registry/src/")
+        || path.contains("\\.cargo\\registry\\src\\")
+        || path.contains("/.rustup/toolchains/")
+        || path.contains("\\.rustup\\toolchains\\")
+    {
+        return true;
+    }
+    let p = std::path::Path::new(path);
+    // published crates' sources: the cargo home's registry and Relax's own (dirs::registry_dirs)
+    if crate::dirs::registry_dirs().iter().any(|d| p.starts_with(d)) {
+        return true;
+    }
+    // std's sources, when no one edits them here: outside the workspace, or a read-only file
+    let std_dir = crate::std_dir();
+    if !p.starts_with(&std_dir) {
+        return false;
+    }
+    !std::path::Path::new(&std_dir).starts_with(crate::dirs::workspace_dir())
+        || std::fs::metadata(p).is_ok_and(|m| m.permissions().readonly())
+}
+
+/// Whether the file image `r` holds `src` as the start of its source, in any of the forms an
+/// image keeps it (raw, LZ4-framed, or left on the disk under its hash).
+pub(crate) fn image_matches_src(r: &Reader, src: &[u8]) -> bool {
+    if let Some(raw) = r.slice::<u8>(0, S_SRC) {
+        return raw.starts_with(src);
+    }
+    if let Some(frame) = r.bytes(0, S_SRC_LZ4) {
+        return crate::lz4::validated_len(frame, u32::MAX as usize).is_some_and(|n| n >= src.len())
+            && crate::lz4::decompress_framed_prefix(frame, src.len()).as_deref() == Some(src);
+    }
+    let Some((dpath, dhash, dsrc_len, dext_len, dext_lz4, dext_bytes)) = r.bytes(0, S_SRC_DISK).and_then(decode_disk_src) else { return false };
+    let authored = dsrc_len as usize;
+    if src.len() < authored {
+        // a shorter prefix: the hash covers the whole authored text, read from where it stays
+        return std::fs::read(dpath).is_ok_and(|disk| disk.len() == authored && crate::crate_image::file_hash(dpath, &disk) == dhash && disk.starts_with(src));
+    }
+    if crate::crate_image::file_hash(dpath, &src[..authored]) != dhash {
+        return false;
+    }
+    let tail = &src[authored..];
+    if tail.is_empty() {
+        return true;
+    }
+    if tail.len() > dext_len as usize {
+        return false;
+    }
+    if dext_lz4 {
+        crate::lz4::decompress_framed_prefix(dext_bytes, tail.len()).as_deref() == Some(tail)
+    } else {
+        dext_bytes.starts_with(tail)
+    }
+}
+
+/// Whether the file image `r` holds `toks` as the start of its tokens (raw or compact; a compact
+/// section reads its authored tokens back from the image's own source).
+pub(crate) fn image_matches_toks(r: &Reader, toks: &[crate::lexer::Tok]) -> bool {
+    let packed = match r.slice::<u32>(1, S_TOKS) {
+        Some(words) => PackedToks::mapped(words),
+        None => r.slice::<u32>(1, S_TOKS_COMPACT).and_then(|words| {
+            // (the compact header's fourth word: the authored source length it was made over)
+            let src_len = *words.get(3)?;
+            crate::compact_toks::mapped_compact(words, Some(image_src(r, src_len)?), Some(src_len), false)
+        }),
+    };
+    packed.is_some_and(|packed| packed.len() >= toks.len() && packed.iter().take(toks.len()).eq(toks.iter().copied()))
+}
+
+/// The source of the file image `r` whose authored text is `src_len` bytes, checked as an
+/// uncertified restore checks it (a source left on the disk is read and hashed).
+fn image_src(r: &Reader, src_len: u32) -> Option<FileSrc> {
+    if let Some(raw) = r.slice::<u8>(0, S_SRC) {
+        return (src_len as usize <= raw.len()).then(|| FileSrc::mapped(raw));
+    }
+    if let Some(frame) = r.bytes(0, S_SRC_LZ4) {
+        let total_len = crate::lz4::validated_len(frame, u32::MAX as usize)?;
+        return (src_len as usize <= total_len).then(|| FileSrc::lz4(frame, src_len as usize, total_len, None));
+    }
+    let (dpath, dhash, dsrc_len, dext_len, dext_lz4, dext_bytes) = decode_disk_src(r.bytes(0, S_SRC_DISK)?)?;
+    if dsrc_len != src_len || dext_lz4 && crate::lz4::validated_len(dext_bytes, dext_len as usize) != Some(dext_len as usize) {
+        return None;
+    }
+    let disk = std::fs::read(dpath).ok()?;
+    if disk.len() != dsrc_len as usize || crate::crate_image::file_hash(dpath, &disk) != dhash {
+        return None;
+    }
+    Some(FileSrc::disk(dpath, dhash, dsrc_len as usize, dext_len as usize, dext_lz4, dext_bytes, None))
+}
+
+fn encode_disk_src(path: &str, hash: u128, src_len: u32, ext_len: u32, ext_lz4: bool, ext_bytes: &[u8]) -> Vec<u8> {
+    let pb = path.as_bytes();
+    let mut out = Vec::with_capacity(32 + pb.len() + ext_bytes.len());
+    out.extend_from_slice(&src_len.to_le_bytes());
+    out.extend_from_slice(&ext_len.to_le_bytes());
+    out.extend_from_slice(&(ext_lz4 as u32).to_le_bytes());
+    out.extend_from_slice(&hash.to_le_bytes());
+    out.extend_from_slice(&(pb.len() as u32).to_le_bytes());
+    out.extend_from_slice(pb);
+    out.extend_from_slice(ext_bytes);
+    out
+}
+
+fn decode_disk_src(bytes: &'static [u8]) -> Option<(&'static str, u128, u32, u32, bool, &'static [u8])> {
+    if bytes.len() < 32 {
+        return None;
+    }
+    let src_len = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    let ext_len = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let flags = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    if flags > 1 {
+        return None;
+    }
+    let ext_lz4 = flags == 1;
+    let hash = u128::from_le_bytes(bytes[12..28].try_into().ok()?);
+    let plen = u32::from_le_bytes(bytes[28..32].try_into().ok()?) as usize;
+    let pend = 32usize.checked_add(plen)?;
+    if pend > bytes.len() {
+        return None;
+    }
+    let path = std::str::from_utf8(&bytes[32..pend]).ok()?;
+    let ext_bytes = &bytes[pend..];
+    if ext_len == 0 && !ext_bytes.is_empty() {
+        return None;
+    }
+    if !ext_lz4 && ext_bytes.len() != ext_len as usize {
+        return None;
+    }
+    Some((path, hash, src_len, ext_len, ext_lz4, ext_bytes))
+}
+
+fn write_src_section<'a>(w: &mut Writer<'a>, pf: &'a ParsedFile, force_disk: bool) {
+    if let Some(frame) = pf.src.lz4_frame() {
+        w.add_mapped(S_SRC_LZ4, frame);
+        return;
+    }
+    if let Some((path, hash, ext_len, ext_lz4, ext_bytes)) = pf.src.disk_backing() {
+        w.add_bytes(S_SRC_DISK, encode_disk_src(path, hash, pf.src_len, ext_len as u32, ext_lz4, ext_bytes));
+        return;
+    }
+    if !pf.token_input && pf.line_origins.0.is_empty() && (force_disk || pf.src_len >= 512) {
+        if let Some((path, hash)) = pf.source_hash.get() {
+            if (force_disk || is_immutable_source_path(path))
+                && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == pf.src_len as u64)
+            {
+                let authored = &pf.src[..pf.src_len as usize];
+                let verified_disk = !force_disk && pf.sources.as_ref().is_some_and(|s| s.is_disk_snapshot(path, authored));
+                if verified_disk || std::fs::read(path).ok().as_deref() == Some(authored) {
+                    let ext = &pf.src[pf.src_len as usize..];
+                    let ext_len = ext.len() as u32;
+                    let (ext_lz4, ext_bytes): (bool, std::borrow::Cow<'_, [u8]>) = if ext.len() > 64 {
+                        let f = crate::lz4::compress_framed(ext);
+                        if f.len() + 8 < ext.len() {
+                            (true, std::borrow::Cow::Owned(f))
+                        } else {
+                            (false, std::borrow::Cow::Borrowed(ext))
+                        }
+                    } else {
+                        (false, std::borrow::Cow::Borrowed(ext))
+                    };
+                    let rec = encode_disk_src(path, *hash, pf.src_len, ext_len, ext_lz4, &ext_bytes);
+                    if force_disk || rec.len().div_ceil(8) < pf.src.len().div_ceil(8) {
+                        w.add_bytes(S_SRC_DISK, rec);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    if pf.src.len() > 256 {
+        let frame = crate::lz4::compress_framed(&pf.src);
+        if frame.len().div_ceil(8) < pf.src.len().div_ceil(8) {
+            w.add_bytes(S_SRC_LZ4, frame);
+            return;
+        }
+    }
+    w.add(S_SRC, &pf.src);
+}
+
+fn write_toks_section<'a>(w: &mut Writer<'a>, pf: &'a ParsedFile) {
+    if pf.toks.is_sparse() {
+        w.add_owned(S_TOKS_COMPACT, pf.toks.words());
+        return;
+    }
+    if pf.toks.len() > 64 {
+        let full_src = &pf.src[..];
+        let compact = if !pf.token_input {
+            let auth = &full_src[..(pf.src_len as usize).min(full_src.len())];
+            let patches = (pf.authored_n > 0).then_some((pf.authored_n, pf.authored_patches.as_ref(), pf.edition, pf.src_len));
+            crate::compact_toks::encode_compact_lexed(&pf.toks, &pf.ast, 0, Some((auth, pf.edition)), patches, Some(full_src), pf.skeleton_lex)
+        } else {
+            crate::compact_toks::encode_compact(&pf.toks, &pf.ast, 0, None, None, Some(full_src))
+        };
+        if compact.len() < pf.toks.words().len() {
+            w.add_owned(S_TOKS_COMPACT, &compact);
+            return;
+        }
+    }
+    w.add(S_TOKS, pf.toks.words());
+}
+
+fn read_toks_section(
+    r: &Reader,
+    index: usize,
+    raw_id: u32,
+    compact_id: u32,
+    src: Option<FileSrc>,
+    expected_src_len: Option<u32>,
+    certified: bool,
+) -> Option<PackedToks> {
+    if let Some(words) = r.slice::<u32>(index, raw_id) {
+        return PackedToks::mapped(words);
+    }
+    if let Some(words) = r.slice::<u32>(index, compact_id) {
+        return crate::compact_toks::mapped_compact(words, src, expected_src_len, certified);
+    }
+    None
+}
 
 /// The tree's arrays (every Ast arena), in section order.
 macro_rules! ast_arrays {
     ($m:ident) => {
-        $m!(exprs: Expr, pats: Pat, tys: Ty, blocks: Block, root_attrs: Attr, root_items: ItemId, mac_args: MacArgs, path_segs: PathSeg, stmts: Stmt, expr_lists: ExprId, pat_lists: PatId, ty_lists: TyId, field_exprs: FieldExpr, arms: Arm, closure_params: ClosureParam, field_pats: FieldPat, qselfs: QSelf, generic_args: GenericArgs, fn_ptrs: FnPtr, generic_arg_lists: GenericArg, bounds: Bound, generic_params: GenericParam, ident_lists: Ident, attrs: Attr, asm_ops: AsmOp, items: Item, fn_sigs: FnSig, params: Param, field_defs: FieldDef, variants: Variant, use_trees: UseTree, item_lists: ItemId, where_preds: WherePred, method_calls: MethodCallRow, for_exprs: ForRow, closure_exprs: ClosureRow, struct_exprs: StructRow, mac_calls: MacCall, while_exprs: WhileRow, let_stmts: LetStmt, attrs_stmts: AttrsStmt, use_items: UseItem, struct_items: StructItem, union_items: UnionItem, enum_items: EnumItem, stmt_attrs: AttrsStmt, alias_items: TypeAliasItem, trait_items: TraitItem, trait_alias_items: TraitAliasItem, impl_items: ImplItem, foreign_mods: ForeignModItem, vis_paths: Path)
+        $m!(
+            hot exprs: Expr, hot pats: Pat, hot tys: Ty, hot blocks: Block, hot root_attrs: Attr,
+            hot root_items: ItemId, cold mac_args: MacArgs, hot path_segs: PathSeg, hot stmts: Stmt,
+            hot expr_lists: ExprId, hot pat_lists: PatId, hot ty_lists: TyId, cold field_exprs: FieldExpr,
+            cold arms: Arm, cold closure_params: ClosureParam, cold field_pats: FieldPat, cold qselfs: QSelf,
+            cold generic_args: GenericArgs, cold fn_ptrs: FnPtr, cold generic_arg_lists: GenericArg,
+            cold bounds: Bound, cold generic_params: GenericParam, cold ident_lists: Ident, hot attrs: Attr,
+            cold asm_ops: AsmOp, hot items: Item, hot fn_sigs: FnSig, cold params: Param,
+            cold field_defs: FieldDef, cold variants: Variant, cold use_trees: UseTree, cold item_lists: ItemId,
+            cold where_preds: WherePred, cold method_calls: MethodCallRow, cold for_exprs: ForRow,
+            cold closure_exprs: ClosureRow, cold struct_exprs: StructRow, cold mac_calls: MacCall,
+            cold while_exprs: WhileRow, cold let_stmts: LetStmt, cold attrs_stmts: AttrsStmt,
+            cold use_items: UseItem, cold struct_items: StructItem, cold union_items: UnionItem,
+            cold enum_items: EnumItem, cold stmt_attrs: AttrsStmt, cold alias_items: TypeAliasItem,
+            cold trait_items: TraitItem, cold trait_alias_items: TraitAliasItem, cold impl_items: ImplItem,
+            cold foreign_mods: ForeignModItem, cold vis_paths: Path, cold generic_bindings: GenericBindingRow,
+            cold generic_constraints: GenericConstraintRow, cold paren_args: ParenArgsRow,
+            cold block_attrs: BlockAttrsRow, cold tuple_struct_pats: TupleStructPatRow,
+            cold struct_pats: StructPatRow, cold path_seg_overflow: PathSegOverflow,
+            cold expr_hi_overflow: SpanOverflow
+        )
     };
+}
+
+macro_rules! ast_slice {
+    (hot, $a:expr, $f:ident) => { &$a.$f[..] };
+    (cold, $a:expr, $f:ident) => { $a.cold().map_or(&[][..], |c| &c.$f[..]) };
+}
+
+macro_rules! arena_bytes {
+    (hot, $a:expr, $f:ident) => { $a.$f.heap_bytes() };
+    (cold, $a:expr, $f:ident) => { $a.cold().map_or(0, |c| c.$f.heap_bytes()) };
+}
+
+macro_rules! map_array {
+    (hot, $a:expr, $f:ident, $slice:expr) => { $a.$f = Arena::Mapped($slice) };
+    (cold, $a:expr, $f:ident, $slice:expr) => {{
+        let slice = $slice;
+        if !slice.is_empty() {
+            $a.cold_mut().$f = Arena::Mapped(slice);
+        } else if let Some(c) = $a.cold_mut_if_present() {
+            c.$f = Arena::Mapped(slice);
+        }
+    }};
 }
 
 pub static MAPPED_FILES: AtomicU64 = AtomicU64::new(0);
@@ -65,9 +341,13 @@ pub fn encode(pf: &ParsedFile) -> Vec<u8> {
 }
 
 pub fn image(pf: &ParsedFile) -> Writer<'_> {
+    image_inner(pf, false)
+}
+
+fn image_inner(pf: &ParsedFile, force_disk: bool) -> Writer<'_> {
     let mut w = Writer::default();
-    w.add(S_SRC, &pf.src);
-    w.add(S_TOKS, pf.toks.words());
+    write_src_section(&mut w, pf, force_disk);
+    write_toks_section(&mut w, pf);
     w.add(S_EXP_MAP, pf.exp_map.bytes());
     w.add(S_TOK_ORIGIN, pf.tok_origin.bytes());
     w.add(S_RULES_EXP, pf.rules_exp.bytes());
@@ -79,28 +359,44 @@ pub fn image(pf: &ParsedFile) -> Writer<'_> {
     let a = &pf.ast;
     let mut k = 0u32;
     macro_rules! put {
-        ($($f:ident: $t:ident),*) => {
-            $( w.add(S_AST + k, &a.$f); k += 1; )*
+        ($($loc:ident $f:ident: $t:ident),*) => {
+            $( w.add(S_AST + k, ast_slice!($loc, a, $f)); k += 1; )*
         };
     }
     ast_arrays!(put);
     let _ = k;
-    let gated: Vec<u32> = a.gated_syntax.iter().flat_map(|&(f, pos)| {
-        let i = crate::ast::GATED_SYNTAX.iter().position(|g| *g == f).expect("a gated syntax feature of GATED_SYNTAX");
-        [i as u32, pos]
-    }).collect();
-    w.add_owned(S_GATED, &gated);
+    w.add_owned(S_GATED, &gated_words(a));
     w.add(S_PM_EDITIONS, pf.pm_editions.bytes());
     let n = pf.numbering();
     w.add_owned(S_NUMBERING, &[n as u64, (n >> 64) as u64]);
+    w.add(S_META_ORIGIN, pf.meta_origin.bytes());
+    w.add_owned(S_LAZY_FLAGS, &lazy_flag_words(pf));
     w
+}
+
+fn lazy_flag_words(pf: &ParsedFile) -> Vec<u32> {
+    let mut words = Vec::with_capacity(1 + 2 * pf.lazy_flags.len());
+    words.push(pf.skeleton_lex as u32);
+    for &(tok, flags) in pf.lazy_flags.iter() {
+        words.push(tok);
+        words.push(flags as u32);
+    }
+    words
+}
+
+/// (`skeleton_lex`, `lazy_flags`) of an `S_LAZY_FLAGS` section
+fn read_lazy_flags(words: &[u32]) -> Option<(bool, Box<[(u32, u16)]>)> {
+    let (&skeleton, pairs) = words.split_first()?;
+    if skeleton > 1 || pairs.len() % 2 != 0 { return None; }
+    let flags: Box<[(u32, u16)]> = pairs.chunks_exact(2).map(|p| u16::try_from(p[1]).ok().map(|f| (p[0], f))).collect::<Option<_>>()?;
+    (skeleton == 1 || flags.is_empty()).then_some((skeleton == 1, flags))
 }
 
 /// Heap capacity retired by the main image (parts are accounted separately).
 pub fn heap_bytes(pf: &ParsedFile) -> usize {
     let mut n = pf.src.heap_bytes() + pf.toks.heap_bytes() + pf.exp_map.heap_bytes()
-        + pf.tok_origin.heap_bytes() + pf.token_origins.heap_bytes() + pf.rules_exp.heap_bytes() + pf.body_origin.heap_bytes() + pf.pm_editions.heap_bytes();
-    macro_rules! count { ($($f:ident: $t:ident),*) => { $( n += pf.ast.$f.heap_bytes(); )* }; }
+        + pf.tok_origin.heap_bytes() + pf.token_origins.heap_bytes() + pf.rules_exp.heap_bytes() + pf.body_origin.heap_bytes() + pf.meta_origin.heap_bytes() + pf.pm_editions.heap_bytes();
+    macro_rules! count { ($($loc:ident $f:ident: $t:ident),*) => { $( n += arena_bytes!($loc, pf.ast, $f); )* }; }
     ast_arrays!(count);
     n
 }
@@ -118,8 +414,52 @@ pub fn apply(path: &str, pf: &mut ParsedFile, img: &'static [u8]) -> bool {
             }
         };
     }
-    let src = read!(u8, 0, S_SRC, "src");
-    let Some(toks) = PackedToks::mapped(read!(u32, 1, S_TOKS, "toks")) else { return mismatch(path, "toks") };
+    let v = verify();
+    let (src, keep_cold_src) = if let Some(raw) = r.slice::<u8>(0, S_SRC) {
+        if raw != &pf.src[..] {
+            return mismatch(path, "src");
+        }
+        (FileSrc::mapped(raw), false)
+    } else if let Some(frame) = r.bytes(0, S_SRC_LZ4) {
+        let Some(total_len) = crate::lz4::validated_len(frame, u32::MAX as usize) else {
+            return mismatch(path, "src");
+        };
+        if total_len != pf.src.len() {
+            return mismatch(path, "src");
+        }
+        if v && crate::lz4::decompress_framed(frame, total_len).as_deref() != Some(&pf.src[..]) {
+            return mismatch(path, "src");
+        }
+        (FileSrc::lz4(frame, pf.src_len as usize, total_len, None), true)
+    } else if let Some(rec) = r.bytes(0, S_SRC_DISK) {
+        let Some((dpath, dhash, dsrc_len, dext_len, dext_lz4, dext_bytes)) = decode_disk_src(rec) else {
+            return mismatch(path, "src");
+        };
+        if dsrc_len != pf.src_len || (dsrc_len as usize + dext_len as usize) != pf.src.len() {
+            return mismatch(path, "src");
+        }
+        if crate::crate_image::file_hash(dpath, &pf.src[..pf.src_len as usize]) != dhash {
+            return mismatch(path, "src");
+        }
+        if v {
+            let ext = &pf.src[pf.src_len as usize..];
+            if dext_lz4 {
+                if crate::lz4::decompress_framed(dext_bytes, dext_len as usize).as_deref() != Some(ext) {
+                    return mismatch(path, "src");
+                }
+            } else if dext_bytes != ext {
+                return mismatch(path, "src");
+            }
+        } else if dext_lz4 && crate::lz4::validated_len(dext_bytes, dext_len as usize) != Some(dext_len as usize) {
+            return mismatch(path, "src");
+        }
+        (FileSrc::disk(dpath, dhash, dsrc_len as usize, dext_len as usize, dext_lz4, dext_bytes, None), true)
+    } else {
+        return mismatch(path, "src");
+    };
+    let Some(toks) = read_toks_section(&r, 1, S_TOKS, S_TOKS_COMPACT, Some(src.clone()), Some(pf.src_len), false) else {
+        return mismatch(path, "toks");
+    };
     let Some(em) = Table::<Regions>::mapped(read!(u8, 2, S_EXP_MAP, "exp_map")) else { return mismatch(path, "exp_map") };
     let Some(to) = Table::<Maps>::mapped(read!(u8, 3, S_TOK_ORIGIN, "tok_origin")) else { return mismatch(path, "tok_origin") };
     let Some(re) = Table::<Rules>::mapped(read!(u8, 4, S_RULES_EXP, "rules_exp")) else { return mismatch(path, "rules_exp") };
@@ -127,17 +467,13 @@ pub fn apply(path: &str, pf: &mut ParsedFile, img: &'static [u8]) -> bool {
     let origins = read!(u8, 6, S_TOKEN_ORIGINS, "token_origins");
     let sources = read!(u8, 7, S_SOURCES, "sources");
     let Some(origins) = restore_origins(origins, sources, &mut pf.sources, false) else { return mismatch(path, "sources"); };
-    // The key identifies the original source. Expansion text must also match; verify mode
-    // additionally compares array contents instead of only their lengths.
-    if src != &pf.src[..] { return mismatch(path, "src"); }
-    let v = verify();
     macro_rules! check {
         ($mapped:expr, $parsed:expr, $same:expr, $section:literal) => {
             if $mapped.len() != $parsed.len() { return mismatch(path, concat!($section, ".len")); }
             if v && !$same { return mismatch(path, $section); }
         };
     }
-    check!(toks, pf.toks, toks.words() == pf.toks.words(), "toks");
+    check!(toks, pf.toks, toks.same_tokens(&pf.toks), "toks");
     check!(em, pf.exp_map, em == pf.exp_map, "exp_map");
     check!(to, pf.tok_origin, to == pf.tok_origin, "tok_origin");
     check!(re, pf.rules_exp, re == pf.rules_exp, "rules_exp");
@@ -147,35 +483,60 @@ pub fn apply(path: &str, pf: &mut ParsedFile, img: &'static [u8]) -> bool {
     let a = &pf.ast;
     let mut k = 0usize;
     macro_rules! get {
-        ($($f:ident: $t:ident),*) => {
+        ($($loc:ident $f:ident: $t:ident),*) => {
             ($( {
                 let Some(x) = r.slice::<$t>(8 + k, S_AST + k as u32) else { return mismatch(path, concat!("ast.", stringify!($f))); };
-                if x.len() != a.$f.len() { return mismatch(path, concat!("ast.", stringify!($f), ".len")); }
-                if v && format!("{:?}", x) != format!("{:?}", &a.$f[..]) { return mismatch(path, concat!("ast.", stringify!($f))); }
+                let parsed = ast_slice!($loc, a, $f);
+                if x.len() != parsed.len() { return mismatch(path, concat!("ast.", stringify!($f), ".len")); }
+                if v && format!("{:?}", x) != format!("{:?}", parsed) { return mismatch(path, concat!("ast.", stringify!($f))); }
                 k += 1;
                 x
             }, )*)
         };
     }
     let got = ast_arrays!(get);
+    let Some(gated) = r.slice::<u32>(8 + k, S_GATED).and_then(gated_syntax) else { return mismatch(path, "gated"); };
+    if gated != a.gated_syntax() { return mismatch(path, "gated"); }
     let Some(pe) = r.slice::<u8>(9 + k, S_PM_EDITIONS).and_then(Table::<Regions>::mapped) else { return mismatch(path, "pm_editions") };
     check!(pe, pf.pm_editions, pe == pf.pm_editions, "pm_editions");
-    let mut before = pf.src.heap_bytes() + pf.toks.heap_bytes() + pf.exp_map.heap_bytes() + pf.tok_origin.heap_bytes() + pf.token_origins.heap_bytes() + pf.rules_exp.heap_bytes() + pf.body_origin.heap_bytes() + pf.pm_editions.heap_bytes();
-    pf.src = Arena::Mapped(src);
+    let numbering = match r.slice::<u64>(10 + k, S_NUMBERING) {
+        Some(&[lo, hi]) => lo as u128 | (hi as u128) << 64,
+        _ => return mismatch(path, "numbering"),
+    };
+    if numbering != pf.numbering() {
+        return mismatch(path, "numbering");
+    }
+    let Some(mo) = r.slice::<u8>(11 + k, S_META_ORIGIN).and_then(Table::<Maps>::mapped) else { return mismatch(path, "meta_origin") };
+    check!(mo, pf.meta_origin, mo == pf.meta_origin, "meta_origin");
+    match r.slice::<u32>(12 + k, S_LAZY_FLAGS).and_then(read_lazy_flags) {
+        Some((skeleton, flags)) if skeleton == pf.skeleton_lex && flags == pf.lazy_flags => {}
+        _ => return mismatch(path, "lazy_flags"),
+    }
+    let mut before = pf.src.heap_bytes() + pf.toks.heap_bytes() + pf.exp_map.heap_bytes() + pf.tok_origin.heap_bytes() + pf.token_origins.heap_bytes() + pf.rules_exp.heap_bytes() + pf.body_origin.heap_bytes() + pf.meta_origin.heap_bytes() + pf.pm_editions.heap_bytes();
+    if keep_cold_src {
+        // Cold parse already owns its source bytes; keep them in the deferred OnceLock so cold
+        // check never re-decompresses what it just wrote (settle_rebuild replaces with warm empty).
+        if let Some(owned) = pf.src.take_owned_vec() {
+            src.populate_cold(owned);
+        }
+        before = before.saturating_sub(src.heap_bytes());
+    }
+    pf.src = src;
     pf.toks = toks;
     pf.exp_map = em;
     pf.tok_origin = to;
     pf.rules_exp = re;
     pf.body_origin = bo;
+    pf.meta_origin = mo;
     pf.pm_editions = pe;
     // (a table the image renumbered is the run's own again: heap, not mapped)
     before = before.saturating_sub(origins.heap_bytes());
     pf.token_origins = origins;
     let a = &mut pf.ast;
     macro_rules! set {
-        ($($f:ident: $t:ident),*) => {
+        ($($loc:ident $f:ident: $t:ident),*) => {
             let ($($f,)*) = got;
-            $( before += a.$f.heap_bytes(); a.$f = Arena::Mapped($f); )*
+            $( before += arena_bytes!($loc, a, $f); map_array!($loc, a, $f, $f); )*
         };
     }
     ast_arrays!(set);
@@ -197,6 +558,10 @@ const P_SOURCES: u32 = 207;
 const P_RULES_EXP: u32 = 208;
 const P_BODY_ORIGIN: u32 = 209;
 const P_PM_EDITIONS: u32 = 210;
+/// `Ast::gated_syntax` of the part's bodies (S_GATED's pairs), after the editions
+const P_GATED: u32 = 211;
+const P_EXT_LZ4: u32 = 212;
+const P_TOKS_COMPACT: u32 = 213;
 const P_AST: u32 = 300;
 
 pub static PARTS_MAPPED: AtomicU64 = AtomicU64::new(0);
@@ -222,12 +587,32 @@ pub fn part_image<'a>(pf: &'a ParsedFile, fp: &'a crate::parser::FilePart, a: &'
         bodies.extend_from_slice(&[item, b.0, rg[0], rg[1], rg[2], rg[3]]);
     }
     let mut w = Writer::default();
-    w.add(P_EXT, &fp.ext);
-    w.add(P_TOKS, fp.toks.words());
+    if let Some(frame) = fp.ext.frame() {
+        w.add_mapped(P_EXT_LZ4, frame);
+    } else {
+        let frame = (fp.ext.len() > 8).then(|| crate::lz4::compress_framed(&fp.ext));
+        if let Some(frame) = frame.filter(|f| f.len().div_ceil(8) < fp.ext.len().div_ceil(8)) {
+            w.add_bytes(P_EXT_LZ4, frame);
+        } else {
+            w.add(P_EXT, &fp.ext);
+        }
+    }
+    if fp.toks.is_sparse() {
+        w.add_owned(P_TOKS_COMPACT, fp.toks.words());
+    } else if fp.toks.len() > 256 {
+        let compact = crate::compact_toks::encode_compact(&fp.toks, a, fp.tok_base, None, None, None);
+        if compact.len() < fp.toks.words().len() {
+            w.add_owned(P_TOKS_COMPACT, &compact);
+        } else {
+            w.add(P_TOKS, fp.toks.words());
+        }
+    } else {
+        w.add(P_TOKS, fp.toks.words());
+    }
     w.add(P_EXP_MAP, fp.exp_map.bytes());
     w.add(P_TOK_ORIGIN, fp.tok_origin.bytes());
     w.add_owned(P_BODIES, &bodies);
-    w.add(P_BASE, &a.base[..]);
+    w.add_owned(P_BASE, &a.bases());
     // the part's sources continue its file's numbers (restore_origins: a certified part adopts them)
     let mut local = LocalSources::default();
     local.number(&pf.token_origins);
@@ -236,8 +621,8 @@ pub fn part_image<'a>(pf: &'a ParsedFile, fp: &'a crate::parser::FilePart, a: &'
     w.add_chunks(P_SOURCES, source_chunks(pf, &local, &fp.token_origins));
     let mut k = 0u32;
     macro_rules! put {
-        ($($f:ident: $t:ident),*) => {
-            $( w.add(P_AST + k, &a.$f); k += 1; )*
+        ($($loc:ident $f:ident: $t:ident),*) => {
+            $( w.add(P_AST + k, ast_slice!($loc, a, $f)); k += 1; )*
         };
     }
     ast_arrays!(put);
@@ -246,7 +631,22 @@ pub fn part_image<'a>(pf: &'a ParsedFile, fp: &'a crate::parser::FilePart, a: &'
     w.add(P_RULES_EXP, fp.rules_exp.bytes());
     w.add(P_BODY_ORIGIN, fp.body_origin.bytes());
     w.add(P_PM_EDITIONS, fp.pm_editions.bytes());
+    // the gated syntax in its bodies, which a check and a run's app check report (E0658)
+    w.add_owned(P_GATED, &gated_words(a));
     Some(w)
+}
+
+/// `Ast::gated_syntax` as (index in `GATED_SYNTAX`, position) pairs (S_GATED, P_GATED).
+fn gated_words(a: &crate::ast::Ast) -> Vec<u32> {
+    a.gated_syntax().iter().flat_map(|&(f, pos)| {
+        let i = crate::ast::GATED_SYNTAX.iter().position(|g| *g == f).expect("a gated syntax feature of GATED_SYNTAX");
+        [i as u32, pos]
+    }).collect()
+}
+
+/// The gated syntax `gated_words` wrote.
+fn gated_syntax(words: &[u32]) -> Option<Vec<(&'static str, u32)>> {
+    words.chunks_exact(2).map(|p| Some((*crate::ast::GATED_SYNTAX.get(p[0] as usize)?, p[1]))).collect()
 }
 
 /// A part read from its image, continuing a file whose arrays end at `ends` (AST ids) and
@@ -255,8 +655,9 @@ fn part_from_image(path: &str, ends: [u32; crate::ast::ARENAS], (src, toks, rule
     use crate::ast::*;
     let Some(r) = Reader::new(img) else { return None };
     let (Some(ext), Some(ptoks), Some(em), Some(to), Some(bodies), Some(base), Some(origins), Some(srcs)) = (
-        r.slice::<u8>(0, P_EXT),
-        r.slice::<u32>(1, P_TOKS).and_then(PackedToks::mapped),
+        r.bytes(0, P_EXT).map(crate::parser::PartText::mapped).or_else(||
+            crate::parser::PartText::framed(r.bytes(0, P_EXT_LZ4)?, (u32::MAX as usize).checked_sub(src)?)),
+        read_toks_section(&r, 1, P_TOKS, P_TOKS_COMPACT, None, None, certified),
         r.slice::<u8>(2, P_EXP_MAP).and_then(Table::<Regions>::mapped),
         r.slice::<u8>(3, P_TOK_ORIGIN).and_then(Table::<Maps>::mapped),
         r.slice::<u32>(4, P_BODIES),
@@ -272,11 +673,11 @@ fn part_from_image(path: &str, ends: [u32; crate::ast::ARENAS], (src, toks, rule
     if base != &ends[..] { mismatch(path, "part.base"); return None; }
     if bodies.len() % 6 != 0 { mismatch(path, "part.bodies"); return None; }
     let mut a = Ast::default();
-    a.base.copy_from_slice(base);
+    a.set_base(ends);
     let mut k = 0usize;
     macro_rules! get {
-        ($($f:ident: $t:ident),*) => {
-            $( match r.slice::<$t>(8 + k, P_AST + k as u32) { Some(x) => a.$f = Arena::Mapped(x), None => { mismatch(path, concat!("part.ast.", stringify!($f))); return None; } } k += 1; )*
+        ($($loc:ident $f:ident: $t:ident),*) => {
+            $( match r.slice::<$t>(8 + k, P_AST + k as u32) { Some(x) => map_array!($loc, a, $f, x), None => { mismatch(path, concat!("part.ast.", stringify!($f))); return None; } } k += 1; )*
         };
     }
     ast_arrays!(get);
@@ -285,10 +686,12 @@ fn part_from_image(path: &str, ends: [u32; crate::ast::ARENAS], (src, toks, rule
         mismatch(path, "part.rules");
         return None;
     };
+    let Some(gated) = r.slice::<u32>(11 + k, P_GATED).and_then(gated_syntax) else { mismatch(path, "part.gated"); return None; };
+    if !gated.is_empty() { a.cold_mut().gated_syntax = gated; }
     let fp = crate::parser::FilePart {
         src_base: src as u32, tok_base: toks as u32, rules_base: rules as u32,
         rules_exp, body_origin, pm_editions, next: Default::default(),
-        ext: Arena::Mapped(ext),
+        ext,
         toks: ptoks,
         exp_map: em,
         tok_origin: to,
@@ -303,16 +706,19 @@ fn part_from_image(path: &str, ends: [u32; crate::ast::ARENAS], (src, toks, rule
 /// length, and verifying, every array's contents.
 fn same_part(a: &crate::parser::FilePart, aa: &crate::ast::Ast, b: &crate::parser::FilePart, ba: &crate::ast::Ast) -> bool {
     let v = verify();
-    let mut s = aa.base == ba.base && a.bodies.iter().eq(b.bodies.iter()) && a.ext.len() == b.ext.len() && a.toks.len() == b.toks.len()
+    let mut s = aa.bases() == ba.bases() && aa.gated_syntax() == ba.gated_syntax() && a.bodies.iter().eq(b.bodies.iter()) && a.ext.len() == b.ext.len() && a.toks.len() == b.toks.len()
         && a.exp_map.len() == b.exp_map.len() && a.tok_origin.len() == b.tok_origin.len() && a.token_origins.len() == b.token_origins.len()
         && a.rules_exp.len() == b.rules_exp.len() && a.body_origin.len() == b.body_origin.len() && a.pm_editions.len() == b.pm_editions.len();
     if v {
-        s = s && a.ext[..] == b.ext[..] && a.toks.words() == b.toks.words() && a.exp_map == b.exp_map && a.tok_origin == b.tok_origin && a.token_origins == b.token_origins
+        s = s && a.ext[..] == b.ext[..] && a.toks.same_tokens(&b.toks) && a.exp_map == b.exp_map && a.tok_origin == b.tok_origin && a.token_origins == b.token_origins
             && a.rules_exp == b.rules_exp && a.body_origin == b.body_origin && a.pm_editions == b.pm_editions;
     }
     macro_rules! cmp {
-        ($($f:ident: $t:ident),*) => {
-            $( s = s && aa.$f.len() == ba.$f.len() && (!v || format!("{:?}", &aa.$f[..]) == format!("{:?}", &ba.$f[..])); )*
+        ($($loc:ident $f:ident: $t:ident),*) => {
+            $({
+                let (left, right) = (ast_slice!($loc, aa, $f), ast_slice!($loc, ba, $f));
+                s = s && left.len() == right.len() && (!v || format!("{left:?}") == format!("{right:?}"));
+            };)*
         };
     }
     ast_arrays!(cmp);
@@ -323,7 +729,7 @@ fn same_part(a: &crate::parser::FilePart, aa: &crate::ast::Ast, b: &crate::parse
 /// of its image when the image holds the same parse.
 pub fn map_part(path: &str, pf: &ParsedFile, fp: &mut crate::parser::FilePart, a: &mut crate::ast::Ast, img: &'static [u8]) -> bool {
     let mut sources = pf.sources.clone();
-    let Some((mfp, ma)) = part_from_image(path, *a.base, (fp.src_base as usize, fp.tok_base as usize, fp.rules_base as usize), img, &mut sources, false) else { return false };
+    let Some((mut mfp, ma)) = part_from_image(path, a.bases(), (fp.src_base as usize, fp.tok_base as usize, fp.rules_base as usize), img, &mut sources, false) else { return false };
     // the part's source registry is its file's: an image must not need another one
     let same_registry = match (&sources, &pf.sources) {
         (Some(x), Some(y)) => std::sync::Arc::ptr_eq(x, y),
@@ -333,6 +739,8 @@ pub fn map_part(path: &str, pf: &ParsedFile, fp: &mut crate::parser::FilePart, a
     if !same_registry || !same_part(&mfp, &ma, fp, a) {
         return mismatch(path, "part.verify");
     }
+    // A cold parse already owns the expansion text. Keep it until this file retires.
+    if mfp.ext.frame().is_some() { std::mem::swap(&mut mfp.ext, &mut fp.ext); }
     *fp = mfp;
     *a = ma;
     PARTS_MAPPED.fetch_add(1, Ordering::Relaxed);
@@ -411,6 +819,7 @@ fn source_chunks(pf: &ParsedFile, local: &LocalSources, origins: &Table<Origins>
         chunks.push(Chunk::Owned(head));
         chunks.push(match &src.src {
             crate::source::SourceBytes::Shared(bytes) => Chunk::Shared(bytes.clone()),
+            crate::source::SourceBytes::SharedPrefix(bytes, len) => Chunk::Owned(bytes[..(*len).min(bytes.len())].to_vec()),
             crate::source::SourceBytes::Mapped(bytes) => Chunk::Mapped(bytes),
         });
     }
@@ -525,21 +934,78 @@ fn restore_inner(meta: &mut crate::crate_image::FileMeta, img: &'static [u8], ce
     // A provider owns live lowering state; current image formats cannot reconstruct it.
     use crate::ast::*;
     let r = Reader::new(img)?;
-    let src = r.slice::<u8>(0, S_SRC)?;
-    if meta.src_len as usize > src.len() || (!certified && crate::crate_image::file_hash(&meta.path, &src[..meta.src_len as usize]) != meta.hash) {
+    let src = if let Some(raw) = r.slice::<u8>(0, S_SRC) {
+        if meta.src_len as usize > raw.len()
+            || (!certified && crate::crate_image::file_hash(&meta.path, &raw[..meta.src_len as usize]) != meta.hash)
+        {
+            return None;
+        }
+        FileSrc::mapped(raw)
+    } else if let Some(frame) = r.bytes(0, S_SRC_LZ4) {
+        let total_len = if certified {
+            crate::lz4::framed_len(frame, u32::MAX as usize)?
+        } else {
+            crate::lz4::validated_len(frame, u32::MAX as usize)?
+        };
+        if meta.src_len as usize > total_len {
+            return None;
+        }
+        if !certified {
+            let prefix = crate::lz4::decompress_framed_prefix(frame, meta.src_len as usize)?;
+            if crate::crate_image::file_hash(&meta.path, &prefix) != meta.hash {
+                return None;
+            }
+        }
+        FileSrc::lz4(frame, meta.src_len as usize, total_len, None)
+    } else if let Some(rec) = r.bytes(0, S_SRC_DISK) {
+        let (dpath, dhash, dsrc_len, dext_len, dext_lz4, dext_bytes) = decode_disk_src(rec)?;
+        if dsrc_len != meta.src_len || dhash != meta.hash {
+            return None;
+        }
+        if dext_lz4 {
+            let got_ext = if certified {
+                crate::lz4::framed_len(dext_bytes, dext_len as usize)?
+            } else {
+                crate::lz4::validated_len(dext_bytes, dext_len as usize)?
+            };
+            if got_ext != dext_len as usize {
+                return None;
+            }
+        }
+        if !certified {
+            // Verify on-disk immutable source exists and still matches the recorded hash;
+            // any deletion or modification cleanly misses and falls back to reparse.
+            let disk = std::fs::read(dpath).ok()?;
+            if disk.len() != dsrc_len as usize || crate::crate_image::file_hash(dpath, &disk) != meta.hash {
+                return None;
+            }
+        } else {
+            // Even when certified, refuse if the disk file is gone or its size no longer matches.
+            if !std::fs::metadata(dpath).is_ok_and(|m| m.is_file() && m.len() == dsrc_len as u64) {
+                return None;
+            }
+        }
+        FileSrc::disk(dpath, dhash, dsrc_len as usize, dext_len as usize, dext_lz4, dext_bytes, None)
+    } else {
         return None;
-    }
+    };
     let mut ast = Ast::default();
     let mut k = 0usize;
-    macro_rules! get { ($($f:ident: $t:ident),*) => { $(ast.$f=Arena::Mapped(r.slice::<$t>(8+k,S_AST+k as u32)?);k+=1;)* }; }
+    macro_rules! get { ($($loc:ident $f:ident: $t:ident),*) => { $(map_array!($loc, ast, $f, r.slice::<$t>(8 + k, S_AST + k as u32)?); k += 1;)* }; }
     ast_arrays!(get);
     // the gated syntax, which `makepad check` reports (E0658) from the restored tree too
-    let gated = r.slice::<u32>(8 + k, S_GATED)?;
-    ast.gated_syntax = gated.chunks_exact(2).map(|p| Some((*crate::ast::GATED_SYNTAX.get(p[0] as usize)?, p[1]))).collect::<Option<_>>()?;
+    let gated = gated_syntax(r.slice::<u32>(8 + k, S_GATED)?)?;
+    if !gated.is_empty() { ast.cold_mut().gated_syntax = gated; }
     let mut sources = None;
     let origins = restore_origins(r.slice(6, S_TOKEN_ORIGINS)?, r.slice(7, S_SOURCES)?, &mut sources, certified)?;
     if meta.token_input {
-        sources.get_or_insert_with(Default::default).register_mapped(&meta.path, &src[..meta.src_len as usize]).ok()?;
+        match src.to_source_bytes(meta.src_len as usize) {
+            Some(sb) => { sources.get_or_insert_with(Default::default).register_bytes(&meta.path, sb).ok()?; }
+            None => {
+                let bytes = src.with_authored(meta.src_len as usize, |b| std::sync::Arc::<[u8]>::from(b));
+                sources.get_or_insert_with(Default::default).register(&meta.path, bytes).ok()?;
+            }
+        }
     }
     // the record (its file metadata: lazy bodies, prepared blocks; a collected program's ids)
     // was made over one parse of the file: an image of another parse of the same text is not it
@@ -551,9 +1017,12 @@ fn restore_inner(meta: &mut crate::crate_image::FileMeta, img: &'static [u8], ce
         mismatch(&meta.path, "numbering");
         return None;
     }
+    let toks = read_toks_section(&r, 1, S_TOKS, S_TOKS_COMPACT, Some(src.clone()), Some(meta.src_len), certified)?;
+    let (skeleton_lex, lazy_flags) = read_lazy_flags(r.slice::<u32>(12 + k, S_LAZY_FLAGS)?)?;
     Some(ParsedFile {
-        src: Arena::Mapped(src),
-        toks: PackedToks::mapped(r.slice(1, S_TOKS)?)?,
+        authored_n: 0, authored_patches: Box::default(),
+        src,
+        toks,
         ast,
         edition: meta.edition,
         src_len: meta.src_len,
@@ -567,33 +1036,39 @@ fn restore_inner(meta: &mut crate::crate_image::FileMeta, img: &'static [u8], ce
         tok_origin: Table::mapped(r.slice(3, S_TOK_ORIGIN)?)?,
         rules_exp: Table::mapped(r.slice(4, S_RULES_EXP)?)?,
         body_origin: Table::mapped(r.slice(5, S_BODY_ORIGIN)?)?,
+        meta_origin: Table::mapped(r.slice(11 + k, S_META_ORIGIN)?)?,
         pm_editions: Table::mapped(r.slice(9 + k, S_PM_EDITIONS)?)?,
         line_starts: Default::default(),
         part: Default::default(),
         impl_heads: Default::default(),
         image: None,
         sink: None,
+        line_origins: Default::default(),
+        skeleton_lex,
+        lazy_flags,
     })
 }
 
 fn verify_ast(a: &crate::ast::Ast, b: &crate::ast::Ast) {
-    assert_eq!(a.base, b.base, "front AST base");
-    assert_eq!(a.gated_syntax, b.gated_syntax, "front AST gated syntax");
-    macro_rules! cmp { ($($f:ident: $t:ident),*) => { $(assert_eq!(format!("{:?}",&a.$f[..]),format!("{:?}",&b.$f[..]),"front AST {}",stringify!($f));)* }; }
+    assert_eq!(a.bases(), b.bases(), "front AST base");
+    assert_eq!(a.gated_syntax(), b.gated_syntax(), "front AST gated syntax");
+    macro_rules! cmp { ($($loc:ident $f:ident: $t:ident),*) => { $(assert_eq!(format!("{:?}", ast_slice!($loc, a, $f)), format!("{:?}", ast_slice!($loc, b, $f)),"front AST {}",stringify!($f));)* }; }
     ast_arrays!(cmp);
 }
 
 pub fn verify_file(image: &ParsedFile, fresh: &ParsedFile) {
     verify_ast(&image.ast, &fresh.ast);
     assert_eq!(&image.src[..], &fresh.src[..], "front source");
-    assert_eq!(image.toks.words(), fresh.toks.words(), "front tokens");
+    assert!(image.toks.same_tokens(&fresh.toks), "front tokens");
     assert_eq!(image.exp_map, fresh.exp_map);
     assert_eq!(image.tok_origin, fresh.tok_origin);
     assert!(same_origins(image, &image.token_origins, fresh, &fresh.token_origins), "front token origins");
     assert_eq!(image.rules_exp, fresh.rules_exp);
     assert_eq!(image.body_origin, fresh.body_origin);
+    assert_eq!(image.meta_origin, fresh.meta_origin);
     assert_eq!(image.pm_editions, fresh.pm_editions);
     assert_eq!((image.edition, image.src_len, image.token_input), (fresh.edition, fresh.src_len, fresh.token_input));
+    assert_eq!((image.skeleton_lex, &image.lazy_flags), (fresh.skeleton_lex, &fresh.lazy_flags), "front skeleton lex");
     assert_eq!(crate::crate_image::encode(&image.lazy), crate::crate_image::encode(&fresh.lazy));
     // Some callers compare main images before either side has demanded bodies.
     if let (Some(ip), Some(fp)) = (image.part.get(), fresh.part.get()) {
@@ -605,7 +1080,7 @@ pub fn verify_file(image: &ParsedFile, fresh: &ParsedFile) {
         assert_eq!((ip.src_base, ip.tok_base, ip.rules_base), (fp.src_base, fp.tok_base, fp.rules_base), "front part base");
         assert!(ip.bodies.iter().eq(fp.bodies.iter()), "front part bodies");
         assert_eq!(&ip.ext[..], &fp.ext[..], "front part source");
-        assert_eq!(ip.toks.words(), fp.toks.words(), "front part tokens");
+        assert!(ip.toks.same_tokens(&fp.toks), "front part tokens");
         assert_eq!(ip.exp_map, fp.exp_map);
         assert_eq!(ip.tok_origin, fp.tok_origin);
         assert!(same_origins(image, &ip.token_origins, fresh, &fp.token_origins), "front part token origins");
@@ -618,6 +1093,85 @@ pub fn verify_file(image: &ParsedFile, fresh: &ParsedFile) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn front_image_roundtrip_empty_cold_stays_none() {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(&session, &[]);
+        let path = "empty_cold.rs";
+        for source in [&b""[..], b"fn minimal() {}"] {
+            let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", path, "test", &cfg));
+            let scope = crate::macros::MacroScope::new(Default::default());
+            let (mut file, used) = crate::parser::parse_owned_ctx(&session, source.to_vec(), None,
+                2021, Some(scope), "test", Some(ctx), false).unwrap();
+            let prep = crate::program::prepare_file(&mut file, &cfg);
+            assert!(file.ast.cold().is_none());
+            let bytes = image(encode(&file));
+            let metadata = crate::crate_image::file_meta(path, "test", &file, &used.unwrap(), &prep, false);
+            let restored = restore(&mut crate::crate_image::decode(&metadata).unwrap(), bytes).unwrap();
+            assert!(restored.ast.cold().is_none());
+            assert_eq!(heap_bytes(&restored), 0);
+            verify_file(&restored, &file);
+            assert!(apply(path, &mut file, bytes));
+            assert!(file.ast.cold().is_none());
+            assert_eq!(heap_bytes(&file), 0);
+        }
+
+        let rich = r#"
+            use crate::{S, Wrap};
+            trait Bound { type Item; }
+            trait Alias = Bound;
+            impl Bound for S { type Item = u32; }
+            union U { x: u32 }
+            enum E { V }
+            extern "C" { fn foreign(); }
+            type Callback<'a, 'b: 'a, T> where T: Bound = fn(<T as Bound>::Item);
+            mod m { pub(in crate::m) struct Visible; }
+            struct S { x: u32 = 0 }
+            struct Wrap(S);
+            const VALUE: u32 = {
+                #![allow(unused)]
+                let Wrap(S { x }) = Wrap(S { x: 1 });
+                let f = |n: u32| n;
+                for n in values { while f(n) > 0 { n.method(); } }
+                match x { _ => x };
+                #[allow(unused)] x;
+                asm!("", in(reg) x);
+                let _: Path<Item = u8, Other: Copy>;
+                let _: &dyn Fn(i32) -> u32;
+                x
+            };
+            fn deferred(x: u32) -> u32 { x + 1 }
+        "#;
+        let rich = format!("{rich} use {}::Thing; const LONG: [u8; 1] = [{}1];",
+            "x".repeat(256), " ".repeat(65535));
+        let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", path, "test", &cfg));
+        let scope = crate::macros::MacroScope::new(Default::default());
+        let (mut file, used) = crate::parser::parse_owned_ctx(&session, rich.into_bytes(), None,
+            2021, Some(scope), "test", Some(ctx), true).unwrap();
+        let prep = crate::program::prepare_file(&mut file, &cfg);
+        let metadata = crate::crate_image::file_meta(path, "test", &file, &used.unwrap(), &prep, false);
+        let main = image(encode(&file));
+        let part = file.part(&cfg).expect("deferred function");
+        let body = file.ast.part.get().unwrap();
+        assert!(part.bodies.iter().all(|(_, b)| b.is_ok()));
+        let mut restored = restore(&mut crate::crate_image::decode(&metadata).unwrap(), main).unwrap();
+        assert!(apply_part(path, &mut restored, part_bytes(&file, part, body), &cfg, false));
+        verify_file(&restored, &file);
+        let ast = &restored.ast;
+        let body = ast.part.get().unwrap();
+        assert!(!ast.gated_syntax().is_empty());
+        macro_rules! covered {
+            (hot, $f:ident) => {};
+            (cold, $f:ident) => {
+                assert!(!ast_slice!(cold, ast, $f).is_empty() || !ast_slice!(cold, body, $f).is_empty(),
+                    "image fixture missed {}", stringify!($f));
+            };
+        }
+        macro_rules! coverage { ($($loc:ident $f:ident: $t:ident),*) => { $(covered!($loc, $f);)* }; }
+        ast_arrays!(coverage);
+
+    }
 
     #[test]
     fn token_file_images_remap_source_ids_and_lazy_origins() {
@@ -688,13 +1242,40 @@ mod tests {
             Some(crate::macros::MacroScope::new(table)), "test", Some(ctx), false,
         ).unwrap();
         let prep = crate::program::prepare_file(&mut f, &cfg);
-        let gates: Vec<&str> = f.ast.gated_syntax.iter().map(|g| g.0).collect();
+        let gates: Vec<&str> = f.ast.gated_syntax().iter().map(|g| g.0).collect();
         assert_eq!(gates, ["default_field_values", "stmt_expr_attributes"]);
         let metadata = crate::crate_image::file_meta(path, "test", &f, &used.unwrap(), &prep, false);
         let mut meta = crate::crate_image::decode(&metadata).unwrap();
         let restored = restore(&mut meta, image(encode(&f))).unwrap();
-        assert_eq!(restored.ast.gated_syntax, f.ast.gated_syntax);
+        assert_eq!(restored.ast.gated_syntax(), f.ast.gated_syntax());
         verify_file(&restored, &f);
+    }
+
+    /// A lazily parsed body in a local macro's output reports a parse error on a substituted
+    /// fragment at its `$i` (rustc's 1:53), warm as cold: the fragments' `$x` positions
+    /// (meta_origin) are in the file's image.
+    #[test]
+    fn a_restored_file_places_a_lazy_bodys_macro_error_as_its_parse_does() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(sess, &[]);
+        let path = "macro_body.rs";
+        let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", path, "test", &cfg));
+        let table = std::sync::Arc::new(crate::macros::MacroTable::default());
+        let (mut cold, used) = crate::parser::parse_owned_ctx(sess,
+            b"macro_rules! m { ($i:ident) => { fn f() { let x = 1 $i; } } }\nm!(y);\n".to_vec(), None, 2021,
+            Some(crate::macros::MacroScope::new(table)), "test", Some(ctx), true,
+        ).unwrap();
+        assert!(!cold.meta_origin.is_empty());
+        let prep = crate::program::prepare_file(&mut cold, &cfg);
+        let metadata = crate::crate_image::file_meta(path, "test", &cold, &used.unwrap(), &prep, false);
+        let mut meta = crate::crate_image::decode(&metadata).unwrap();
+        let warm = restore(&mut meta, image(encode(&cold))).unwrap();
+        verify_file(&warm, &cold);
+        let error = |f: &ParsedFile| (0..f.ast.items.len() as u32).find_map(|i| f.lazy_body(crate::ast::ItemId(i), &cfg))
+            .expect("a lazily parsed body").expect_err("the body does not parse");
+        let cold_error = error(&cold);
+        assert!(cold_error.starts_with("macro_body.rs:1:53: "), "{cold_error}");
+        assert_eq!(error(&warm), cold_error);
     }
 
     /// A file's record (its metadata: skipped bodies, prepared blocks, and the ids a collected
@@ -735,7 +1316,7 @@ mod tests {
         let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", "test.rs", "test", &cfg));
         let table = std::sync::Arc::new(crate::macros::MacroTable::default());
         let (mut f, _) = crate::parser::parse_owned_ctx(sess,
-            b"pub fn f(x: u32) -> u32 { let y = x + 3; y * 2 }".to_vec(), None, 2021,
+            b"pub fn f(x: u32) -> u32 { let y = #[allow(unused)] 3; (x + y) * 2 }".to_vec(), None, 2021,
             Some(crate::macros::MacroScope::new(table)), "test", Some(ctx), true,
         ).unwrap();
         crate::program::prepare_file(&mut f, &cfg);
@@ -770,15 +1351,223 @@ mod tests {
         let (mut fp, mut a) = crate::parser::parse_part(&f, &cfg);
         let part = part_bytes(&f, &fp, &a);
         assert!(a.exprs.heap_bytes() > 0);
+        let gated = a.gated_syntax().to_vec();
+        assert_eq!(gated.iter().map(|g| g.0).collect::<Vec<_>>(), ["stmt_expr_attributes"]);
         assert!(map_part("test.rs", &f, &mut fp, &mut a, part));
         assert_eq!(a.exprs.heap_bytes(), 0);
         assert_eq!(fp.toks.heap_bytes(), 0);
+        // the gated syntax in the bodies (a run's app check reports it, E0658) is the parse's
+        assert_eq!(a.gated_syntax(), gated, "the mapped part's gated syntax");
         // The warm path reads the same image to exactly the same ids and body ranges.
         let (mut warm, _) = lazy_file(sess);
         assert!(apply("test.rs", &mut warm, main));
         assert!(apply_part("test.rs", &mut warm, part, &cfg, false));
         assert_eq!(format!("{:?}", fp.bodies), format!("{:?}", warm.part.get().unwrap().bodies));
         assert_eq!(format!("{:?}", a.exprs), format!("{:?}", warm.ast.part.get().unwrap().exprs));
+        assert_eq!(warm.ast.part.get().unwrap().gated_syntax(), gated, "the restored part's gated syntax");
+    }
+
+    #[test]
+    fn huge_expr_span_survives_main_and_part_image_round_trip() {
+        use crate::ast::{ExprId, ExprKind, SpanOverflow};
+        let session = std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(&session, &[]);
+        let path = "large_span.rs";
+        // Whitespace makes the span overflow without allocating thousands of AST nodes.
+        let pad = " ".repeat(72_000);
+        let source = format!("#[cfg(false)] const SKIP: [u8; 1] = [{pad}0];\n\
+            const KEEP: [u8; 1] = [{pad}1];\nfn body() {{ let _ = [{pad}2]; }}");
+        let starts: Vec<_> = source.match_indices("[ ").map(|(i, _)| i as u32).collect();
+        assert_eq!(starts.len(), 3);
+        let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", path, "test", &cfg));
+        let macros = crate::macros::MacroScope::new(std::sync::Arc::new(crate::macros::MacroTable::default()));
+        let (mut fresh, used) = crate::parser::parse_owned_ctx(&session, source.into_bytes(), None,
+            2021, Some(macros), "test", Some(ctx), true).unwrap();
+        let prep = crate::program::prepare_file(&mut fresh, &cfg);
+        let metadata = crate::crate_image::file_meta(path, "test", &fresh, &used.unwrap(), &prep, false);
+        let main = image(encode(&fresh));
+        let part = fresh.part(&cfg).expect("deferred test body");
+        assert!(part.bodies.iter().all(|(_, b)| b.is_ok()));
+        let bytes = part_bytes(&fresh, part, fresh.ast.part.get().unwrap());
+        let mut meta = crate::crate_image::decode(&metadata).unwrap();
+        let mut restored = restore(&mut meta, main).unwrap();
+        assert!(apply_part(path, &mut restored, bytes, &cfg, false));
+        verify_file(&restored, &fresh);
+
+        let ast = &restored.ast;
+        for (tree, &lo) in [ast, ast.part.get().unwrap().as_ref()].into_iter().zip(&starts[1..]) {
+            assert!(tree.cold().unwrap().expr_hi_overflow.is_mapped());
+            let i = tree.exprs.iter().position(|e| e.lo == lo && matches!(e.kind(), ExprKind::Array(_))).unwrap();
+            let id = ExprId(tree.base_of(0) + i as u32);
+            let hi = lo + pad.len() as u32 + 3; // '[', digit, ']'
+            assert_eq!(ast.expr_hi(id), hi);
+            assert_eq!(ast.expr_span(id), (lo, hi));
+            // parse_stripped reused the disabled item's ids. Only the retained array has a row.
+            assert_eq!(&tree.cold().unwrap().expr_hi_overflow[..], &[SpanOverflow { id: id.0, hi }]);
+        }
+    }
+
+    #[test]
+    fn long_ident_path_seg_survives_front_image_round_trip() {
+        use crate::ast::*;
+        let session = std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(&session, &[]);
+        let path = "long_ident.rs";
+        let ident = "x".repeat(300);
+        let source = format!("use {ident}::Thing; fn check() {{ module::{ident}.{ident}::<u8>(1); }}");
+        let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", path, "test", &cfg));
+        let table = std::sync::Arc::new(crate::macros::MacroTable::default());
+        let (mut file, used) = crate::parser::parse_owned_ctx(&session, source.into_bytes(), None, 2021,
+            Some(crate::macros::MacroScope::new(table)), "test", Some(ctx), false,
+        ).unwrap();
+        let prep = crate::program::prepare_file(&mut file, &cfg);
+        let metadata = crate::crate_image::file_meta(path, "test", &file, &used.unwrap(), &prep, false);
+        let mut meta = crate::crate_image::decode(&metadata).unwrap();
+        let restored = restore(&mut meta, image(encode(&file))).unwrap();
+        verify_file(&restored, &file);
+
+        let ast = &restored.ast;
+        assert!(ast.cold().unwrap().path_seg_overflow.is_mapped());
+        let UseTree::Path(import, child) = ast.cold().unwrap().use_items[0].tree else { panic!("expected use prefix") };
+        let UseTree::Name(leaf, _) = *ast.use_tree(child) else { panic!("expected use name") };
+        assert_eq!(restored.seg_text(leaf), "Thing");
+        let (recv, call) = ast.exprs.iter().find_map(|e| match e.kind() {
+            ExprKind::MethodCall(recv, row) => Some((recv, ast.row(row))),
+            _ => None,
+        }).expect("expected method call");
+        let ExprKind::Path(recv) = ast.expr(recv).kind() else { panic!("expected receiver path") };
+        let [module, last] = ast.segs(recv.segs) else { panic!("expected module and name") };
+        assert_eq!(restored.seg_text(*module), "module");
+        for seg in [import, *last, call.seg] {
+            assert!(seg.is_overflow());
+            assert_eq!(restored.seg_text(seg), ident);
+        }
+        assert!(ast.seg_args(*last).is_none());
+        assert!(matches!(ast.gargs_kind(ast.seg_args(call.seg)), Some(GenericArgsKind::Angle(args)) if args.len() == 1));
+        assert_eq!(call.args.len(), 1);
+    }
+
+    #[test]
+    fn block_attrs_and_rows_survive_main_and_part_image_round_trip() {
+        use crate::ast::*;
+        let session = std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(&session, &[]);
+        let path = "rows.rs";
+        let source = br#"
+            mod m {
+                #[cfg(false)]
+                const SKIP: u32 = {
+                    #![allow(dead_code)]
+                    let Discard(Ignored { dead, .. }) = value;
+                    let _: Path<Stripped = u16, Muted: Copy>;
+                    let _: &dyn Fn(u16) -> u8;
+                    0
+                };
+                pub(in crate::m) const VALUE: u32 = {
+                    #![allow(unused)]
+                    let crate::Wrap(crate::S { #[cfg(false)] gone, x, .. }) = crate::Wrap(crate::S { x: 1 });
+                    x
+                };
+            }
+            struct S { x: u32 }
+            struct Wrap(S);
+            fn check<F: Fn(u32) -> i32, I: Iterator<Item = u32>, T: Trait<Assoc: Copy>>(x: u32) {
+                #![allow(unused)]
+                let Wrap(S { #[cfg(false)] gone, x }) = Wrap(S { x });
+                let _args = format_args!("{}", x);
+                let _: Path<Item = u8, Other: Copy>;
+                let _: &dyn Fn(i32) -> u32;
+                { #![allow(unused_mut)] x };
+            }
+        "#;
+        let parse = || {
+            let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", path, "test", &cfg));
+            let mut table = crate::macros::MacroTable::default();
+            table.s2_fmt = true;
+            // The automatic outline keeps inner attributes eager. Force this body to be
+            // deferred so the image exercises a nonempty attribute table at both bases.
+            let mut toks = Vec::new();
+            crate::lexer::lex(source, 2021, &mut toks).map_err(|e| (e.pos, e.msg)).unwrap();
+            let mut parser = crate::parser::Parser::new(&session, source, toks, 2021);
+            parser.lazy_bodies = true;
+            parser.bctx = Some(ctx);
+            parser.macros = Some(crate::macros::MacroScope::new(std::sync::Arc::new(table)));
+            parser.krate = "test".into();
+            parser.parse_file().map_err(|e| (e.pos, e.msg)).unwrap();
+            assert!(parser.ext.is_empty(), "fixture headers have no macro expansions");
+            let mut file = ParsedFile {
+                authored_n: 0, authored_patches: Box::default(),
+                src: source.to_vec().into(), src_len: source.len() as u32, ast: parser.ast,
+                toks: parser.toks.into_packed(),
+                lazy: Some(Box::new(crate::parser::LazyCtx {
+                    krate: "test".into(), path: path.into(), module_path: "test".into(),
+                    mods: Vec::new(), s2_fmt: true,
+                })).into(),
+                ..crate::parser::parse_owned(&session, Vec::new(), 2021).unwrap()
+            };
+            let prep = crate::program::prepare_file(&mut file, &cfg);
+            let meta = crate::crate_image::file_meta(path, "test", &file, &parser.macros.unwrap().finish(), &prep, false);
+            (file, meta)
+        };
+        let (fresh, meta) = parse();
+        let main = image(encode(&fresh));
+        let part = fresh.part(&cfg).expect("deferred body");
+        let body = fresh.ast.part.get().unwrap();
+        assert!(part.bodies.iter().all(|(_, b)| b.is_ok()), "{:?}", part.bodies);
+        let part_img = part_bytes(&fresh, part, body);
+        let mut meta = crate::crate_image::decode(&meta).unwrap();
+        let mut restored = restore(&mut meta, main).unwrap();
+        assert!(apply_part(path, &mut restored, part_img, &cfg, false));
+        verify_file(&restored, &fresh);
+
+        let ast = &restored.ast;
+        let body = ast.part.get().unwrap();
+        assert!(ast.items.iter().any(|it| matches!(it.vis().kind(), VisKind::In(row) if ast.row(row).segs.len() == 2)));
+        assert_eq!(ast.cold().unwrap().block_attrs.len(), 1, "cfg-stripped block left an attribute row");
+        // parse_stripped discards blocks but retains flat generic lists and their rows.
+        assert!(ast.cold().unwrap().generic_arg_lists.iter().any(|g| matches!(g.kind(),
+            GenericArgKind::Binding(r) if restored.text(ast.row(r).name) == "Stripped")));
+        assert!(ast.cold().unwrap().generic_arg_lists.iter().any(|g| matches!(g.kind(),
+            GenericArgKind::Constraint(r) if restored.text(ast.row(r).name) == "Muted")));
+        assert_eq!(ast.cold().unwrap().paren_args.len(), 2, "stripped and retained Fn argument rows");
+        assert!(body.cold().unwrap().let_stmts.iter().any(LetStmt::is_super), "format_args! temporary");
+        assert!(body.cold().unwrap().field_exprs.iter().any(FieldExpr::is_shorthand));
+        assert!(body.cold().unwrap().field_pats.iter().any(FieldPat::is_shorthand));
+        assert_eq!(ast.cold().unwrap().tuple_struct_pats.len(), 1, "cfg-stripped tuple pattern left a row");
+        assert_eq!(ast.cold().unwrap().struct_pats.len(), 1, "cfg-stripped struct pattern left a row");
+        for (tree, main) in [(ast, true), (body.as_ref(), false)] {
+            assert!(tree.cold().unwrap().tuple_struct_pats.is_mapped() && tree.cold().unwrap().struct_pats.is_mapped());
+            let outer = tree.pats.iter().find_map(|pat| match *pat {
+                Pat::TupleStruct(r) => {
+                    let row = ast.row(r);
+                    (restored.seg_text(*ast.segs(row.path.segs).last()?) == "Wrap").then_some(row)
+                }
+                _ => None,
+            }).expect("Wrap pattern in this image");
+            let [child] = ast.list(outer.fields) else { panic!("Wrap must have one field") };
+            let Pat::Struct(r) = *ast.pat(*child) else { panic!("expected nested S pattern") };
+            let row = ast.row(r);
+            assert_eq!(restored.seg_text(*ast.segs(row.path.segs).last().unwrap()), "S");
+            assert_eq!(row.rest(), main, "only the eager pattern has a trailing ..");
+            let [field] = ast.list(row.fields()) else { panic!("only the enabled field should survive") };
+            assert_eq!(restored.text(field.name), "x");
+            assert!(matches!(ast.pat(field.pat), Pat::Ident { name, .. } if restored.text(*name) == "x"));
+            assert!(tree.cold().unwrap().block_attrs.is_mapped());
+            assert!(tree.cold().unwrap().block_attrs.windows(2).all(|pair| pair[0].block.0 < pair[1].block.0));
+            assert!(!tree.cold().unwrap().block_attrs.is_empty());
+            for (i, block) in tree.blocks.iter().enumerate() {
+                let id = BlockId(tree.base_of(3) + i as u32);
+                let attrs = ast.block_attrs(id);
+                assert_eq!(attrs, fresh.ast.block_attrs(id));
+                assert_eq!(block.has_attrs(), !ast.list(attrs).is_empty());
+            }
+            assert!(tree.cold().unwrap().generic_arg_lists.iter().any(|g| matches!(g.kind(),
+                GenericArgKind::Binding(r) if restored.text(ast.row(r).name) == "Item")));
+            assert!(tree.cold().unwrap().generic_arg_lists.iter().any(|g| matches!(g.kind(),
+                GenericArgKind::Constraint(r) if ast.row(r).bounds.len() == 1)));
+            assert!(tree.cold().unwrap().generic_args.iter().any(|g| matches!(g.kind(),
+                GenericArgsKind::Paren(r) if ast.row(r).inputs.len() == 1 && ast.row(r).ret.is_some())));
+        }
     }
 
     #[test]
@@ -792,6 +1581,21 @@ mod tests {
         assert!(!map_part("test.rs", &f, &mut fp, &mut a, image(bytes)));
         assert_eq!(before, format!("{:?}", a.exprs));
         assert!(!fp.toks.is_mapped());
+        let text = b"expanded fragment ".repeat(128);
+        fp.ext = text.clone().into();
+        let compressed = part_bytes(&f, &fp, &a);
+        let frame = Reader::new(compressed).unwrap().bytes(0, P_EXT_LZ4).unwrap();
+        let at = frame.as_ptr() as usize - compressed.as_ptr() as usize;
+        let mut bad = compressed.to_vec();
+        // The block produces bytes beyond this declared length.
+        bad[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!map_part("test.rs", &f, &mut fp, &mut a, image(bad)));
+        assert_eq!(&fp.ext[..], text);
+        let bases = (fp.src_base as usize, fp.tok_base as usize, fp.rules_base as usize);
+        let (restored, _) = part_from_image("test.rs", a.bases(), bases, compressed, &mut f.sources.clone(), true).unwrap();
+        assert_eq!(restored.ext.frame(), Some(frame));
+        assert_eq!(restored.ext.len(), text.len());
+        assert_eq!(&restored.ext[..], text);
         // A structurally valid image with different body ids must also leave the parse intact.
         let mut bytes = part_image(&f, &fp, &a).unwrap().finish();
         let table = 16 + 4 * 24; // P_BODIES section descriptor
@@ -800,6 +1604,294 @@ mod tests {
         assert!(!map_part("test.rs", &f, &mut fp, &mut a, image(bytes)));
         assert_eq!(before, format!("{:?}", a.exprs));
         assert!(!fp.toks.is_mapped());
+        assert_eq!(&fp.ext[..], text);
+        assert!(map_part("test.rs", &f, &mut fp, &mut a, compressed));
+        assert!(fp.ext.frame().is_none(), "cold parse retained its expansion buffer");
+    }
+
+    #[test]
+    fn compressed_src_and_compact_toks_round_trip_and_preserve_verify() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(sess, &[]);
+        let path = "compressed_roundtrip.rs";
+        let mut src = String::from("#![allow(unused)]\nmacro_rules! gen_fn { ($n:ident, $k:expr) => { #[inline] pub fn $n(x: u32) -> u32 { let v: Option<Vec<u32>> = None; if x >= $k && v.is_none() { x + $k } else { 0 } } }; }\n");
+        for i in 0..40u32 {
+            src.push_str(&format!("gen_fn!(f_{i}, {i});\npub fn plain_{i}(a: u32, b: u32) -> u32 {{ let s = a + b + {i}; s * 2 }}\n"));
+        }
+        let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", path, "test", &cfg));
+        let table = std::sync::Arc::new(crate::macros::MacroTable::default());
+        let (mut cold, used) = crate::parser::parse_owned_ctx(
+            sess,
+            src.as_bytes().to_vec(),
+            None,
+            2021,
+            Some(crate::macros::MacroScope::new(table)),
+            "test",
+            Some(ctx.clone()),
+            true,
+        )
+        .unwrap();
+        let prep = crate::program::prepare_file(&mut cold, &cfg);
+        let raw_src_len = cold.src.len();
+        let raw_tok_bytes = cold.toks.words().len() * 4;
+        let bytes = encode(&cold);
+        let mapped = image(bytes);
+        let r = Reader::new(mapped).unwrap();
+        let src_sec = r.bytes(0, S_SRC_LZ4).expect("large file should use S_SRC_LZ4");
+        let tok_sec = r.slice::<u32>(1, S_TOKS_COMPACT).expect("large file should use S_TOKS_COMPACT");
+        assert!(src_sec.len() < raw_src_len / 2, "S_SRC_LZ4={} vs raw={}", src_sec.len(), raw_src_len);
+        assert!(tok_sec.len() * 4 < raw_tok_bytes / 2, "S_TOKS_COMPACT={} vs raw={}", tok_sec.len() * 4, raw_tok_bytes);
+
+        let metadata = crate::crate_image::file_meta(path, "test", &cold, &used.unwrap(), &prep, false);
+        let mut meta = crate::crate_image::decode(&metadata).unwrap();
+        let warm = restore(&mut meta, mapped).unwrap();
+        // Warm restore must hold 0 heap bytes for both deferred src and compact toks before read!
+        assert_eq!(warm.src.heap_bytes(), 0);
+        assert_eq!(warm.toks.heap_bytes(), 0);
+        assert!(warm.src.is_mapped() && warm.toks.is_mapped() && warm.toks.is_sparse());
+        verify_file(&warm, &cold);
+
+        let mut meta2 = crate::crate_image::decode(&metadata).unwrap();
+        let cert = restore_certified(&mut meta2, mapped).unwrap();
+        assert_eq!(cert.src.heap_bytes(), 0);
+        assert_eq!(cert.toks.heap_bytes(), 0);
+        verify_file(&cert, &cold);
+
+        // Cold apply keeps cold source in OnceLock (no re-decompress) and drops token heap.
+        let mut applied = cold;
+        assert!(apply(path, &mut applied, mapped));
+        assert_eq!(applied.toks.heap_bytes(), 0);
+        assert!(applied.src.is_mapped() && applied.toks.is_sparse());
+        verify_file(&applied, &warm);
+    }
+
+    /// Files parsed into token columns write and restore their token sections as the row parse
+    /// did: S_TOKS (a small file) and S_TOKS_COMPACT (a large one) hold the row encoding's
+    /// tokens, the restored file passes the RELAX_FRONT_VERIFY comparison, a sparse restore
+    /// materializes every token, and the lazily parsed part publishes the row encoding too.
+    #[test]
+    fn front_image_verify_after_soa_parse() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(sess, &[]);
+        let path = "soa_image.rs";
+        let small = "pub fn small(v: Vec<Vec<u8>>) -> usize { v.len() >> 1 }\n".to_string();
+        let mut large = String::from("macro_rules! mk { ($n:ident) => { pub fn $n(v: Vec<Vec<u32>>) -> u32 { if v.len() >= 2 { 1 } else { 0 } } }; }\n");
+        for i in 0..24u32 {
+            large.push_str(&format!("mk!(m_{i});\npub fn f_{i}(a: Option<Vec<u32>>, b: u32) -> u32 {{ let x: Vec<Vec<u8>> = Vec::new(); if b >> 1 >= {i} && a.is_some() {{ b }} else {{ x.len() as u32 }} }}\n"));
+        }
+        for (src, section) in [(small, S_TOKS), (large, S_TOKS_COMPACT)] {
+            let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", path, "test", &cfg));
+            let table = std::sync::Arc::new(crate::macros::MacroTable::default());
+            let (mut cold, used) = crate::parser::parse_owned_ctx(sess, src.into_bytes(), None, 2021,
+                Some(crate::macros::MacroScope::new(table)), "test", Some(ctx), true).unwrap();
+            assert!(!cold.authored_patches.is_empty(), "`>>` splits are authored patches");
+            let rows = cold.toks.to_vec();
+            assert_eq!(cold.toks.words(), crate::packed::PackedToks::encode(&rows).words(), "column parse packs as the row encoding");
+            let prep = crate::program::prepare_file(&mut cold, &cfg);
+            let mapped = image(encode(&cold));
+            assert!(Reader::new(mapped).unwrap().slice::<u32>(1, section).is_some(), "token section {section}");
+            let metadata = crate::crate_image::file_meta(path, "test", &cold, &used.unwrap(), &prep, false);
+            let warm = restore(&mut crate::crate_image::decode(&metadata).unwrap(), mapped).unwrap();
+            verify_file(&warm, &cold);
+            assert_eq!(warm.toks.to_vec(), rows, "restored tokens materialize as parsed");
+            if let Some(part) = cold.part(&cfg) {
+                let toks = part.toks.to_vec();
+                assert_eq!(part.toks.words(), crate::packed::PackedToks::encode(&toks).words(), "part packs as the row encoding");
+                assert!(part.bodies.iter().all(|(_, b)| b.is_ok()), "{:?}", part.bodies);
+            }
+        }
+    }
+
+    /// A skeleton-lexed file (W2.3a): its compact token section is marked as a skeleton lex and
+    /// re-lexes to the same `T::LazyBody` tokens, `S_LAZY_FLAGS` restores the body flags, the image
+    /// applies over the parse, the restored file passes the RELAX_FRONT_VERIFY comparison, and its
+    /// lazily parsed bodies match a full lex's parse of the same text.
+    #[test]
+    fn compact_toks_skeleton_roundtrip_and_front_verify() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(sess, &[]);
+        let path = "skeleton_image.rs";
+        let mut src = String::from("macro_rules! mk { ($n:ident) => { pub fn $n() -> u32 { 1 } }; }\n");
+        for i in 0..24u32 {
+            src.push_str(&format!("mk!(m_{i});\npub fn f_{i}(a: Option<Vec<u32>>, b: u32) -> u32 {{ let v = vec![b >> 1, {i}]; if v[0] >= {i} && a.is_some() {{ b }} else {{ v.len() as u32 }} }}\n"));
+        }
+        src.push_str("fn empty() {}\n");
+        let parse = |skeleton: bool| {
+            let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", path, "test", &cfg));
+            let table = std::sync::Arc::new(crate::macros::MacroTable::default());
+            let pre = skeleton.then(|| crate::lexer::lex_skeleton_soa(src.as_bytes(), 2021).unwrap());
+            crate::parser::parse_owned_ctx(sess, src.clone().into_bytes(), pre, 2021,
+                Some(crate::macros::MacroScope::new(table)), "test", Some(ctx), true).unwrap()
+        };
+        let (mut cold, used) = parse(true);
+        assert!(cold.skeleton_lex, "skeleton parse");
+        assert_eq!(cold.lazy_flags.len(), 25, "one flags row per lazy body: {:?}", cold.lazy_flags);
+        assert!(cold.lazy_flags.iter().all(|&(t, _)| cold.toks.at(t as usize).kind == crate::lexer::T::LazyBody), "rows name LazyBody tokens");
+        assert!(!cold.authored_patches.is_empty(), "header `>>` splits stay authored patches");
+        let prep = crate::program::prepare_file(&mut cold, &cfg);
+        let mapped = image(encode(&cold));
+        let r = Reader::new(mapped).unwrap();
+        let compact = r.slice::<u32>(1, S_TOKS_COMPACT).expect("compact token section");
+        assert!(crate::compact_toks::compact_is_skeleton(compact), "compact section marks the skeleton lex");
+        let metadata = crate::crate_image::file_meta(path, "test", &cold, &used.unwrap(), &prep, false);
+        let warm = restore(&mut crate::crate_image::decode(&metadata).unwrap(), mapped).unwrap();
+        assert!(warm.skeleton_lex && warm.lazy_flags == cold.lazy_flags, "S_LAZY_FLAGS round trip");
+        assert_eq!(warm.toks.to_vec(), cold.toks.to_vec(), "restored skeleton tokens materialize as parsed");
+        verify_file(&warm, &cold);
+        // the image applies over a fresh skeleton parse of the same text
+        let (mut again, _) = parse(true);
+        crate::program::prepare_file(&mut again, &cfg);
+        assert!(apply(path, &mut again, mapped), "image applies over its parse");
+        // the full lex: no skeleton mark, and the restored file's bodies parse as its bodies do
+        let (mut full, _) = parse(false);
+        assert!(!full.skeleton_lex && full.lazy_flags.is_empty());
+        crate::program::prepare_file(&mut full, &cfg);
+        let full_img = image(encode(&full));
+        let full_compact = Reader::new(full_img).unwrap().slice::<u32>(1, S_TOKS_COMPACT).expect("full compact section");
+        assert!(!crate::compact_toks::compact_is_skeleton(full_compact));
+        assert!(!apply(path, &mut again, full_img), "a full lex's image is not the skeleton parse's");
+        crate::parser::verify_lazy_parse(path, &warm, &full, &cfg);
+        let part = warm.part(&cfg).expect("deferred bodies");
+        // the 25 skeleton bodies and the 24 `mk!` expansions' bodies, which body_outline defers
+        assert_eq!(part.bodies.iter().count(), 49);
+        assert!(part.bodies.iter().all(|(_, b)| b.is_ok()), "{:?}", part.bodies);
+    }
+
+    #[test]
+    fn front_write_toks_section_matches_relex_byte_for_byte() {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let src = format!("#[r#inline] fn f(x: Vec<Vec<u32>>) {{ {} }}", "let _ = 1; ".repeat(24));
+        let mut pf = crate::parser::parse_owned(&session, src.into_bytes(), 2021).unwrap();
+        assert!(pf.authored_n > 64 && !pf.authored_patches.is_empty());
+        let encode_tokens = |file: &ParsedFile| {
+            let mut writer = Writer::default();
+            write_toks_section(&mut writer, file);
+            writer.finish()
+        };
+        let logged = encode_tokens(&pf);
+        assert!(Reader::new(image(logged.clone())).unwrap().slice::<u32>(0, S_TOKS_COMPACT).is_some());
+        pf.authored_n = 0;
+        assert_eq!(logged, encode_tokens(&pf), "image bytes differ from the re-lex fallback");
+    }
+
+    fn source_section(pf: &ParsedFile, force: bool) -> Reader {
+        let mut w = Writer::default();
+        write_src_section(&mut w, pf, force);
+        Reader::new(image(w.finish())).unwrap()
+    }
+
+    #[test]
+    fn write_src_section_provenance_rejects_registered_held_and_divergent_bytes() {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let dir = std::env::temp_dir().join(format!("relax-origin-image-{}", std::process::id()));
+        let crate_dir = dir.join(".cargo/registry/src/provenance-test");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        let path = crate::vfs::normalize_path(&crate_dir.join("lib.rs").to_string_lossy());
+        let disk = format!("fn f() {{}} // {}a", "x".repeat(512)).into_bytes();
+        let mut edit = disk.clone();
+        *edit.last_mut().unwrap() = b'b';
+        std::fs::write(&path, &disk).unwrap();
+        let parse = |registry: std::sync::Arc<SourceRegistry>, src: &[u8]| {
+            let mut f = crate::parser::parse_owned(&session, src.to_vec(), 2021).unwrap();
+            f.sources = Some(registry);
+            f.source_hash(&path);
+            f
+        };
+        let registry = std::sync::Arc::new(SourceRegistry::default());
+        let snapshot = registry.get(registry.source_id(&path)).unwrap();
+        let direct = parse(registry.clone(), &snapshot.src);
+        assert!(source_section(&direct, false).bytes(0, S_SRC_DISK).is_some());
+        assert!(source_section(&parse(registry, &edit), false).bytes(0, S_SRC_LZ4).is_some(), "divergent parser source");
+        let registry = std::sync::Arc::new(SourceRegistry::default());
+        registry.register(&path, std::sync::Arc::from(&edit[..])).unwrap();
+        assert!(source_section(&parse(registry, &edit), false).bytes(0, S_SRC_LZ4).is_some(), "registered bytes");
+        let registry = std::sync::Arc::new(SourceRegistry::default());
+        crate::vfs::hold_read(&path, Some(std::sync::Arc::from(&edit[..])));
+        let held = registry.get(registry.source_id(&path)).unwrap();
+        crate::vfs::release_read(Some(&path));
+        assert!(source_section(&parse(registry, &held.src), false).bytes(0, S_SRC_LZ4).is_some(), "held bytes");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_src_section_skips_disk_read_only_for_immutable_disk_authored_files() {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let dir = std::env::temp_dir().join(format!("relax-origin-read-{}", std::process::id()));
+        let immutable = dir.join(".cargo/registry/src/provenance-test");
+        std::fs::create_dir_all(&immutable).unwrap();
+        let disk = format!("fn f() {{}} // {}a", "x".repeat(512)).into_bytes();
+        let mut edit = disk.clone();
+        *edit.last_mut().unwrap() = b'b';
+        for (dir, shortcut) in [(&dir, false), (&immutable, true)] {
+            let path = crate::vfs::normalize_path(&dir.join("lib.rs").to_string_lossy());
+            std::fs::write(&path, &disk).unwrap();
+            let registry = std::sync::Arc::new(SourceRegistry::default());
+            let snapshot = registry.get(registry.source_id(&path)).unwrap();
+            let mut f = crate::parser::parse_owned(&session, snapshot.src.to_vec(), 2021).unwrap();
+            f.sources = Some(registry);
+            f.source_hash(&path);
+            // Change only the test's disk copy after the proven read. This makes an
+            // accidental reread (or a missing forced reread) observable in the section.
+            std::fs::write(&path, &edit).unwrap();
+            assert_eq!(source_section(&f, false).bytes(0, S_SRC_DISK).is_some(), shortcut);
+            assert!(source_section(&f, true).bytes(0, S_SRC_LZ4).is_some(), "forced write skipped verification");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disk_backed_src_restores_and_rejects_modified_or_deleted_file() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(sess, &[]);
+        let dir = std::env::temp_dir().join(format!("relax-disk-src-{}-{}", std::process::id(), crate::pack::nonce()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("dep.rs");
+        let path = file_path.to_string_lossy().into_owned();
+        let mut src = String::from("macro_rules! id { ($x:ident) => { pub fn $x() -> u32 { 7 } }; }\n");
+        for i in 0..30u32 {
+            src.push_str(&format!("pub fn helper_{i}(v: u32) -> u32 {{ v + {i} }}\nid!(gen_{i});\n"));
+        }
+        std::fs::write(&file_path, src.as_bytes()).unwrap();
+        let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", &path, "test", &cfg));
+        let table = std::sync::Arc::new(crate::macros::MacroTable::default());
+        let (mut cold, used) = crate::parser::parse_owned_ctx(
+            sess,
+            src.as_bytes().to_vec(),
+            None,
+            2021,
+            Some(crate::macros::MacroScope::new(table)),
+            "test",
+            Some(ctx),
+            false,
+        )
+        .unwrap();
+        let _ = cold.source_hash(&path);
+        let prep = crate::program::prepare_file(&mut cold, &cfg);
+        let mapped = image(image_inner(&cold, true).finish());
+        let r = Reader::new(mapped).unwrap();
+        let disk_sec = r.bytes(0, S_SRC_DISK).expect("forced disk-backed image should emit S_SRC_DISK");
+        assert!(disk_sec.len() < cold.src_len as usize, "S_SRC_DISK={} vs authored={}", disk_sec.len(), cold.src_len);
+
+        let metadata = crate::crate_image::file_meta(&path, "test", &cold, &used.unwrap(), &prep, false);
+        let mut meta = crate::crate_image::decode(&metadata).unwrap();
+        let restored = restore(&mut meta, mapped).unwrap();
+        assert_eq!(restored.src.heap_bytes(), 0);
+        verify_file(&restored, &cold);
+
+        // Modifying the file on disk (even keeping exact same byte length!) must reject restore cleanly.
+        let mut modified = src.into_bytes();
+        modified[0] = b' ';
+        std::fs::write(&file_path, &modified).unwrap();
+        let mut meta_mod = crate::crate_image::decode(&metadata).unwrap();
+        assert!(restore(&mut meta_mod, mapped).is_none(), "modified disk file must miss restore");
+
+        // Deleting the file on disk must also reject both restore and restore_certified cleanly.
+        std::fs::remove_file(&file_path).unwrap();
+        let mut meta_del = crate::crate_image::decode(&metadata).unwrap();
+        assert!(restore(&mut meta_del, mapped).is_none(), "deleted disk file must miss restore");
+        let mut meta_del_cert = crate::crate_image::decode(&metadata).unwrap();
+        assert!(restore_certified(&mut meta_del_cert, mapped).is_none(), "deleted disk file must miss restore_certified");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -813,4 +1905,5 @@ pub(crate) unsafe fn reset_statics() {
     reset(&MISMATCHED, AtomicU64::new(0));
     reset(&PARTS_MAPPED, AtomicU64::new(0));
     reset(&PARTS_RECORDED, AtomicU64::new(0));
+    crate::packed::clear_sparse_cache();
 }

@@ -37,7 +37,7 @@ fn diamond(join: impl Fn(&mut Func, VReg, VReg, VReg) -> (Vec<Inst>, VReg)) -> F
 }
 
 fn converted(mut f: Func) -> bool {
-    let changed = passes::if_convert(&mut f, true);
+    let changed = passes::if_convert(&mut f, true, true);
     f.verify().unwrap();
     let sel = f.blocks[0].insts.iter().any(|i| matches!(i, Inst::Sel(..)));
     assert_eq!(changed, sel && matches!(f.blocks[0].term, Term::Jump(3)), "a conversion leaves a select and a jump to the join");

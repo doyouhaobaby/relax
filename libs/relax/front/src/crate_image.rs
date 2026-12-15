@@ -10,8 +10,8 @@ use crate::{
 };
 use std::sync::Arc;
 
-// A file's metadata records how its parse numbered it (FileMeta::numbering).
-pub const VERSION: u32 = 27;
+// Collected modules store the restricting module of a single import beside its flags.
+pub const VERSION: u32 = 34;
 
 pub(crate) mod strings;
 
@@ -210,18 +210,62 @@ impl Codec for MacroDef {
             builtin: Codec::get(r)?, def_file: Codec::get(r)?, def_pos: Codec::get(r)?, scope_pos: Codec::get(r)?, def_mod: Codec::get(r)?, edition: Codec::get(r)?, input: None })
     }
 }
-fields!(UseItem, module, path, bind, is_pub);
-fields!(ModItem, pos, end, macro_use, is_pub);
+impl UseVis {
+    pub(crate) fn tag(&self) -> u8 {
+        match self { Self::Private => 0, Self::Pub => 1, Self::Crate => 2, Self::Super => 3, Self::In(_) => 4 }
+    }
+    pub(crate) fn from_tag(tag: u8, path: impl FnOnce() -> Option<Vec<String>>) -> Option<Self> {
+        Some(match tag {
+            0 => Self::Private, 1 => Self::Pub, 2 => Self::Crate, 3 => Self::Super,
+            4 => Self::In(path()?), _ => return None,
+        })
+    }
+}
+impl Codec for UseVis {
+    fn put(&self, w: &mut Vec<u8>) {
+        w.push(self.tag());
+        if let Self::In(path) = self { path.put(w); }
+    }
+    fn get(r: &mut Decode<'_>) -> Option<Self> {
+        Self::from_tag(u8::get(r)?, || Vec::<String>::get(r))
+    }
+}
+fields!(ExpUse, path, vis);
+fields!(UseItem, module, path, bind, vis);
+fields!(ModItem, pos, end, macro_use, vis);
 fields!(LazyCtx, krate, path, module_path, mods, s2_fmt);
-/// Option<Box<LazyCtx>>'s encoding
+/// Tags 0 and 1 retain the plain Option encoding. Tag 2 carries a length-prefixed
+/// LZ4 frame of a present context, so a mapped file can test presence without inflating.
 impl Codec for crate::parser::FileLazy {
     fn put(&self, w: &mut Vec<u8>) {
-        match self.image() {
-            Some(bytes) => w.extend_from_slice(bytes),
-            None => { self.is_some().put(w); if let Some(c) = self.as_ref() { c.put(w); } }
+        if let Some(bytes) = self.image() { w.extend_from_slice(bytes); return; }
+        let Some(ctx) = self.as_ref() else { w.push(0); return };
+        let start = w.len();
+        w.push(1);
+        ctx.put(w);
+        let raw = &w[start + 1..];
+        let frame = crate::lz4::compress_framed(raw);
+        if frame.len() + 4 < raw.len() {
+            w.truncate(start);
+            w.push(2);
+            frame.len().put(w);
+            w.extend_from_slice(&frame);
         }
     }
-    fn get(r: &mut Decode<'_>) -> Option<Self> { Some(Option::<Box<LazyCtx>>::get(r)?.into()) }
+    fn get(r: &mut Decode<'_>) -> Option<Self> { Some(read_lazy(r)?.into()) }
+}
+
+pub(crate) fn read_lazy(r: &mut Decode<'_>) -> Option<Option<Box<LazyCtx>>> {
+    Some(match u8::get(r)? {
+        0 => None,
+        1 => Some(Box::new(LazyCtx::get(r)?)),
+        2 => {
+            let n = usize::get(r)?;
+            let raw = crate::lz4::decompress_framed(r.take(n)?, u32::MAX as usize)?;
+            Some(Box::new(decode(&raw)?))
+        }
+        _ => return None,
+    })
 }
 fields!(FilePrep, idents, blocks, lines);
 fields!(crate::preload::FileIndex, ci, path, module, names, glob_names, impls, blankets, force);
@@ -243,7 +287,7 @@ impl Codec for crate::lexer::T {
     }
     fn get(r: &mut Decode<'_>) -> Option<Self> {
         let n = u8::get(r)?;
-        if n > Self::DocComment as u8 {
+        if n > Self::LazyBody as u8 {
             return None;
         }
         Some(unsafe { std::mem::transmute::<u8, Self>(n) })
@@ -316,9 +360,10 @@ impl Codec for TNode {
                 0u8.put(w);
                 t.put(w)
             }
-            Self::Var(n) => {
+            Self::Var(n, pos) => {
                 1u8.put(w);
-                n.put(w)
+                n.put(w);
+                pos.put(w)
             }
             Self::Rep(v, s, o) => {
                 2u8.put(w);
@@ -338,7 +383,7 @@ impl Codec for TNode {
     fn get(r: &mut Decode<'_>) -> Option<Self> {
         Some(match u8::get(r)? {
             0 => Self::Tok(Codec::get(r)?),
-            1 => Self::Var(Codec::get(r)?),
+            1 => Self::Var(Codec::get(r)?, Codec::get(r)?),
             2 => Self::Rep(Codec::get(r)?, Codec::get(r)?, Codec::get(r)?),
             3 => Self::Group(Codec::get(r)?, Codec::get(r)?, Codec::get(r)?),
             4 => Self::Crate,
@@ -387,14 +432,15 @@ impl Codec for crate::ast::BlockId {
         Some(Self(u32::get(r)?))
     }
 }
-impl Codec for CrateAhead {
-    // (the fields RecordHead reads first)
-    fn put(&self, w: &mut Vec<u8>) {
+impl CrateAhead {
+    fn put_head(&self, w: &mut Vec<u8>) {
         self.inputs.put(w);
         self.probes.put(w);
         self.deferred.put(w);
         self.demand_plan.put(w);
         self.complete.put(w);
+    }
+    fn put_tail(&self, w: &mut Vec<u8>) {
         self.name.put(w);
         self.defs.put(w);
         self.aliases.put(w);
@@ -402,6 +448,9 @@ impl Codec for CrateAhead {
         self.mods.put(w);
         self.files.put(w);
     }
+}
+impl Codec for CrateAhead {
+    fn put(&self, w: &mut Vec<u8>) { self.put_head(w); self.put_tail(w); }
     fn get(r: &mut Decode<'_>) -> Option<Self> {
         Some(Self {
             inputs: Codec::get(r)?,
@@ -553,13 +602,20 @@ pub struct Record {
 // tables and the files' images after them.
 impl Codec for Record {
     fn put(&self, w: &mut Vec<u8>) {
+        let start = w.len();
+        0u32.put(w);
         self.name.put(w); self.root.put(w); self.edition.put(w); self.cfg.put(w); self.proc_macro.put(w);
         self.deps.put(w); self.dep_fps.put(w); self.lazy_auto.put(w); self.parse_options.put(w); self.selection_hash.put(w);
         self.files.len().put(w);
         for f in &self.files { f.path.put(w); f.hash.put(w); }
-        self.ahead.put(w); self.files.put(w); self.proc_fps.put(w);
+        self.ahead.put_head(w);
+        let head_len = u32::try_from(w.len() - start).expect("front metadata length");
+        w[start..start + 4].copy_from_slice(&head_len.to_le_bytes());
+        self.ahead.put_tail(w); self.files.put(w); self.proc_fps.put(w);
     }
     fn get(r: &mut Decode<'_>) -> Option<Self> {
+        let len = usize::get(r)?;
+        if len.checked_sub(4)? > r.bytes.len() { return None; }
         let (name, root, edition, cfg, proc_macro) = (Codec::get(r)?, Codec::get(r)?, Codec::get(r)?, Codec::get(r)?, Codec::get(r)?);
         let (deps, dep_fps, lazy_auto, parse_options, selection_hash) = (Codec::get(r)?, Codec::get(r)?, Codec::get(r)?, Codec::get(r)?, Codec::get(r)?);
         let _hashes: Vec<(String, u128)> = Codec::get(r)?;
@@ -580,12 +636,13 @@ pub struct RecordHead {
     pub complete: bool,
 }
 pub fn decode_record_head(b: &[u8]) -> Option<RecordHead> {
-    let mut r = Decode { bytes: b, depth: 0 };
-    let r = &mut r;
+    let len = u32::from_le_bytes(*b.first_chunk::<4>()?) as usize;
+    let r = &mut Decode::new(b.get(4..len)?);
     let (name, root) = (String::get(r)?, String::get(r)?);
     u16::get(r)?; Vec::<String>::get(r)?; bool::get(r)?; Vec::<(String, String)>::get(r)?; Vec::<u128>::get(r)?; bool::get(r)?; u128::get(r)?; u128::get(r)?;
     let files = Codec::get(r)?;
-    Some(RecordHead { name, root, files, inputs: Codec::get(r)?, probes: Codec::get(r)?, deferred: Codec::get(r)?, demand_plan: Codec::get(r)?, complete: Codec::get(r)? })
+    let head = RecordHead { name, root, files, inputs: Codec::get(r)?, probes: Codec::get(r)?, deferred: Codec::get(r)?, demand_plan: Codec::get(r)?, complete: Codec::get(r)? };
+    r.bytes.is_empty().then_some(head)
 }
 impl Record {
     pub fn file_hashes(&self) -> Vec<u128> {
@@ -620,6 +677,108 @@ pub struct DemandSlice {
     pub hash: u128,
 }
 fields!(DemandSlice, image, start, len, hash);
+
+// Within a demand-front image, sections 1 and 2 were raw source and native Tok.
+// Separate section IDs preserve both that representation and normal file-image source reuse.
+const DEMAND_SRC: u32 = 1;
+const DEMAND_TOKS: u32 = 2;
+const DEMAND_DELTA: u32 = 4;
+const DEMAND_DELTA_LZ4: u32 = 5;
+const DEMAND_SRC_LZ4: u32 = 6;
+
+/// Span starts can move backwards in expanded or reordered scans. A wrapping u32 gap from
+/// the preceding end preserves those positions as well as the usual zero- or one-byte gap.
+pub fn demand_surface_image<'a>(src: &'a [u8], toks: &'a [crate::lexer::Tok]) -> crate::image::Writer<'a> {
+    let mut image = crate::image::Writer::default();
+    // Each image section occupies a whole number of 8-byte units on disk.
+    let units = |len: usize| len.div_ceil(8);
+    let compressed = (!src.is_empty()).then(|| crate::lz4::compress_block(src));
+    if let Some(compressed) = compressed.filter(|bytes| units(bytes.len()) < units(src.len())) {
+        image.add_bytes(DEMAND_SRC_LZ4, compressed);
+    } else {
+        image.add(DEMAND_SRC, src);
+    }
+
+    let mut rows = Vec::with_capacity(toks.len() * 3);
+    let mut previous_end: u32 = 0;
+    for t in toks {
+        rows.push(t.kind as u8);
+        strings::put_var(&mut rows, u64::from(t.lo.wrapping_sub(previous_end)));
+        strings::put_var(&mut rows, u64::from(t.hi.wrapping_sub(t.lo)));
+        previous_end = t.hi;
+    }
+    let raw_len = std::mem::size_of_val(toks);
+    let compressed = crate::lz4::compress_framed(&rows);
+    if units(compressed.len()) < units(rows.len().min(raw_len)) {
+        image.add_bytes(DEMAND_DELTA_LZ4, compressed);
+    } else if units(rows.len()) < units(raw_len) {
+        image.add_bytes(DEMAND_DELTA, rows);
+    } else {
+        image.add(DEMAND_TOKS, toks);
+    }
+    image
+}
+
+impl DemandSlice {
+    pub(crate) fn read_source(&self, image: &crate::image::Reader) -> Option<crate::preload::ScanBytes> {
+        use crate::preload::ScanBytes;
+        if let Some(raw) = image.bytes(0, DEMAND_SRC) {
+            return Some(ScanBytes::Mapped(raw.get(self.start..self.start.checked_add(self.len)?)?));
+        }
+        // Compressed fallback sections always contain the whole scan.
+        if self.start != 0 { return None; }
+        crate::lz4::decompress_block(image.bytes(0, DEMAND_SRC_LZ4)?, self.len).map(ScanBytes::Owned)
+    }
+
+    pub(crate) fn read_tokens(&self, image: &crate::image::Reader, src_len: usize) -> Option<crate::arena::Arena<crate::lexer::Tok>> {
+        use crate::{arena::Arena, lexer::{T, Tok}};
+        if let Some(raw) = image.slice::<Tok>(1, DEMAND_TOKS) {
+            let slice = raw.get(self.start..self.start.checked_add(self.len)?)?;
+            if slice.iter().any(|t| t.lo > t.hi || t.hi as usize > src_len) { return None; }
+            return Some(Arena::Mapped(slice));
+        }
+        // A main file stores four-byte packed words. Its checksum and full image identity
+        // were verified before this reader was opened. Demand planning owns the unpacked
+        // prefix, just as it owns a decoded delta stream.
+        if let Some(words) = image.slice::<u32>(1, DEMAND_TOKS) {
+            let packed = crate::packed::PackedToks::mapped(words)?;
+            if self.start.checked_add(self.len)? > packed.len() { return None; }
+            let mut out = Vec::new();
+            out.try_reserve_exact(self.len).ok()?;
+            for token in packed.iter_from(self.start).take(self.len) {
+                if token.lo > token.hi || token.hi as usize > src_len { return None; }
+                out.push(token);
+            }
+            return Some(Arena::from(out));
+        }
+        if self.start != 0 { return None; }
+        // Each token uses one kind byte and two u32 varints of one to five bytes each.
+        let max_bytes = self.len.saturating_mul(11);
+        let expanded;
+        let rows = if let Some(rows) = image.bytes(1, DEMAND_DELTA) {
+            rows
+        } else {
+            expanded = crate::lz4::decompress_framed(image.bytes(1, DEMAND_DELTA_LZ4)?, max_bytes)?;
+            &expanded
+        };
+        if self.len > rows.len() / 3 || rows.len() > max_bytes { return None; }
+        let mut r = Decode::new(rows);
+        let mut toks = Vec::new();
+        toks.try_reserve_exact(self.len).ok()?;
+        let mut previous_end: u32 = 0;
+        for _ in 0..self.len {
+            let kind = T::get(&mut r)?;
+            let gap = u32::try_from(strings::get_var(&mut r)?).ok()?;
+            let len = u32::try_from(strings::get_var(&mut r)?).ok()?;
+            let lo = previous_end.wrapping_add(gap);
+            let hi = lo.checked_add(len)?;
+            if hi as usize > src_len { return None; }
+            toks.push(Tok { kind, lo, hi });
+            previous_end = hi;
+        }
+        r.bytes.is_empty().then_some(Arena::Owned(toks))
+    }
+}
 
 pub fn demand_token_hash(toks: &[crate::lexer::Tok]) -> u128 {
     let mut h = crate::sip::Sip128::new();
@@ -727,7 +886,7 @@ impl GraphRecipe {
 
 /// One certificate for every authored/schema input and module probe in the graph.
 /// ASTs stay in per-file images in the named crate stores; no name index is needed.
-pub struct GraphImage {
+pub struct GraphHead {
     pub identity: u128,
     pub crates: Vec<(crate::preload::CrateKey, u128)>,
     pub inputs: Vec<(String, u128)>,
@@ -735,23 +894,91 @@ pub struct GraphImage {
     /// has none (virtual) or changed too close to `recorded_ns` to trust a stat ("racy")
     pub stamps: Vec<Option<crate::vfs::FileStat>>,
     pub probes: Vec<(String, bool)>,
+}
+
+pub struct GraphImage {
+    pub head: GraphHead,
     /// Whole-plan selection proof, independent of any one crate's identity.
     pub demand_image: Option<Arc<crate::preload::DemandImage>>,
 }
 fields!(crate::vfs::FileStat, size, mtime_ns, ctime_ns, ino);
-fields!(GraphImage, identity, crates, inputs, stamps, probes, demand_image);
+fields!(GraphHead, identity, crates, inputs, stamps, probes);
 
-/// Share the whole frozen options identity with the code cache. This is conservative, but
-/// preserves sharing between apps with the same target and compiler options.
-/// rustc: compiler/rustc_session/src/options.rs:280-303 (tracked inputs).
-/// It holds the policy for third-party compile-time code too (compile_time.rs: bare `relax` Open,
-/// `makepad` Sandboxed, two binaries of one codegen identity): a registry package's proc macro
-/// expands from other inputs under each (confined, it reads nothing of the process environment
-/// or the files), so the front stores, graphs and collected programs that hold its expansions
-/// are each policy's own.
+impl GraphHead {
+    /// Metadata sufficient to certify and restore an intact collected image. The
+    /// separate demand suffix is read only when a planner asks for its selection.
+    pub fn from_record(header: &[u8]) -> Option<(Self, bool)> {
+        let n = u32::from_le_bytes(*header.first_chunk::<4>()?) as usize;
+        if n != header.len() { return None; }
+        decode(header.get(4..)?)
+    }
+}
+
+impl Codec for GraphImage {
+    fn put(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        0u32.put(out);
+        self.head.put(out);
+        self.demand_image.is_some().put(out);
+        let len = u32::try_from(out.len() - start).expect("front metadata length");
+        out[start..start + 4].copy_from_slice(&len.to_le_bytes());
+        if let Some(plan) = &self.demand_image { plan.put(out); }
+    }
+
+    fn get(r: &mut Decode<'_>) -> Option<Self> {
+        let n = usize::get(r)?.checked_sub(4)?;
+        let (head, has_plan) = decode::<(GraphHead, bool)>(r.take(n)?)?;
+        let demand_image = if has_plan { Some(Codec::get(r)?) } else { None };
+        Some(Self { head, demand_image })
+    }
+}
+
+/// Inputs to parsed files, macro expansion and the collected program. Per-crate
+/// cfg sets and dependency graphs are hashed by the recipe and crate fingerprint.
+/// The effective body parser mode is also in the recipe and front store name.
 pub fn parse_options(options: &crate::options::Options) -> u128 {
     let mut h = crate::sip::Sip128::new();
-    h.u128(options.fingerprint());
+    h.str(options.check_target.triple());
+    for flag in [options.no_asm, options.derives, options.pre_derives, options.native_bitflags,
+        options.lazy_bodies, options.source_eager, options.rs_lazy, options.lazy_macro_output] {
+        h.u8(flag as u8);
+    }
     h.u8((crate::compile_time::policy() == crate::compile_time::Policy::Sandboxed) as u8);
     h.finish128()
+}
+
+#[cfg(test)]
+mod parse_option_tests {
+    use super::parse_options;
+    use crate::options::Options;
+
+    #[test]
+    fn front_identity_tracks_parse_and_collection_inputs() {
+        let options = Options::default();
+        let base = parse_options(&options);
+        let mut code = options.clone();
+        code.no_avx = !code.no_avx;
+        code.no_windows = !code.no_windows;
+        code.check_windows = !code.check_windows;
+        code.const_fuel = !code.const_fuel;
+        code.tier1 = !code.tier1;
+        code.gandalf = !code.gandalf;
+        code.live_stream = !code.live_stream;
+        assert_ne!(options.fingerprint(), code.fingerprint());
+        assert_eq!(base, parse_options(&code));
+        for change in [
+            |o: &mut Options| o.no_asm = !o.no_asm,
+            |o: &mut Options| o.derives = !o.derives,
+            |o: &mut Options| o.pre_derives = !o.pre_derives,
+            |o: &mut Options| o.native_bitflags = !o.native_bitflags,
+            |o: &mut Options| o.lazy_bodies = !o.lazy_bodies,
+            |o: &mut Options| o.source_eager = !o.source_eager,
+            |o: &mut Options| o.rs_lazy = !o.rs_lazy,
+            |o: &mut Options| o.lazy_macro_output = !o.lazy_macro_output,
+        ] {
+            let mut changed = options.clone();
+            change(&mut changed);
+            assert_ne!(base, parse_options(&changed));
+        }
+    }
 }

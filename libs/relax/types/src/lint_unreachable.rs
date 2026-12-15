@@ -8,7 +8,7 @@
 //! Check-only (reports through the lint sink); `makepad run` never calls this.
 
 use crate::ast::*;
-use crate::lint::{self, Lint};
+use crate::lint;
 use crate::program::Program;
 use crate::tcx::Tcx;
 use crate::typeck::Body;
@@ -75,7 +75,7 @@ impl<'a> Cx<'a> {
         let ty = b.expr_ty[i];
         if !matches!(self.tcx.tys.kind(ty), TyKind::Adt(..)) { return false; }
         // a tuple-struct or variant constructor is an aggregate, not a call
-        if let ExprKind::Call(f, _) = self.ast.expr(e).kind {
+        if let ExprKind::Call(f, _) = self.ast.expr(e).kind() {
             if matches!(self.body.res.get(&f.0), Some(crate::typeck::Res::Def(d)) if matches!(self.prog.def(*d).kind, crate::program::DefKind::Struct | crate::program::DefKind::Variant)) { return false; }
         }
         if !matches!(self.prog.def(b.def).kind, crate::program::DefKind::Fn | crate::program::DefKind::AssocFn) { return false; }
@@ -102,14 +102,14 @@ impl<'a> Cx<'a> {
     // ------------------------------------------------------------ blocks and statements
 
     fn block(&mut self, b: BlockId) {
-        let blk = *self.ast.block(b);
-        self.enter(blk.attrs);
+        let attrs = self.ast.block_attrs(b);
+        self.enter(attrs);
         let prev = self.div;
         self.breakables.push(Breakable { label: None, is_loop: false, may_break: false, is_try: false });
         self.block_inner(b, None);
         let ctx = self.breakables.pop().unwrap();
         if ctx.may_break { self.div = prev; }
-        self.leave(blk.attrs);
+        self.leave(attrs);
     }
 
     /// The statements of a block and its tail expression.
@@ -136,7 +136,7 @@ impl<'a> Cx<'a> {
             Stmt::Item(_) | Stmt::Empty => {}
             Stmt::Let(r) => {
                 let l = *ast.row(r);
-                self.enter(l.attrs);
+                self.enter(l.attrs());
                 let pos = self.stmt_pos_let(&l, b);
                 self.warn(pos, "statement");
                 let old = std::mem::replace(&mut self.div, Div::Maybe);
@@ -149,7 +149,7 @@ impl<'a> Cx<'a> {
                     self.div = prev;
                 }
                 self.div = self.div.max(old);
-                self.leave(l.attrs);
+                self.leave(l.attrs());
             }
             Stmt::Expr(_, e) => {
                 let attrs = ast.stmt_attrs(e);
@@ -159,9 +159,9 @@ impl<'a> Cx<'a> {
             }
             Stmt::Attrs(r) => {
                 let a = *ast.row(r);
-                self.enter(a.attrs);
+                self.enter(a.attrs());
                 self.expr_stmt(a.expr);
-                self.leave(a.attrs);
+                self.leave(a.attrs());
             }
         }
     }
@@ -177,7 +177,9 @@ impl<'a> Cx<'a> {
             Pat::Ident { name, .. } => name.lo,
             Pat::Lit(e) => self.ast.expr(e).lo,
             Pat::Range(a, b, _) if let Some(e) = a.get().or(b.get()) => self.ast.expr(e).lo,
-            Pat::Path(ref path) | Pat::TupleStruct(ref path, _) | Pat::Struct(_, ref path, _) => path.lo,
+            Pat::Path(path) => path.lo,
+            Pat::TupleStruct(r) => self.ast.row(r).path.lo,
+            Pat::Struct(r) => self.ast.row(r).path.lo,
             Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.pat_pos(x),
             Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => self.ast.list(ps).first().map_or(0, |x| self.pat_pos(*x)),
             _ => 0,
@@ -201,7 +203,7 @@ impl<'a> Cx<'a> {
     /// rustc `check_expr_with_expectation_and_args`.
     fn expr(&mut self, e: ExprId) {
         let ex = *self.ast.expr(e);
-        if let ExprKind::Paren(x) = ex.kind {
+        if let ExprKind::Paren(x) = ex.kind() {
             return self.expr(x);
         }
         // Warn for expressions after diverging siblings.
@@ -209,7 +211,7 @@ impl<'a> Cx<'a> {
         let old = std::mem::replace(&mut self.div, Div::Maybe);
         self.kind(e, ex);
         // Warn for non-block expressions with diverging children.
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Block(..) | ExprKind::Unsafe(..) | ExprKind::If(..) | ExprKind::Let(..) | ExprKind::Loop(..) | ExprKind::Match(..)
             | ExprKind::While(..) | ExprKind::For(..) | ExprKind::Cast(..) => {}
             // a block (its `Try::from_output` tail call is skipped as try-block desugaring)
@@ -221,14 +223,14 @@ impl<'a> Cx<'a> {
                 self.warn(pos, "call");
             }
             ExprKind::MethodCall(_, row) => {
-                let pos = self.ast.row(row).name.lo;
+                let pos = self.ast.seg_name(self.ast.row(row).seg).lo;
                 self.warn(pos, "call");
             }
             _ => self.warn(ex.lo, "expression"),
         }
         if self.is_never(e) && !self.not_a_read(e) {
             self.div = self.div.max(Div::Always);
-        } else if matches!(ex.kind, ExprKind::Call(..) | ExprKind::MethodCall(..)) && self.uninhabited_call(e) {
+        } else if matches!(ex.kind(), ExprKind::Call(..) | ExprKind::MethodCall(..)) && self.uninhabited_call(e) {
             if self.div != Div::Always { self.unin = true; }
             self.div = self.div.max(Div::Always);
         }
@@ -236,9 +238,9 @@ impl<'a> Cx<'a> {
     }
 
     fn is_destructuring(&self, mut l: ExprId) -> bool {
-        while let ExprKind::Paren(x) = self.ast.expr(l).kind { l = x; }
-        matches!(self.ast.expr(l).kind, ExprKind::Underscore | ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::Struct(_))
-            || matches!(self.ast.expr(l).kind, ExprKind::Call(f, _) if matches!(self.ast.expr(f).kind, ExprKind::Path(_)))
+        while let ExprKind::Paren(x) = self.ast.expr(l).kind() { l = x; }
+        matches!(self.ast.expr(l).kind(), ExprKind::Underscore | ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::Struct(_))
+            || matches!(self.ast.expr(l).kind(), ExprKind::Call(f, _) if matches!(self.ast.expr(f).kind(), ExprKind::Path(_)))
     }
 
     /// A place expression of type `!` that is not read diverges nothing
@@ -247,7 +249,7 @@ impl<'a> Cx<'a> {
 
     fn kind(&mut self, e: ExprId, ex: Expr) {
         let ast = self.ast;
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Lit(_) | ExprKind::Path(_) | ExprKind::Underscore | ExprKind::Paren(_) => {}
             ExprKind::Continue(_) => {}
             ExprKind::Unary(_, x) | ExprKind::Cast(x, _) | ExprKind::Box(x) | ExprKind::Await(x)
@@ -294,14 +296,14 @@ impl<'a> Cx<'a> {
             }
             ExprKind::Unsafe(b) => self.block(b),
             ExprKind::TryBlock(b) => {
-                let blk = *self.ast.block(b);
-                self.enter(blk.attrs);
+                let attrs = self.ast.block_attrs(b);
+                self.enter(attrs);
                 let prev = self.div;
                 self.breakables.push(Breakable { label: None, is_loop: false, may_break: false, is_try: true });
                 self.block_inner(b, None);
                 let ctx = self.breakables.pop().unwrap();
                 if ctx.may_break { self.div = prev; }
-                self.leave(blk.attrs);
+                self.leave(attrs);
             }
             ExprKind::Async(_, b) => self.nested(|c| c.block(b)),
             ExprKind::ConstBlock(b) => self.nested(|c| c.block(b)),
@@ -363,10 +365,10 @@ impl<'a> Cx<'a> {
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => self.exprs(xs),
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
-                for f in ast.list(s.fields) {
-                    self.enter(f.attrs);
+                for f in ast.list(s.fields()) {
+                    self.enter(f.attrs());
                     self.expr(f.expr);
-                    self.leave(f.attrs);
+                    self.leave(f.attrs());
                 }
                 if let Some(x) = s.base.get() { self.expr(x); }
             }
@@ -391,7 +393,7 @@ impl<'a> Cx<'a> {
         for &a in ast.list(args) {
             let pos = ast.expr(a).lo;
             self.warn(pos, "expression");
-            if matches!(ast.expr(a).kind, ExprKind::Closure(_)) {
+            if matches!(ast.expr(a).kind(), ExprKind::Closure(_)) {
                 closures.push(a);
             } else {
                 self.expr(a);
@@ -411,14 +413,14 @@ impl<'a> Cx<'a> {
     }
 
     fn labeled_block(&mut self, b: BlockId, l: Ident) {
-        let blk = *self.ast.block(b);
-        self.enter(blk.attrs);
+        let attrs = self.ast.block_attrs(b);
+        self.enter(attrs);
         let prev = self.div;
         self.breakables.push(Breakable { label: Some(l), is_loop: false, may_break: false, is_try: false });
         self.block_inner(b, Some(l));
         let ctx = self.breakables.pop().unwrap();
         if ctx.may_break { self.div = prev; }
-        self.leave(blk.attrs);
+        self.leave(attrs);
     }
 
     /// rustc `check_expr_if`.
@@ -485,6 +487,3 @@ impl<'a> Cx<'a> {
         self.div = scrut.max(all);
     }
 }
-
-#[allow(dead_code)]
-fn _lint(_: &Lint) {}

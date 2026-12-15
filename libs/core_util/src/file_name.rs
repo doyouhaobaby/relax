@@ -10,6 +10,11 @@ pub fn windows_refuses(name: &str) -> bool {
     if name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')) {
         return true;
     }
+    windows_device_name(name)
+}
+
+/// Whether one path component names a Windows device, even with an extension.
+pub fn windows_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ').to_ascii_uppercase();
     if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
         return true;
@@ -20,10 +25,16 @@ pub fn windows_refuses(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::windows_refuses;
+    use super::{windows_device_name, windows_refuses};
 
     #[test]
     fn devices_trailing_dots_and_reserved_characters_are_refused() {
+        for name in ["nul.png", "AUX .h", "lpt\u{b3}.log", "COM\u{b9}", "conout$"] {
+            assert!(windows_device_name(name), "{name:?} names a Windows device");
+        }
+        for name in ["a:b", "a.", "COM10", "console.h", "a "] {
+            assert!(!windows_device_name(name), "{name:?} is not a device name");
+        }
         for name in ["", ".", "..", "a.", "a ", "CON", "con", "Nul.txt", "aux.tar.gz", "AUX .h", "prn", "COM1", "com0.log", "LPT9", "COM\u{b2}", "CONIN$", "a:b", "a/b", r"a\b", "a?", "a\tb"] {
             assert!(windows_refuses(name), "accepted {name:?}");
         }

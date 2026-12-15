@@ -30,12 +30,16 @@ pub use closure::ClosureArgs;
 mod list;
 #[path = "types/index.rs"]
 pub(crate) mod index;
+#[path = "types/scratch.rs"]
+pub(crate) mod scratch;
 pub use list::{List, ListElem, TyList};
+pub use scratch::ScratchGuard;
 
 /// Zero denotes the innermost binder, as in the existing region representation.
 pub type DebruijnIndex = u32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
 pub struct UniverseIndex(pub u32);
 
 impl UniverseIndex {
@@ -44,6 +48,7 @@ impl UniverseIndex {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
 pub struct BoundVar(pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,10 +70,18 @@ pub struct PlaceholderType {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(transparent)]
 pub struct TyId(pub u32);
+
+impl TyId {
+    /// Whether this type lives in the calling thread's transient scratch interner overlay.
+    #[inline(always)]
+    pub fn is_scratch(self) -> bool { scratch::is_scratch_raw(self.0) }
+}
 
 /// Interned lifetime; zero is the erased region in every Types interner.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(transparent)]
 pub struct RegionId(pub u32);
 
 impl RegionId {
@@ -114,17 +127,20 @@ pub struct RegionArgsId(pub u32);
 
 impl RegionArgsId {
     pub const EMPTY: Self = Self(0);
+    #[inline(always)]
+    pub fn is_scratch(self) -> bool { scratch::is_scratch_raw(self.0) }
 }
 
-/// The region interner: kinds and argument lists in append-only arenas whose published entries
-/// are read without a lock, found through the types' open-addressing index (slot: the hash's
-/// high half over the id), which lookups read without a lock either. Interning a new entry
-/// takes its index's lock, so ids stay dense. A single Mutex over all of it was the top contended
-/// lock of a parallel `makepad check` (20% of an app's cycles spinning on it), and sharded
-/// RwLocks after it still bounced their reader counts between the check's cores.
+/// The region interner: kinds in an append-only arena whose published entries are read without a
+/// lock, argument lists in the types' list arena (`Lists`: one flat arena, no allocation each),
+/// named here by id in their `RegionArgsId` order; both found through the types' open-addressing
+/// index (slot: the hash's high half over the id), which lookups read without a lock either.
+/// Interning a new entry takes its index's lock, so ids stay dense. A single Mutex over all of it
+/// was the top contended lock of a parallel `makepad check` (20% of an app's cycles spinning on
+/// it), and sharded RwLocks after it still bounced their reader counts between the check's cores.
 pub(crate) struct Regions {
     pub(crate) kinds: crate::conc::AppendVec<RegionKind>,
-    pub(crate) args: crate::conc::AppendVec<std::sync::Arc<[RegionId]>>,
+    pub(crate) args: crate::conc::AppendVec<List<RegionId>>,
     ids: index::Index<u64>,
     arg_ids: index::Index<u64>,
     /// held while a restored image's entries are indexed
@@ -141,21 +157,35 @@ impl Default for Regions {
 }
 impl Regions {
     /// A restored image's entries (ids follow their order); the maps are built on first use.
-    pub(crate) fn restored(kinds: Vec<RegionKind>, args: Vec<std::sync::Arc<[RegionId]>>) -> Self {
+    pub(crate) fn restored(kinds: Vec<RegionKind>, args: Vec<List<RegionId>>) -> Self {
         let r = Regions::default();
         for k in kinds { r.kinds.push(k); }
         for a in args { r.args.push(a); }
         r.unindexed.store(true, std::sync::atomic::Ordering::Release);
         r
     }
+    /// True iff `self`'s region kinds and region argument lists are an exact prefix of `live`'s.
+    /// Safe under concurrent interning into `live` (`AppendVec` is lock-free append-only).
+    pub(crate) fn is_prefix_of(&self, live: &Regions) -> bool {
+        let (r0, r1) = (self.kinds.len(), live.kinds.len());
+        let (a0, a1) = (self.args.len(), live.args.len());
+        r0 <= r1
+            && a0 <= a1
+            && (0..r0).all(|i| self.kinds[i] == live.kinds[i])
+            && (0..a0).all(|i| self.args[i] == live.args[i])
+    }
+
     /// The settle rebuild's top-up (Types::top_up_from): the kinds and argument lists `live`
     /// interned past this restored, unused one's counts, appended at the same ids (its maps are
     /// not built yet: the first use builds them with these).
     pub(crate) fn top_up_from(&self, live: &Regions) {
+        debug_assert!(self.kinds.len() <= live.kinds.len() && self.args.len() <= live.args.len());
         for i in self.kinds.len()..live.kinds.len() { self.kinds.push(live.kinds[i]); }
-        for i in self.args.len()..live.args.len() { self.args.push(std::sync::Arc::from(&live.args[i][..])); }
+        // (the lists they name are topped up at the same ids: Lists::apply_top_up)
+        for i in self.args.len()..live.args.len() { self.args.push(live.args[i]); }
     }
-    fn index(&self) {
+    /// `lists`: the arena the argument lists are in.
+    fn index(&self, lists: &list::Lists) {
         use std::sync::atomic::Ordering;
         if !self.unindexed.load(Ordering::Acquire) { return; }
         let _g = self.intern.lock().unwrap_or_else(|e| e.into_inner());
@@ -166,7 +196,7 @@ impl Regions {
         }
         {
             let mut g = self.arg_ids.lock();
-            for (i, a) in self.args.iter().enumerate() { self.claim_args(&mut g, region_hash(&**a), i as u32 + 1); }
+            for (i, a) in self.args.iter().enumerate() { self.claim_args(&mut g, region_hash(lists.regions(*a)), i as u32 + 1); }
         }
         self.unindexed.store(false, Ordering::Release);
     }
@@ -176,8 +206,8 @@ impl Regions {
         Some(RegionId(s as u32))
     }
     #[inline]
-    fn find_args(&self, h: u32, a: &[RegionId]) -> Option<RegionArgsId> {
-        let s = self.arg_ids.find(h, |s| (s >> 32) as u32 == h && *self.args[s as u32 as usize - 1] == *a)?;
+    fn find_args(&self, lists: &list::Lists, h: u32, a: &[RegionId]) -> Option<RegionArgsId> {
+        let s = self.arg_ids.find(h, |s| (s >> 32) as u32 == h && lists.regions(self.args[s as u32 as usize - 1]) == a)?;
         Some(RegionArgsId(s as u32))
     }
     fn claim_kind(&self, g: &mut index::Claims<u64>, h: u32, id: u32) {
@@ -376,7 +406,7 @@ const F_STUCK: u32 = 128;
 /// One interned type: its kind and its flags (F_*), computed once when interned (rustc's
 /// TypeFlags, rustc_type_ir/src/flags.rs): `has_infer` & co. are a lookup, not a walk.
 /// 40 bytes, plain data: a collected image holds these rows and maps them as they are.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 struct Entry {
     kind: TyKind,
@@ -425,11 +455,11 @@ const _: () = assert!(MAX_CHUNKS * CHUNK == 1 << ID_BITS);
 const PRE_TY_VARS: usize = 100;
 const PRE_BOUND_DEPTHS: usize = 3;
 const PRE_BOUND_VARS: usize = 20;
-const PRE_RE_VARS: usize = 500;
+const PRE_RE_VARS: usize = 4096;
 
 /// `Types::pre`: type variables 0..100, anonymous bound types (depth < 3, var < 20), region
-/// variables 0..500 and anonymous bound regions (depth < 3, var < 20).
-#[derive(Clone, Copy)]
+/// variables 0..4096 and anonymous bound regions (depth < 3, var < 20).
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Preinterned {
     ty_vars: [TyId; PRE_TY_VARS],
     anon_bound_tys: [[TyId; PRE_BOUND_VARS]; PRE_BOUND_DEPTHS],
@@ -447,6 +477,7 @@ impl Preinterned {
 /// a hash index (index.rs) that grows with the number of types and is read without locks (an
 /// entry is complete before its slot publishes it, Release/Acquire); inserts take its lock.
 pub struct Types {
+    instance_id: u64,
     image: Option<collected::MappedTypes>,
     lists: list::Lists,
     pub(crate) consts: crate::consts::ConstInterner,
@@ -476,7 +507,7 @@ pub struct Types {
     /// rustc_middle/src/ty/context.rs CommonTypes / CommonLifetimes: the variables and anonymous
     /// bound variables nearly every body names, interned once by `new` (`intern` and
     /// `intern_region` hand these out without hashing)
-    pre: Preinterned,
+    pre: Box<Preinterned>,
     /// The target's pointer width in bytes (size_of::<usize>()): 8, or 4 for the wasm32 web
     /// target (Program::ptr_bytes, set when declarations are collected).
     pub ptr_bytes: u32,
@@ -499,8 +530,15 @@ impl Drop for Types {
 }
 
 impl Types {
+    fn prim_ids(&self) -> [TyId; 16] {
+        [self.unit, self.bool_, self.char_, self.str_, self.never, self.error,
+            self.i32_, self.i64_, self.u8_, self.u32_, self.u64_, self.usize_, self.isize_,
+            self.f32_, self.f64_, self.str_ref]
+    }
+
     pub fn new() -> Types {
         let t = Types {
+            instance_id: scratch::next_types_id(),
             image: None,
             lists: list::Lists::new(),
             consts: crate::consts::ConstInterner::default(),
@@ -525,7 +563,7 @@ impl Types {
             f32_: TyId(0),
             f64_: TyId(0),
             str_ref: TyId(0),
-            pre: Preinterned::EMPTY,
+            pre: Box::new(Preinterned::EMPTY),
             ptr_bytes: 8,
         };
         let mut t = t;
@@ -545,7 +583,7 @@ impl Types {
         t.f32_ = t.intern(TyKind::Float(Prim::F32));
         t.f64_ = t.intern(TyKind::Float(Prim::F64));
         t.str_ref = t.intern(TyKind::Ref(false, t.str_, crate::types::RegionId::ERASED));
-        let mut pre = Preinterned::EMPTY;
+        let mut pre = Box::new(Preinterned::EMPTY);
         for (v, id) in pre.ty_vars.iter_mut().enumerate() { *id = t.intern_kind(TyKind::Infer(v as u32)); }
         for (d, row) in pre.anon_bound_tys.iter_mut().enumerate() {
             for (v, id) in row.iter_mut().enumerate() { *id = t.intern_kind(TyKind::Bound(d as u32, BoundTy { var: BoundVar(v as u32), kind: BoundTyKind::Anon })); }
@@ -570,8 +608,102 @@ impl Types {
                 self.region_kind(*id) == RegionKind::ReBound(d as u32, BoundVar(v as u32))))
     }
 
+    /// Enters an isolated thread-local scratch interning scope for transient `HAS_RE_INFER`
+    /// types, lists, region argument lists, constants and parameter environments.
+    #[inline]
+    pub fn enter_scratch(&self) -> ScratchGuard {
+        scratch::enter(self.instance_id)
+    }
+
+    /// Enters a thread-local scratch scope if none is already active for this `Types` instance.
+    #[inline]
+    pub fn enter_scratch_if_none(&self) -> ScratchGuard {
+        scratch::enter_if_none(self.instance_id)
+    }
+
+    #[inline(always)]
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    #[inline(always)]
+    pub(crate) fn scratch_active(&self) -> bool {
+        scratch::is_active(self.instance_id)
+    }
+
+    /// Interns a predicate binder's variables (`List::EMPTY` for none), packed without a heap
+    /// copy for up to 16 of them.
+    pub fn mk_bound_vars(&self, vars: &[crate::next_solver::BoundVariableKind]) -> List<crate::next_solver::PackedBoundVar> {
+        use crate::next_solver::PackedBoundVar;
+        if vars.len() <= 16 {
+            let mut buf = [PackedBoundVar::TY; 16];
+            for (slot, &v) in buf.iter_mut().zip(vars) { *slot = PackedBoundVar::pack(v); }
+            return self.mk_list(&buf[..vars.len()]);
+        }
+        let packed: Vec<PackedBoundVar> = vars.iter().map(|&v| PackedBoundVar::pack(v)).collect();
+        self.mk_list(&packed)
+    }
+
+    /// A binder of `n` anonymous regions.
+    pub fn mk_anon_bound_regions(&self, n: usize) -> List<crate::next_solver::PackedBoundVar> {
+        use crate::next_solver::PackedBoundVar;
+        if n <= 16 {
+            return self.mk_list(&[PackedBoundVar::ANON_REGION; 16][..n]);
+        }
+        self.mk_list(&vec![PackedBoundVar::ANON_REGION; n])
+    }
+
+    /// Interns canonical variable kinds, packed without a heap copy for up to 16 of them.
+    pub fn mk_canonical_var_kinds(&self, kinds: &[crate::next_solver::canonical::CanonicalVarKind]) -> List<crate::next_solver::canonical::PackedCanonicalVarKind> {
+        use crate::next_solver::canonical::{CanonicalVarKind, PackedCanonicalVarKind};
+        if kinds.len() <= 16 {
+            let mut buf = [PackedCanonicalVarKind::pack(CanonicalVarKind::Int); 16];
+            for (slot, &k) in buf.iter_mut().zip(kinds) { *slot = PackedCanonicalVarKind::pack(k); }
+            return self.mk_list(&buf[..kinds.len()]);
+        }
+        let packed: Vec<PackedCanonicalVarKind> = kinds.iter().map(|&k| PackedCanonicalVarKind::pack(k)).collect();
+        self.mk_list(&packed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_re_var(&self, r: RegionId) -> bool {
+        matches!(self.region_kind(r), RegionKind::ReVar(_))
+    }
+
+    #[inline]
+    fn kind_has_scratch_id(k: &TyKind) -> bool {
+        match k {
+            TyKind::Tuple(v) => v.is_scratch(),
+            TyKind::Array(e, l) => e.is_scratch() || l.is_scratch(),
+            TyKind::Slice(e) | TyKind::Ref(_, e, _) | TyKind::Ptr(_, e) => e.is_scratch(),
+            TyKind::Adt(_, v, rs) | TyKind::FnDef(_, v, rs) | TyKind::Alias(_, AliasTy { args: v, regions: rs, .. }) => {
+                v.is_scratch() || rs.is_scratch()
+            }
+            TyKind::FnPtr(ps, r, _, _) => ps.is_scratch() || r.is_scratch(),
+            TyKind::Closure(_, _, ClosureArgs { parent_args, closure_kind_ty, closure_sig_as_fn_ptr_ty, tupled_upvars_ty }) => {
+                parent_args.is_scratch() || closure_kind_ty.is_scratch()
+                    || closure_sig_as_fn_ptr_ty.is_scratch() || tupled_upvars_ty.is_scratch()
+            }
+            TyKind::Dyn(_, v, bs, rs, _, _, _) => v.is_scratch() || bs.is_scratch() || rs.is_scratch(),
+            TyKind::Const(ct) => ct.is_scratch(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn kind_direct_re_var(&self, k: &TyKind) -> bool {
+        match k {
+            TyKind::Ref(_, _, r) | TyKind::Dyn(_, _, _, _, r, _, _) => self.is_re_var(*r),
+            _ => false,
+        }
+    }
+
     #[inline(always)]
     fn entry(&self, t: TyId) -> &Entry {
+        if t.is_scratch() {
+            // SAFETY: scratch chunks never move while their owning scope is alive.
+            return unsafe { &*scratch::entry_ptr(self.instance_id, t) };
+        }
         let i = t.0 as usize;
         if let Some(image) = &self.image {
             if i < image.len() { return image.entry(i); }
@@ -618,6 +750,15 @@ impl Types {
     /// Number of interned types.
     pub fn len(&self) -> usize {
         self.len.load(std::sync::atomic::Ordering::Acquire) as usize
+    }
+
+    /// Whether `t` names a live type in this interner (permanent or in an active scratch frame).
+    #[inline]
+    pub fn contains(&self, t: TyId) -> bool {
+        if t.is_scratch() {
+            return scratch::contains_ty(self.instance_id, t);
+        }
+        (t.0 as usize) < self.len()
     }
 
     /// (interned regions, interned region lists): the settle rebuild compares them before and
@@ -677,7 +818,8 @@ impl Types {
             }
         }
         let r = &self.regions;
-        let rb = r.kinds.len() * std::mem::size_of::<RegionKind>() + r.ids.bytes() + r.args.len() * 16 + r.args.iter().map(|a| a.len() * 4 + 16).sum::<usize>() + r.arg_ids.bytes();
+        // (the argument lists' words are the list arena's)
+        let rb = r.kinds.len() * std::mem::size_of::<RegionKind>() + r.ids.bytes() + r.args.len() * std::mem::size_of::<List<RegionId>>() + r.arg_ids.bytes();
         out.push((format!("regions ({} kinds, {} arg lists)", r.kinds.len(), r.args.len()), rb as u64));
         // exact bytes in the labels (the report prints MB)
         out.into_iter().map(|(k, v)| (format!("{} [{} B]", k, v), v)).collect()
@@ -694,19 +836,56 @@ impl Types {
         self.intern_kind(k)
     }
 
-    fn intern_kind(&self, k: TyKind) -> TyId {
-        use std::sync::atomic::Ordering::{Relaxed, Release};
-        let h = Self::hash_of(&k);
-        if let Some(id) = self.find(h, &k) {
+    fn intern_scratch(&self, h: u32, k: TyKind) -> TyId {
+        if let Some(id) = scratch::find_ty(self.instance_id, h, &k) {
             return id;
         }
         let (binder_flags, outer_exclusive_binder) = self.binder_flags_of(&k);
+        self.intern_scratch_with_flags(h, k, binder_flags, outer_exclusive_binder)
+    }
+
+    fn intern_scratch_with_flags(&self, h: u32, k: TyKind, binder_flags: u32, outer_exclusive_binder: DebruijnIndex) -> TyId {
+        let m = meta(self.flags_of(&k) | binder_flags, self.depth_of(&k), outer_exclusive_binder);
+        let erased = self.erased_kind(&k).map(|k| self.intern(k));
+        if erased.is_some() {
+            self.free_regions.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        debug_assert!(
+            (binder_flags & TypeFlags::HAS_NON_REGION_INFER.bits() != 0)
+                || erased.is_some_and(|e| !e.is_scratch()),
+            "relax: region-only scratch type erased to scratch"
+        );
+        let entry = Entry { kind: k, hash: h, erased: erased.unwrap_or(TyId(0)), meta: m };
+        scratch::insert_ty(self.instance_id, entry, erased.is_none())
+    }
+
+    fn intern_kind(&self, k: TyKind) -> TyId {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let h = Self::hash_of(&k);
+        let has_scratch_id = Self::kind_has_scratch_id(&k);
+        let scratch_active = has_scratch_id || scratch::is_active(self.instance_id);
+        if has_scratch_id || (scratch_active && self.kind_direct_re_var(&k)) {
+            return self.intern_scratch(h, k);
+        }
+        if let Some(id) = self.find(h, &k) {
+            return id;
+        }
+        if scratch_active {
+            if let Some(id) = scratch::find_ty(self.instance_id, h, &k) {
+                return id;
+            }
+        }
+        let (binder_flags, outer_exclusive_binder) = self.binder_flags_of(&k);
+        if scratch_active && (binder_flags & TypeFlags::HAS_ANY_INFER.bits() != 0) {
+            return self.intern_scratch_with_flags(h, k, binder_flags, outer_exclusive_binder);
+        }
         let m = meta(self.flags_of(&k) | binder_flags, self.depth_of(&k), outer_exclusive_binder);
         // Before taking the intern table's lock: erasure may intern a new type.
         let erased = self.erased_kind(&k).map(|k| self.intern(k));
         if erased.is_some() {
             self.free_regions.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        debug_assert!(!Self::kind_has_scratch_id(&k), "relax: scratch child entered global Types");
         let mut g = self.index.lock();
         if let Some(id) = self.find(h, &k) {
             return id;
@@ -809,7 +988,17 @@ impl Types {
 
     /// An already interned type.
     pub fn lookup(&self, k: &TyKind) -> Option<TyId> {
-        self.find(Self::hash_of(k), k)
+        let h = Self::hash_of(k);
+        let has_scratch_id = Self::kind_has_scratch_id(k);
+        let scratch_active = has_scratch_id || scratch::is_active(self.instance_id);
+        if has_scratch_id || (scratch_active && self.kind_direct_re_var(k)) {
+            return scratch::find_ty(self.instance_id, h, k);
+        }
+        // (a miss may be a replaced table's, its pages given back: the current one answers under
+        // the lock)
+        self.find(h, k)
+            .or_else(|| { let _g = self.index.lock(); self.find(h, k) })
+            .or_else(|| if scratch_active { scratch::find_ty(self.instance_id, h, k) } else { None })
     }
 
     #[inline(always)]
@@ -965,17 +1154,6 @@ impl Types {
         self.fl(t) & F_ASSOC != 0
     }
 
-    #[allow(dead_code)]
-    fn has_assoc_walk(&self, t: TyId) -> bool {
-        match self.kind(t) {
-            TyKind::Alias(_, AliasTy { kind: AliasTyKind::Projection { .. }, .. }) => true,
-            TyKind::Tuple(v) | TyKind::Adt(_, v, _) | TyKind::FnDef(_, v, _) | TyKind::Alias(_, AliasTy { kind: AliasTyKind::Opaque { .. }, args: v, .. }) => self.list(*v).iter().any(|x| self.has_assoc_walk(*x)),
-            TyKind::Array(e, _) | TyKind::Slice(e) | TyKind::Ref(_, e, _) | TyKind::Ptr(_, e) => self.has_assoc_walk(*e),
-            TyKind::FnPtr(ps, r, _, _) => self.list(*ps).iter().any(|x| self.has_assoc_walk(*x)) || self.has_assoc_walk(*r),
-            _ => false,
-        }
-    }
-
     /// Does the type contain an inference variable?
     /// Can normalizing change the type (a projection somewhere inside)?
     pub fn may_project(&self, t: TyId) -> bool {
@@ -989,35 +1167,6 @@ impl Types {
     /// Does the type contain generic params or inference variables?
     pub fn is_concrete(&self, t: TyId) -> bool {
         self.fl(t) & F_NONCONC == 0
-    }
-
-    #[allow(dead_code)]
-    fn is_concrete_walk(&self, t: TyId) -> bool {
-        match self.kind(t) {
-            TyKind::Param(_) | TyKind::Infer(_) | TyKind::IntVar(_) | TyKind::FloatVar(_) | TyKind::Error | TyKind::Bound(..) | TyKind::Placeholder(_) => false,
-            TyKind::Tuple(v) | TyKind::Adt(_, v, _) | TyKind::FnDef(_, v, _) | TyKind::Alias(_, AliasTy { args: v, regions: _, .. }) => {
-                for x in self.list(*v) {
-                    if !self.is_concrete(*x) {
-                        return false;
-                    }
-                }
-                true
-            }
-            TyKind::Const(ct) => self.const_flags(*ct).0 & F_NONCONC == 0,
-            TyKind::Array(e, l) => self.is_concrete(*e) && self.const_flags(*l).0 & F_NONCONC == 0,
-            TyKind::Slice(e) | TyKind::Ref(_, e, _) | TyKind::Ptr(_, e) => self.is_concrete(*e),
-            TyKind::Closure(_, _, crate::types::ClosureArgs { closure_kind_ty, closure_sig_as_fn_ptr_ty: sig, tupled_upvars_ty: up, .. }) => self.is_concrete(*sig) && self.is_concrete(*up) && self.is_concrete(*closure_kind_ty),
-            TyKind::Dyn(_, v, bs, _, _, _, _) => self.list(*v).iter().all(|x| self.is_concrete(*x)) && self.list(*bs).iter().all(|x| self.is_concrete(x.1)),
-            TyKind::FnPtr(ps, r, _, _) => {
-                for x in self.list(*ps) {
-                    if !self.is_concrete(*x) {
-                        return false;
-                    }
-                }
-                self.is_concrete(*r)
-            }
-            _ => true,
-        }
     }
 
     /// Does the type contain a return-position `impl Trait`?
@@ -1121,7 +1270,7 @@ impl Types {
 
     fn intern_region_kind(&self, kind: RegionKind) -> RegionId {
         let r = &self.regions;
-        r.index();
+        r.index(&self.lists);
         let h = region_hash(&kind);
         if let Some(id) = r.find_kind(h, &kind) { return id; }
         let mut g = r.ids.lock();
@@ -1139,21 +1288,29 @@ impl Types {
 
     pub fn intern_region_args(&self, args: &[RegionId]) -> RegionArgsId {
         if args.is_empty() { return RegionArgsId::EMPTY; }
+        if scratch::is_active(self.instance_id) && args.iter().any(|&r| self.is_re_var(r)) {
+            return scratch::intern_rargs(self.instance_id, args);
+        }
         let r = &self.regions;
-        r.index();
+        r.index(&self.lists);
         let h = region_hash(args);
-        if let Some(id) = r.find_args(h, args) { return id; }
+        if let Some(id) = r.find_args(&self.lists, h, args) { return id; }
         let mut g = r.arg_ids.lock();
-        if let Some(id) = r.find_args(h, args) { return id; }
-        let id = RegionArgsId(r.args.push(args.into()) as u32 + 1);
+        if let Some(id) = r.find_args(&self.lists, h, args) { return id; }
+        let id = RegionArgsId(r.args.push(self.mk_list(args)) as u32 + 1);
         r.claim_args(&mut g, h, id.0);
         id
     }
 
     #[inline]
-    pub fn region_args(&self, id: RegionArgsId) -> std::sync::Arc<[RegionId]> {
-        if id == RegionArgsId::EMPTY { return std::sync::Arc::from([]); }
-        self.regions.args[id.0 as usize - 1].clone()
+    pub fn region_args(&self, id: RegionArgsId) -> &[RegionId] {
+        if id == RegionArgsId::EMPTY { return &[]; }
+        if id.is_scratch() {
+            let (ptr, len) = scratch::rargs_slice(self.instance_id, id);
+            // SAFETY: scratch word chunks never move while the owning scope is alive.
+            return unsafe { std::slice::from_raw_parts(ptr, len) };
+        }
+        self.list(self.regions.args[id.0 as usize - 1])
     }
 
     /// rustc_middle/ty/erase_regions.rs: free regions are erased; bound regions
@@ -1178,9 +1335,21 @@ impl Types {
         }
     }
 
-    fn erase_region_args(&self, rs: RegionArgsId) -> RegionArgsId {
+    /// Room for `extra_tys` types and `extra_lists` lists in a restored image's delta indexes,
+    /// before parallel interners fill them (each doubling holds the index's lock while the
+    /// interners wait). Nothing for an interner without a mapped image.
+    pub fn reserve_delta(&self, extra_tys: usize, extra_lists: usize) {
+        self.index.reserve_delta(extra_tys);
+        self.lists.reserve_delta(extra_lists);
+    }
+
+    pub fn erase_region_args(&self, rs: RegionArgsId) -> RegionArgsId {
         if rs == RegionArgsId::EMPTY { return rs; }
         let args = self.region_args(rs);
+        // already erased (every monomorphic key's arguments): the same interned list, no
+        // allocation and no lookup. (A scratch list always holds a region variable, which erases
+        // to another region: it never takes this path.)
+        if args.iter().all(|r| self.erase_region(*r) == *r) { return rs; }
         let args: Vec<_> = args.iter().map(|r| self.erase_region(*r)).collect();
         // rustc_middle/src/ty/erase_regions.rs: erasure changes region values,
         // never the arity of the declaration's generic argument list.
@@ -1291,6 +1460,15 @@ mod region_tests {
         assert_eq!(tys.erase_regions(r), er);
         assert_eq!(tys.erase_regions(er), er);
         let empty = tys.intern_region_args(&[RegionId::ERASED]);
+        // already-erased arguments come back as the same interned list; a free region erases
+        assert_eq!(tys.erase_region_args(empty), empty);
+        assert_eq!(tys.erase_region_args(RegionArgsId::EMPTY), RegionArgsId::EMPTY);
+        assert_eq!(tys.erase_region_args(args), empty);
+        let mixed = tys.intern_region_args(&[RegionId::ERASED, free]);
+        assert_eq!(tys.erase_region_args(mixed), tys.intern_region_args(&[RegionId::ERASED, RegionId::ERASED]));
+        // an interner without a mapped image reserves nothing and interns as before
+        tys.reserve_delta(1 << 20, 1 << 20);
+        assert_eq!(tys.intern(TyKind::Ref(false, tys.i32_, free)), r);
         for (k, erased) in [
             (TyKind::Adt(DefId(1), tys.mk_list(&[r]), args), TyKind::Adt(DefId(1), tys.mk_list(&[er]), empty)),
             (TyKind::Alias(crate::consts::IsRigid::No, AliasTy { kind: AliasTyKind::Projection { def_id: DefId(2) }, args: tys.mk_list(&[r]), regions: args }), TyKind::Alias(crate::consts::IsRigid::No, AliasTy { kind: AliasTyKind::Projection { def_id: DefId(2) }, args: tys.mk_list(&[er]), regions: empty })),

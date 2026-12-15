@@ -117,7 +117,7 @@ fn u32_at(addr: u64) -> Option<u32> {
 }
 
 /// The base addresses of the loaded modules.
-pub(crate) fn module_bases() -> Vec<u64> {
+pub fn module_bases() -> Vec<u64> {
     let me = unsafe { GetCurrentProcess() };
     let mut hs: Vec<HMODULE> = vec![HMODULE::default(); 256];
     loop {
@@ -135,14 +135,14 @@ pub(crate) fn module_bases() -> Vec<u64> {
 }
 
 /// A module's file (K32GetModuleFileNameExW: no loader lock).
-pub(crate) fn module_path(base: u64) -> String {
+pub fn module_path(base: u64) -> String {
     let mut buf = [0u16; 1024];
     let n = unsafe { K32GetModuleFileNameExW(Some(GetCurrentProcess()), Some(HMODULE(base as *mut std::ffi::c_void)), makepad_windows_sys::core::PWSTR(buf.as_mut_ptr()), buf.len() as u32) } as usize;
     String::from_utf16_lossy(&buf[..n.min(buf.len())])
 }
 
 /// A PE32+ image's size and exception directory (address, entries), from its mapped headers.
-pub(crate) fn image_layout(base: u64) -> Option<(u64, u64, u32)> {
+pub fn image_layout(base: u64) -> Option<(u64, u64, u32)> {
     if u16_at(base)? != 0x5a4d {
         return None;
     }
@@ -162,6 +162,14 @@ pub(crate) fn image_layout(base: u64) -> Option<(u64, u64, u32)> {
 /// suspended.
 pub fn refresh() {
     let _g = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+    refresh_index();
+}
+
+pub fn refresh_nowait() {
+    if let Ok(_g) = REFRESH.try_lock() { refresh_index(); }
+}
+
+fn refresh_index() {
     let mut mods: Vec<Module> = module_bases()
         .into_iter()
         .filter_map(|lo| {
@@ -169,7 +177,7 @@ pub fn refresh() {
             Some(Module { lo, hi: lo + size, funcs, n })
         })
         .collect();
-    mods.sort_by_key(|m| m.lo);
+    mods.sort_unstable_by_key(|m| m.lo);
     let cur = INDEX.load(Acquire);
     if !cur.is_null() {
         let old = unsafe { &*cur };

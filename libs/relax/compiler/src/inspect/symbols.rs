@@ -26,7 +26,15 @@ pub fn host_symbol(pc: u64) -> Option<(String, String, u64)> {
     // IMAGES is process state, filled by whichever thread asks first (a hitch report, a panic):
     // it lives in the kept heap
     let _kept = crate::zone_alloc::kept();
-    let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    symbol_in_images(pc, IMAGES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The report already runs in the kept heap. A busy cache leaves the pc unnamed.
+pub fn host_symbol_nowait(pc: u64) -> Option<(String, String, u64)> {
+    symbol_in_images(pc, IMAGES.try_lock().ok()?)
+}
+
+fn symbol_in_images(pc: u64, mut images: relax_session::sync::MutexGuard<'_, Vec<Image>>) -> Option<(String, String, u64)> {
     if !images.iter().any(|i| pc >= i.lo && pc < i.hi) {
         *images = enumerate();
     }
@@ -61,7 +69,7 @@ fn dladdr_name(pc: u64) -> Option<(String, u64)> {
 /// The executable range [lo, hi) of the loaded image holding `addr` (None: no image holds it,
 /// JIT code). Allocates: normal context only.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-pub(crate) fn text_of(addr: u64) -> Option<(u64, u64)> {
+pub fn text_of(addr: u64) -> Option<(u64, u64)> {
     let _kept = crate::zone_alloc::kept();
     enumerate().iter().find(|i| addr >= i.lo && addr < i.hi).map(|i| (i.lo, i.hi))
 }
@@ -69,7 +77,7 @@ pub(crate) fn text_of(addr: u64) -> Option<(u64, u64)> {
 /// glibc's `struct dl_phdr_info` (the members used)
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[repr(C)]
-pub(crate) struct PhdrInfo {
+pub struct PhdrInfo {
     pub addr: u64,
     pub name: *const std::ffi::c_char,
     pub phdr: *const u8,
@@ -78,7 +86,7 @@ pub(crate) struct PhdrInfo {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 extern "C" {
-    pub(crate) fn dl_iterate_phdr(cb: extern "C" fn(*const PhdrInfo, usize, *mut u8) -> i32, data: *mut u8) -> i32;
+    pub fn dl_iterate_phdr(cb: extern "C" fn(*const PhdrInfo, usize, *mut u8) -> i32, data: *mut u8) -> i32;
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -171,16 +179,16 @@ fn enumerate() -> Vec<Image> {
 
 // ------------------------------------------------------------------ symbol tables
 
-pub(crate) fn u16_at(b: &[u8], o: usize) -> Option<u16> {
+pub fn u16_at(b: &[u8], o: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?))
 }
-pub(crate) fn u32_at(b: &[u8], o: usize) -> Option<u32> {
+pub fn u32_at(b: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?))
 }
-pub(crate) fn u64_at(b: &[u8], o: usize) -> Option<u64> {
+pub fn u64_at(b: &[u8], o: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
 }
-pub(crate) fn cstr(b: &[u8], o: usize) -> Option<&str> {
+pub fn cstr(b: &[u8], o: usize) -> Option<&str> {
     let s = b.get(o..)?;
     let n = s.iter().position(|&c| c == 0)?;
     std::str::from_utf8(&s[..n]).ok()

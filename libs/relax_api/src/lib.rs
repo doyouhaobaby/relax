@@ -21,6 +21,14 @@
 //!   only that side's code makes and reads, laid out by that side's std). JIT code reaching an
 //!   unmarked provided static is refused; a type not the same bytes on both sides needs an op
 //!   or its own per-side instance.
+//! - `#[relax_api(loader = "..")]` on a fn, a method (inside a marked impl, whose other fns it
+//!   leaves as they are: it is no op mark) or a static: the loader's code alone uses the item (it
+//!   sets the crate up, or native code fills it). JIT code that calls the fn, takes it as a fn
+//!   pointer or names the static gets an error at that site with the text, which names the op to
+//!   call instead or says the item is the loader's alone. Without the mark Relax compiles the fn
+//!   from source and the error comes later, at whatever static its body reaches. On an impl
+//!   (a type only the loader holds), the mark keeps each of the impl's unmarked non-generic `pub`
+//!   fns for the loader with that text; a fn marked `#[relax_api]` in it is an op.
 //! - `run`, beside a fn, impl or type mark: the ops allocate in the program's heap ([`run_op`]), so the
 //!   program's end takes what they made. A crate whose objects are the program's (a script VM)
 //!   says it on every attribute. Without it an op allocates in the host's heap ([`host_op`]).
@@ -30,6 +38,15 @@
 //! wrapper and one [`Entry`] in the `relax_api` link section; [`entries`] reads them all back. The
 //! loader is not built for the web (its `platforms`), so the feature is never on for wasm32.
 //! Nothing generated is checked in.
+//!
+//! Apart from the boundary marks, the crate holds Relax's *hints* ([`hint`]): attributes such as
+//! `#[relax_api::devirt]` or, after `use relax_api as relax;`, `#[relax::simd(fast)]`, and
+//! [`assume`]. rustc builds a hinted item exactly as written, on every target; an unknown hint or
+//! argument is a compile error under rustc and Relax alike.
+
+// thread-locals take no pthread key each on Android (libs/thread_local)
+#[macro_use(thread_local)]
+extern crate makepad_thread_local;
 
 pub use relax_api_macro::relax_api;
 /// Export const-verified `Option<X>` layouts for concrete payload types in unmarked items.
@@ -37,6 +54,25 @@ pub use relax_api_macro::relax_api;
 /// under the using crate's `host-shims` feature. Lifetimes are instantiated as `'static`.
 /// Its typed [`OptionListed`] markers are emitted on every target, without that feature.
 pub use relax_api_macro::option_layouts;
+/// The hint attributes ([`hint`]).
+pub use relax_api_macro::{cold_stub, devirt, escape_free, hot_loop, no_alias, pure, relax_hint, runtime_const, simd, simd_fast, specialize};
+
+/// Hints to Relax's optimizer. Each attribute goes where rustc takes an attribute macro: an item,
+/// or an item of an impl or trait (not an expression, a block, a `let` or a field). It leaves the
+/// item as written. A hint never changes what a correct program does.
+pub mod hint {
+    pub use crate::assume;
+    pub use relax_api_macro::{cold_stub, devirt, escape_free, hot_loop, no_alias, pure, relax_hint, runtime_const, simd, simd_fast, specialize};
+}
+
+/// States that `cond` holds here, for Relax's optimizer. A debug build panics when it does not;
+/// a release build does nothing (the argument is still evaluated). This is a safe fn, so a false
+/// condition is never undefined behaviour: nothing may remove a safety check on its word alone.
+#[inline(always)]
+#[track_caller]
+pub const fn assume(cond: bool) {
+    debug_assert!(cond, "relax_api::assume: the condition does not hold");
+}
 
 /// One Option the crate lists or a marked item spells, read by the Option-entry guard
 /// on every target (`check --boundary options`). This marker has no runtime cost.
@@ -173,6 +209,9 @@ pub const PER_SIDE: u32 = 4;
 pub const SHARED: u32 = 5;
 /// A const-verified `Option<X>` layout; `Entry::enum_layout` holds [`option_layout`]'s six words.
 pub const OPTION: u32 = 6;
+/// A fn or static only the loader's code uses (`#[relax_api(loader = "..")]`): `Entry::sig` gives
+/// the text of JIT code's error at a use of it.
+pub const LOADER: u32 = 7;
 
 /// `[size, align, payload_off, tag_bytes, none_tag, some_tag]` for `Option<X>`.
 /// When rustc niche-encodes it (`size_of::<Option<X>>() == size_of::<X>()`),
@@ -245,6 +284,10 @@ pub const fn option_layout<X>() -> [u64; 6] {
 #[repr(C)]
 pub struct Entry {
     pub kind: u32,
+    /// OP: marked `run` (`#[relax_api(run)]`), so what it allocates is the program's: its heap, or
+    /// under `makepad run` its `#[global_allocator]`. The loader probes and routes to a program's
+    /// allocator only when a provided crate it binds has such an op. False for every other entry.
+    pub run: bool,
     /// `module_path!()` where the item is marked (its crate is the first segment)
     pub module: &'static str,
     /// OP: `core::any::type_name` of the fn item (`<f32 as krate::traits::ScriptNew>::script_new`,
@@ -255,6 +298,7 @@ pub struct Entry {
     /// OP: `core::any::type_name` of the op's fn pointer type (`fn(&krate::heap::ScriptHeap) -> u32`):
     /// Relax compares it with its own reading of the same source; "" for a handle's trait ops
     /// OPTION: "option_layouts" for an explicit list, "" for a marked item's inferred entry.
+    /// LOADER: the text of JIT code's error at a use of the item.
     pub sig: fn() -> &'static str,
     pub shim: Option<ShimFn>,
     /// OP: per parameter, then the result: [size, align, pointee size, pointee align] as rustc
@@ -442,7 +486,7 @@ const fn anchor() -> Entry {
     fn none() -> &'static str {
         ""
     }
-    Entry { kind: 0, module: "", key: none, sig: none, shim: None, slots: &[], size: 0, align: 0, offsets: &[], enum_layout: &[], drop: None, addr: None }
+    Entry { kind: 0, run: false, module: "", key: none, sig: none, shim: None, slots: &[], size: 0, align: 0, offsets: &[], enum_layout: &[], drop: None, addr: None }
 }
 
 #[allow(dead_code)]

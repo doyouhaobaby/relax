@@ -147,6 +147,32 @@ impl CheckTarget {
         }
         Self::TRIPLES.iter().find(|(t, _)| *t == triple).map(|(_, c)| *c)
     }
+
+    /// Supported native triples followed by web triples, in table order.
+    pub fn supported_triples() -> impl Iterator<Item = &'static str> {
+        Self::TRIPLES.iter().map(|(t, _)| *t).chain(Self::WEB_TRIPLES.iter().map(|(t, _)| *t))
+    }
+
+    fn supported_triples_list() -> String {
+        Self::supported_triples().collect::<Vec<_>>().join(", ")
+    }
+
+    /// An unset or empty `RELAX_CHECK_TARGET` selects the host. Any other value must name a
+    /// supported target.
+    pub fn from_env_value(value: Option<&std::ffi::OsStr>) -> Result<CheckTarget, String> {
+        let Some(os) = value.filter(|v| !v.is_empty()) else {
+            return Ok(CheckTarget::Host);
+        };
+        let Some(s) = os.to_str() else {
+            return Err(format!("RELAX_CHECK_TARGET is not valid UTF-8 ({os:?}); supported targets: {}", Self::supported_triples_list()));
+        };
+        Self::from_triple(s).ok_or_else(|| format!("unknown RELAX_CHECK_TARGET `{s}`; supported targets: {}", Self::supported_triples_list()))
+    }
+
+    /// An explicit target flag must name a supported native or web triple.
+    pub fn parse_triple(triple: &str) -> Result<CheckTarget, String> {
+        Self::from_triple(triple).ok_or_else(|| format!("unknown target `{triple}`; supported targets: {}", Self::supported_triples_list()))
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ctfe { Off, Check, On }
@@ -193,6 +219,8 @@ pub struct CpuFeatures {
     /// AVX-512F + AVX-512VL (OS-enabled): EVEX encodings reach xmm16..xmm31, so the register
     /// allocator gets 16 more float/vector registers (x64 reg_config)
     pub avx512: bool,
+    /// MOVBE: a load that reverses the bytes (x64 `movbe`)
+    pub movbe: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -286,7 +314,11 @@ pub struct Options {
     pub sandbox_fuel: bool,
     /// `RELAX_SPEC`; default `true`.
     pub spec: bool,
-    /// `RELAX_O3`; default `true`.
+    /// `RELAX_O3`; default `true`. `RELAX_O3=0` turns tier-up off entirely: no count stubs and no
+    /// O3 queue, so neither the O3 builds nor the O2 builds of slow baseline code that come with it.
+    /// In bench_rt's runs its code was baseline or O1, never O2, and which functions got O1 differed
+    /// from one cold cache to the next (one kernel 1.7 ms against 27): no stand-in for O2 code in an
+    /// A/B, and a spread of its own.
     pub tier1: bool,
     /// `RELAX_TYCK_AHEAD`; default `true`.
     pub tyck_ahead: bool,
@@ -379,6 +411,13 @@ pub struct Options {
     /// signaling NaN) stay ops. Compute kernels set it: their results are bit-specified (the
     /// interpreter's), and Rust leaves the payload unspecified, so Relax's tiers fold them.
     pub nan_exact: bool,
+    /// `RELAX_XCRATE_HOT_RATIO=<f32>` (ablation sweeps): the site frequency relative to its
+    /// caller's entry at which a profiled O3 build inlines a cross-crate callee past the crate
+    /// boundary's size wall (codegen `XCratePolicy::hot_freq_ratio`). None: the policy's default.
+    pub xcrate_hot_ratio: Option<f32>,
+    /// `RELAX_XCRATE_MAX_INSTS=<n>` (ablation sweeps): the largest cross-crate callee such a site
+    /// takes (codegen `XCratePolicy::max_hot_insts`). None: the policy's default.
+    pub xcrate_max_hot_insts: Option<usize>,
     /// `--cfg <name>` / `--cfg name="value"` of `makepad run|check` (what `RUSTFLAGS=--cfg` is to
     /// cargo), as `name` / `name=value` entries added to the cfg set the program is read with.
     pub cfgs: Vec<String>,
@@ -467,6 +506,8 @@ impl Default for Options {
             post_mono: false,
             ra_quick_coalesce: false,
             nan_exact: false,
+            xcrate_hot_ratio: None,
+            xcrate_max_hot_insts: None,
             cfgs: Vec::new(),
             target: CheckTarget::Host.triple().to_string(),
             cpu: CpuFeatures::default(),
@@ -483,11 +524,27 @@ impl Options {
         }
     }
 
-    pub fn from_env() -> Self {
+    /// Reads compiler options, including `RELAX_CHECK_TARGET`.
+    pub fn try_from_env() -> Result<Self, String> {
         Self::read(&|name| std::env::var_os(name))
     }
 
-    fn read(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Self {
+    /// Reads host-only backend options for standalone RIR emitters. Compiler drivers use
+    /// [`Self::try_from_env`].
+    pub fn from_env() -> Self {
+        Self::read_with(&|name| std::env::var_os(name), false).expect("host-only options read cannot fail")
+    }
+
+    fn read(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Result<Self, String> {
+        Self::read_with(get, true)
+    }
+
+    fn read_with(get: &dyn Fn(&str) -> Option<std::ffi::OsString>, read_check_target: bool) -> Result<Self, String> {
+        let check_target = if read_check_target {
+            CheckTarget::from_env_value(get("RELAX_CHECK_TARGET").as_deref())?
+        } else {
+            CheckTarget::Host
+        };
         let mut options = Self {
             verbose: get("RELAX_VERBOSE").is_some_and(|v| v == "1"),
             check_windows: { let os = get("RELAX_CHECK_WINDOWS"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
@@ -566,7 +623,7 @@ impl Options {
             a64: { let os = get("RELAX_A64"); let v = os.and_then(|v| v.into_string().ok()); split(v) },
             borrowck: { let os = get("RELAX_BORROWCK"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("off") => Borrowck::Off, Some("moves") => Borrowck::Moves, _ => Borrowck::Full } },
             borrowck_all: { let os = get("RELAX_BORROWCK_ALL"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("nongeneric") => BorrowckAll::Nongeneric, None => BorrowckAll::Default, Some("std") => BorrowckAll::Std, _ => BorrowckAll::All } },
-            check_target: { let os = get("RELAX_CHECK_TARGET"); let v = os.and_then(|v| v.into_string().ok()); CheckTarget::from_triple(v.as_deref().unwrap_or("")).unwrap_or(CheckTarget::Host) },
+            check_target,
             web_threads: if get("RELAX_WEB_THREADS").as_deref() == Some(std::ffi::OsStr::new("1")) { WebThreads::On } else { WebThreads::Off },
             const_fuel: false,
             tiny_const_eval_limit: get("RELAX_TINY_CONST_EVAL_LIMIT").as_deref() == Some(std::ffi::OsStr::new("1")),
@@ -574,12 +631,18 @@ impl Options {
             ctfe: { let os = get("RELAX_CTFE"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("0") => Ctfe::Off, Some("check") => Ctfe::Check, _ => Ctfe::On } },
             ra_quick_coalesce: false,
             nan_exact: false,
+            xcrate_hot_ratio: get("RELAX_XCRATE_HOT_RATIO")
+                .and_then(|v| v.into_string().ok())
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|r| r.is_finite() && *r >= 0.0)
+                .map(|r| if r == 0.0 { 0.0 } else { r }),
+            xcrate_max_hot_insts: { let os = get("RELAX_XCRATE_MAX_INSTS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.trim().parse().ok()) },
             cfgs: Vec::new(),
             target: String::new(),
             cpu: CpuFeatures::default(),
         };
         options.target = options.check_target.triple().to_string();
-        options
+        Ok(options)
     }
 
     /// Exhaustive destructuring makes adding an unhashed field a compile error.
@@ -669,6 +732,8 @@ impl Options {
             post_mono: _,
             ra_quick_coalesce,
             nan_exact,
+            xcrate_hot_ratio,
+            xcrate_max_hot_insts,
             cfgs, target, cpu,
         } = self;
         let mut h = Sip128::new();
@@ -829,9 +894,17 @@ impl Options {
             h.str("nan_exact");
             h.u8(1);
         }
+        if let Some(r) = xcrate_hot_ratio {
+            h.str("xcrate_hot_ratio");
+            h.u64(r.to_bits() as u64);
+        }
+        if let Some(m) = xcrate_max_hot_insts {
+            h.str("xcrate_max_hot_insts");
+            h.u64(*m as u64);
+        }
         h.str(target);
-        let CpuFeatures { avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512 } = cpu;
-        for b in [avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512] { h.u8(*b as u8); }
+        let CpuFeatures { avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512, movbe } = cpu;
+        for b in [avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512, movbe] { h.u8(*b as u8); }
         h.finish128()
     }
 }
@@ -881,6 +954,13 @@ pub struct RuntimeOptions {
     /// `RELAX_AHEAD` (`--ahead=<level>` sets it); default `AheadLevel::Balanced`. Not part of
     /// the code identity: every level makes the same code for a slot, so they share warm caches.
     pub ahead: AheadLevel,
+    /// `RELAX_AHEAD_O3=1` (`--ahead` sets it); default `false`. Once startup has settled, spare
+    /// cores build the code the program can reach at O3 before it is called (jit.rs run-ahead
+    /// O3). Not part of the code identity: it makes the same code a hot slot gets.
+    pub ahead_o3: bool,
+    /// `RELAX_AHEAD_THREADS`: how many threads run-ahead O3 uses; 0 (unset): half the cores, two
+    /// to six.
+    pub ahead_threads: usize,
 }
 
 impl Default for RuntimeOptions {
@@ -902,6 +982,8 @@ impl Default for RuntimeOptions {
             watchdog_ms: 20_000,
             restore: None,
             ahead: AheadLevel::Balanced,
+            ahead_o3: false,
+            ahead_threads: 0,
         }
     }
 }
@@ -929,6 +1011,8 @@ impl RuntimeOptions {
             watchdog_ms: { let os = get("RELAX_WATCHDOG_MS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(20_000) },
             restore: { let os = get("RELAX_RESTORE"); let v = os.and_then(|v| v.into_string().ok()); v },
             ahead: { let os = get("RELAX_AHEAD"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref().and_then(AheadLevel::parse).unwrap_or(AheadLevel::Balanced) },
+            ahead_o3: get("RELAX_AHEAD_O3").as_deref() == Some(std::ffi::OsStr::new("1")),
+            ahead_threads: { let os = get("RELAX_AHEAD_THREADS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(0) },
         }
     }
 }
@@ -953,11 +1037,74 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
 
+    fn assert_lists_supported(error: &str) {
+        for triple in CheckTarget::TRIPLES.iter().map(|t| t.0).chain(CheckTarget::WEB_TRIPLES.iter().map(|t| t.0)) {
+            assert!(error.contains(triple), "missing {triple} in {error}");
+        }
+    }
+
+    #[test]
+    fn check_target_env_unset_or_empty_is_host() {
+        for value in [None, Some("")] {
+            let options = Options::read(&|name| if name == "RELAX_CHECK_TARGET" { value.map(OsString::from) } else { None }).unwrap();
+            assert_eq!(options.check_target, CheckTarget::Host);
+            assert_eq!(options.target, CheckTarget::Host.triple());
+        }
+    }
+
+    #[test]
+    fn check_target_env_accepts_every_native_and_web_triple() {
+        let web = CheckTarget::WEB_TRIPLES.into_iter().map(|(triple, width)| (triple, CheckTarget::Web(width)));
+        for (triple, expected) in CheckTarget::TRIPLES.into_iter().chain(web) {
+            let options = Options::read(&|name| (name == "RELAX_CHECK_TARGET").then(|| triple.into())).unwrap();
+            assert_eq!(options.check_target, expected, "{triple}");
+            assert_eq!(options.target, triple);
+        }
+    }
+
+    #[test]
+    fn check_target_env_rejects_unknown_triple_and_lists_supported() {
+        for value in ["aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc", " "] {
+            let error = Options::read(&|name| (name == "RELAX_CHECK_TARGET").then(|| value.into())).unwrap_err();
+            assert!(error.contains(&format!("unknown RELAX_CHECK_TARGET `{value}`")), "{error}");
+            assert_lists_supported(&error);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_target_env_rejects_non_utf8_and_lists_supported() {
+        use std::os::unix::ffi::OsStringExt;
+        let error = Options::read(&|name| (name == "RELAX_CHECK_TARGET").then(|| OsString::from_vec(vec![0xff]))).unwrap_err();
+        assert!(error.contains("RELAX_CHECK_TARGET is not valid UTF-8"), "{error}");
+        assert_lists_supported(&error);
+    }
+
+    #[test]
+    fn check_target_parse_triple_rejects_empty_and_unknown() {
+        for value in ["", "aarch64-unknown-linux-gnu"] {
+            let error = CheckTarget::parse_triple(value).unwrap_err();
+            assert!(error.contains(&format!("unknown target `{value}`")), "{error}");
+            assert_lists_supported(&error);
+        }
+        for triple in CheckTarget::supported_triples() {
+            assert_eq!(CheckTarget::parse_triple(triple).unwrap().triple(), triple);
+        }
+    }
+
+    #[test]
+    fn host_only_options_read_ignores_check_target() {
+        for value in ["aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+            let options = Options::read_with(&|name| (name == "RELAX_CHECK_TARGET").then(|| value.into()), false).unwrap();
+            assert_eq!(options.check_target, CheckTarget::Host, "{value}");
+        }
+    }
+
     /// Each grant word sets its option, `grant_words` gives the words back, and an `--allow-` word
     /// that is no grant, or a fuel that is no number, is an error naming it.
     #[test]
     fn grant_words_set_their_options_and_come_back_as_words() {
-        let (mut options, mut runtime) = (Options::read(&|_| None), RuntimeOptions::read(&|_| None));
+        let (mut options, mut runtime) = (Options::read(&|_| None).unwrap(), RuntimeOptions::read(&|_| None));
         assert!(grant_words(&options, &runtime).is_empty(), "no grant without a word");
         let words = ["--allow-c", "--allow-host-modules", "--allow-unchecked-modules", "--allow-unmetered-modules", "--allow-module-fuel=1000"];
         for w in words {
@@ -973,7 +1120,7 @@ mod tests {
 
     #[test]
     fn q2_options_preserve_parsing_and_presence() {
-        let empty = Options::read(&|_| None);
+        let empty = Options::read(&|_| None).unwrap();
         assert_eq!(empty.fingerprint(), Options::default().fingerprint());
         let opts = Options::read(&|name| match name {
             "RELAX_INLINE_LEAF" => Some("bad,17".into()),
@@ -982,13 +1129,40 @@ mod tests {
             "RELAX_BORROWCK_ALL" => Some("0".into()),
             "RELAX_CORE_HINT" => Some("0".into()),
             _ => None,
-        });
+        }).unwrap();
         assert_eq!(opts.inline_leaf, (40, 17));
         assert_eq!(opts.inline_src, None);
         assert_eq!(opts.core_hint, Some(false));
         assert_eq!(opts.borrowck_all, BorrowckAll::All);
         assert_eq!(opts.opt, [" -thread", "-ifconv"]);
         assert_ne!(empty.fingerprint(), opts.fingerprint());
+    }
+
+    #[test]
+    fn xcrate_options_parse_and_fingerprint() {
+        let read = |ratio: Option<&str>, max_insts: Option<&str>| Options::read_with(&|name| match name {
+            "RELAX_XCRATE_HOT_RATIO" => ratio.map(Into::into),
+            "RELAX_XCRATE_MAX_INSTS" => max_insts.map(Into::into),
+            _ => None,
+        }, false).unwrap();
+        let default = Options::default().fingerprint();
+        let unset = read(None, None);
+        assert_eq!((unset.xcrate_hot_ratio, unset.xcrate_max_hot_insts), (None, None));
+        assert_eq!(unset.fingerprint(), default);
+        for value in ["bad", "-1", "NaN", "inf"] {
+            let invalid = read(Some(value), Some(value));
+            assert_eq!((invalid.xcrate_hot_ratio, invalid.xcrate_max_hot_insts), (None, None), "{value}");
+            assert_eq!(invalid.fingerprint(), default, "{value}");
+        }
+        let ratio = read(Some(" 2.5 "), None);
+        assert_eq!(ratio.xcrate_hot_ratio, Some(2.5));
+        assert_ne!(ratio.fingerprint(), default);
+        let cap = read(None, Some(" 340 "));
+        assert_eq!(cap.xcrate_max_hot_insts, Some(340));
+        assert_ne!(cap.fingerprint(), default);
+        let zero = read(Some("-0.0"), None);
+        assert_eq!(zero.xcrate_hot_ratio.map(f32::to_bits), Some(0));
+        assert_eq!(zero.fingerprint(), read(Some("0.0"), None).fingerprint());
     }
 
     #[test]
@@ -1011,7 +1185,7 @@ mod tests {
     #[test]
     fn q2_options_non_utf8_matches_var_and_var_os() {
         use std::os::unix::ffi::OsStringExt;
-        let opts = Options::read(&|_| Some(OsString::from_vec(vec![0xff])));
+        let opts = Options::read(&|name| (name != "RELAX_CHECK_TARGET").then(|| OsString::from_vec(vec![0xff]))).unwrap();
         assert!(!opts.no_avx);
         assert!(opts.no_simd);
         assert!(opts.live_stream);
@@ -1033,13 +1207,13 @@ mod tests {
         let options = Options::read(&|name| match name {
             "RELAX_REPEAT" | "RELAX_WATCHDOG_MS" | "RELAX_BURST_ARENA" => Some("123".into()),
             _ => None,
-        });
+        }).unwrap();
         assert_eq!(Options::default().fingerprint(), options.fingerprint());
     }
 
     #[test]
     fn selection_is_lazy_and_runtime_verify_reads() {
-        let options = Options::read(&|_| None);
+        let options = Options::read(&|_| None).unwrap();
         assert!(options.rs_lazy && !options.source_eager);
         assert!(RuntimeOptions::read(&|name| (name == "RELAX_LAZY_VERIFY").then(|| "1".into())).lazy_verify);
     }

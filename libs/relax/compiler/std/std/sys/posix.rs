@@ -57,6 +57,8 @@ extern "C" {
     // io
     pub fn read(fd: c_int, buf: *mut c_void, count: size_t) -> ssize_t;
     pub fn write(fd: c_int, buf: *const c_void, count: size_t) -> ssize_t;
+    // `iov`: an array of `struct iovec`, which `io::IoSlice` is on unix (io/mod.rs IoBuf)
+    pub fn writev(fd: c_int, iov: *const c_void, iovcnt: c_int) -> ssize_t;
     pub fn pread(fd: c_int, buf: *mut c_void, count: size_t, offset: off_t) -> ssize_t;
     pub fn pwrite(fd: c_int, buf: *const c_void, count: size_t, offset: off_t) -> ssize_t;
     pub fn close(fd: c_int) -> c_int;
@@ -92,6 +94,8 @@ extern "C" {
     pub fn closedir(dir: *mut c_void) -> c_int;
     pub fn getcwd(buf: *mut c_char, size: size_t) -> *mut c_char;
     pub fn chdir(path: *const c_char) -> c_int;
+    #[cfg(not(target_os = "fuchsia"))]
+    pub fn chroot(path: *const c_char) -> c_int;
     // env / process
     pub fn getenv(name: *const c_char) -> *mut c_char;
     pub fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
@@ -181,6 +185,24 @@ pub fn thread_yield() {
     unsafe {
         sched_yield();
     }
+}
+
+/// A thread's name cut as real std cuts it before naming the thread (sys/thread/unix.rs
+/// `truncate_cstr`): its first `N - 1` bytes and a NUL, `N` the OS's buffer with its NUL. The OS
+/// refuses a longer name (glibc and bionic: ERANGE past 15 bytes; macOS: ENAMETOOLONG past 63),
+/// and the thread kept its creator's name.
+pub fn cut_thread_name<const N: usize>(name: *const c_char) -> [c_char; N] {
+    let mut cut = [0 as c_char; N];
+    let mut n = 0;
+    while n + 1 < N {
+        let c = unsafe { *name.add(n) };
+        if c == 0 {
+            break;
+        }
+        cut[n] = c;
+        n += 1;
+    }
+    cut
 }
 
 /// Real std's (sys/thread/unix.rs): on Linux and Android the CPUs of the affinity mask, capped by

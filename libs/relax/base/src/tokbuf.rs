@@ -248,6 +248,17 @@ impl TokBuf {
         self.origins.push((t.lo, origin, text.len() as u32));
     }
 
+    /// An identifier, never a keyword, that stands for the source token at `origin`, as rustc's
+    /// `expr_ident` builds one from a name (format.rs: a format string's implicit capture): a
+    /// keyword name is spelled raw (`loop` is `r#loop`); the path keywords `self`, `Self`,
+    /// `super` and `crate`, which have no raw form, stay themselves.
+    pub fn ident_at(&mut self, text: &str, origin: u32) {
+        match crate::lexer::keyword(text.as_bytes(), self.edition) {
+            None | Some(T::KwSelfValue | T::KwSelfType | T::KwSuper | T::KwCrate) => self.word_at(text, origin),
+            Some(_) => self.word_at(&format!("r#{}", text), origin),
+        }
+    }
+
     /// A token copied from the source token at `origin`: it stands for that token (its position
     /// and hygiene are the source's).
     pub fn put_at(&mut self, kind: T, text: &str, origin: u32) {

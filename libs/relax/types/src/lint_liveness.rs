@@ -169,7 +169,7 @@ fn rustc_order(reports: Vec<Report>, units: &[(u32, u32)]) -> Vec<Report> {
     for (u, &(parent, _)) in units.iter().enumerate() {
         if parent != NONE { children[parent as usize].push(u as u32); }
     }
-    for c in &mut children { c.sort_by_key(|&u| std::cmp::Reverse(units[u as usize].1)); }
+    for c in &mut children { c.sort_unstable_by_key(|&u| (std::cmp::Reverse(units[u as usize].1), u)); }
     let mut rank = vec![0u32; units.len()];
     let mut next = 0;
     // (post-order: a unit after its closures; an explicit stack, closures nest deep)
@@ -316,12 +316,13 @@ impl<'c, 'a> Unit<'c, 'a> {
                 }
                 self.cur = if self.nodes[join as usize].has_pred { Some(join) } else { None };
             }
-            Pat::TupleStruct(_, ps) | Pat::Tuple(ps) | Pat::Slice(ps) => {
+            Pat::TupleStruct(r) => for &x in ast.list(ast.row(r).fields) { self.bind_pat(x, define); },
+            Pat::Tuple(ps) | Pat::Slice(ps) => {
                 for &x in ast.list(ps) { self.bind_pat(x, define); }
             }
-            Pat::Struct(_, _, fs) => {
-                for f in ast.list(fs) {
-                    self.enter(f.attrs);
+            Pat::Struct(r) => {
+                for f in ast.list(ast.row(r).fields()) {
+                    self.enter(f.attrs());
                     self.bind_pat(f.pat, define);
                     self.leave();
                 }
@@ -345,10 +346,11 @@ impl<'c, 'a> Unit<'c, 'a> {
                 if let Some(s) = sub.get() { self.by_ref_bindings(s, out); }
             }
             Pat::Lit(_) | Pat::Range(..) | Pat::Path(_) | Pat::Wild | Pat::Rest | Pat::Mac(_) => {}
-            Pat::Or(ps) | Pat::TupleStruct(_, ps) | Pat::Tuple(ps) | Pat::Slice(ps) => {
+            Pat::TupleStruct(r) => for &x in ast.list(ast.row(r).fields) { self.by_ref_bindings(x, out); },
+            Pat::Or(ps) | Pat::Tuple(ps) | Pat::Slice(ps) => {
                 for &x in ast.list(ps) { self.by_ref_bindings(x, out); }
             }
-            Pat::Struct(_, _, fs) => { for f in ast.list(fs) { self.by_ref_bindings(f.pat, out); } }
+            Pat::Struct(r) => { for f in ast.list(ast.row(r).fields()) { self.by_ref_bindings(f.pat, out); } }
             Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.by_ref_bindings(x, out),
         }
     }
@@ -383,8 +385,8 @@ impl<'c, 'a> Unit<'c, 'a> {
 
     fn block(&mut self, b: BlockId) {
         let ast = self.cx.ast;
-        let blk = *ast.block(b);
-        self.enter(blk.attrs);
+        let attrs = ast.block_attrs(b);
+        self.enter(attrs);
         for s in ast.stmts(b) { self.stmt(s); }
         self.leave();
     }
@@ -401,13 +403,13 @@ impl<'c, 'a> Unit<'c, 'a> {
             }
             Stmt::Attrs(r) => {
                 let a = *ast.row(r);
-                self.enter(a.attrs);
+                self.enter(a.attrs());
                 self.expr(a.expr);
                 self.leave();
             }
             Stmt::Let(r) => {
                 let l = *ast.row(r);
-                self.enter(l.attrs);
+                self.enter(l.attrs());
                 match l.init.get() {
                     Some(init) => {
                         self.expr(init);
@@ -453,7 +455,7 @@ impl<'c, 'a> Unit<'c, 'a> {
         let ast = self.cx.ast;
         let ex = *ast.expr(e);
         if self.is_never(e) { return; }
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Paren(x) => self.value_tails(x, out),
             ExprKind::Block(b, label) if label.get().is_none() => self.block_value_tails(b, e, out),
             ExprKind::Unsafe(b) => self.block_value_tails(b, e, out),
@@ -462,7 +464,7 @@ impl<'c, 'a> Unit<'c, 'a> {
                 if let Some(x) = els.get() { self.value_tails(x, out); }
             }
             ExprKind::Match(_, arms) => { for a in ast.list(arms) { self.value_tails(a.body, out); } }
-            _ => out.push((ex.lo, ex.hi)),
+            _ => out.push((ex.lo, ast.expr_hi(e))),
         }
     }
 
@@ -470,12 +472,12 @@ impl<'c, 'a> Unit<'c, 'a> {
         let ast = self.cx.ast;
         let tail = match ast.stmts(b).last() {
             Some(&Stmt::Expr(false, t)) => Some(t),
-            Some(&Stmt::Attrs(r)) if !ast.row(r).semi => Some(ast.row(r).expr),
+            Some(&Stmt::Attrs(r)) if !ast.row(r).semi() => Some(ast.row(r).expr),
             _ => None,
         };
         match tail {
             Some(t) => self.value_tails(t, out),
-            None => { let ex = ast.expr(e); out.push((ex.lo, ex.hi)); }
+            None => out.push(ast.expr_span(e)),
         }
     }
 
@@ -501,9 +503,9 @@ impl<'c, 'a> Unit<'c, 'a> {
     fn expr(&mut self, e: ExprId) {
         let ast = self.cx.ast;
         let ex = *ast.expr(e);
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Lit(_) | ExprKind::Continue(_) | ExprKind::Underscore => {
-                if let ExprKind::Continue(l) = ex.kind {
+                if let ExprKind::Continue(l) = ex.kind() {
                     if let Some(t) = self.find_loop(l.get()).map(|i| self.loops[i].continue_to) { self.goto(t); }
                 }
             }
@@ -532,8 +534,8 @@ impl<'c, 'a> Unit<'c, 'a> {
                     self.expr(b);
                 }
             }
-            ExprKind::Assign(l, r) => self.assign(e, ex, l, r),
-            ExprKind::AssignOp(_, l, r) => self.assign_op(e, ex, l, r),
+            ExprKind::Assign(l, r) => self.assign(e, l, r),
+            ExprKind::AssignOp(_, l, r) => self.assign_op(e, l, r),
             ExprKind::Index(a, b) | ExprKind::Repeat(a, b) => {
                 self.expr(a);
                 self.expr(b);
@@ -542,7 +544,7 @@ impl<'c, 'a> Unit<'c, 'a> {
                 self.expr(f);
                 self.exprs(args);
                 // a tuple-struct or variant constructor is an aggregate, not a call (THIR `Adt`)
-                let ctor = match ast.expr(f).kind {
+                let ctor = match ast.expr(f).kind() {
                     ExprKind::Path(_) => matches!(self.cx.body.res.get(&f.0), Some(Res::Def(d)) if matches!(self.cx.prog.def(*d).kind, DefKind::Struct | DefKind::Variant)),
                     _ => false,
                 };
@@ -654,8 +656,8 @@ impl<'c, 'a> Unit<'c, 'a> {
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => self.exprs(xs),
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
-                for f in ast.list(s.fields) {
-                    self.enter(f.attrs);
+                for f in ast.list(s.fields()) {
+                    self.enter(f.attrs());
                     self.expr(f.expr);
                     self.leave();
                 }
@@ -715,7 +717,7 @@ impl<'c, 'a> Unit<'c, 'a> {
     /// `!` and `let` conditions branch as in MIR).
     fn cond(&mut self, c: ExprId, t: u32, f: u32) {
         let ast = self.cx.ast;
-        match ast.expr(c).kind {
+        match ast.expr(c).kind() {
             ExprKind::Paren(x) => self.cond(x, t, f),
             ExprKind::Unary(UnOp::Not, x) if matches!(self.ty_kind_of(c), Some(TyKind::Bool)) => self.cond(x, f, t),
             ExprKind::Binary(BinOp::And, a, b) => {
@@ -791,40 +793,36 @@ impl<'c, 'a> Unit<'c, 'a> {
     }
 
     fn peel(&self, mut e: ExprId) -> ExprId {
-        while let ExprKind::Paren(x) = self.cx.ast.expr(e).kind { e = x; }
+        while let ExprKind::Paren(x) = self.cx.ast.expr(e).kind() { e = x; }
         e
     }
 
-    fn assign(&mut self, e: ExprId, ex: Expr, l: ExprId, r: ExprId) {
+    fn assign(&mut self, e: ExprId, l: ExprId, r: ExprId) {
         // MIR evaluates the value, then the place
         self.expr(r);
-        self.assign_to(l, (ex.lo, ex.hi));
-        let _ = e;
+        self.assign_to(l, self.cx.ast.expr_span(e));
     }
 
     /// A write to place `l` (a destructuring assignment writes each leaf).
     fn assign_to(&mut self, l: ExprId, key: (u32, u32)) {
         let ast = self.cx.ast;
         let l = self.peel(l);
-        match ast.expr(l).kind {
+        match ast.expr(l).kind() {
             ExprKind::Underscore => {}
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => {
                 for &x in ast.list(xs) {
-                    let ex = ast.expr(x);
-                    self.assign_to(x, (ex.lo, ex.hi));
+                    self.assign_to(x, ast.expr_span(x));
                 }
             }
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
-                for f in ast.list(s.fields) {
-                    let ex = ast.expr(f.expr);
-                    self.assign_to(f.expr, (ex.lo, ex.hi));
+                for f in ast.list(s.fields()) {
+                    self.assign_to(f.expr, ast.expr_span(f.expr));
                 }
             }
-            ExprKind::Call(f, args) if matches!(ast.expr(f).kind, ExprKind::Path(_)) => {
+            ExprKind::Call(f, args) if matches!(ast.expr(f).kind(), ExprKind::Path(_)) => {
                 for &x in ast.list(args) {
-                    let ex = ast.expr(x);
-                    self.assign_to(x, (ex.lo, ex.hi));
+                    self.assign_to(x, ast.expr_span(x));
                 }
             }
             _ => {
@@ -850,7 +848,7 @@ impl<'c, 'a> Unit<'c, 'a> {
     fn place(&mut self, e: ExprId) -> (Option<u32>, bool, bool) {
         let ast = self.cx.ast;
         let e = self.peel(e);
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Path(_) => match self.cx.body.res.get(&e.0) {
                 Some(Res::Local(l)) => (Some(*l), true, false),
                 _ => (None, false, false),
@@ -891,7 +889,7 @@ impl<'c, 'a> Unit<'c, 'a> {
         }
     }
 
-    fn assign_op(&mut self, e: ExprId, ex: Expr, l: ExprId, r: ExprId) {
+    fn assign_op(&mut self, e: ExprId, l: ExprId, r: ExprId) {
         self.expr(r);
         let overloaded = self.cx.body.binops.get(&e.0).is_some();
         if overloaded {
@@ -905,7 +903,7 @@ impl<'c, 'a> Unit<'c, 'a> {
         match root {
             Some(local) if !indirect => {
                 let v = self.var(local);
-                if let Some(n) = self.step(Vec::new(), NONE) { self.record(v, (ex.lo, ex.hi), n, direct); }
+                if let Some(n) = self.step(Vec::new(), NONE) { self.record(v, self.cx.ast.expr_span(e), n, direct); }
             }
             Some(local) => self.use_local(local),
             None => {}
@@ -929,7 +927,7 @@ impl<'c, 'a> Unit<'c, 'a> {
         let exprs = ast.list(args.exprs);
         let name = {
             let segs = ast.segs(m.path.segs);
-            segs.last().map(|s| self.cx.prog.files[self.cx.body.file as usize].text(s.name).to_string()).unwrap_or_default()
+            segs.last().map(|s| self.cx.prog.files[self.cx.body.file as usize].seg_text(*s).to_string()).unwrap_or_default()
         };
         // assert!(cond, msg..): the message is only evaluated when the assertion fails
         let checked = match name.as_str() {

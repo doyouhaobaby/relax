@@ -256,6 +256,7 @@ impl<'a, 'b, T: Ord + Clone> BitOr<&'b BTreeSet<T>> for &'a BTreeSet<T> {
 
 // ---------------------------------------------------------------- iterators
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Iter<'a, T: 'a> {
     iter: btree_map::Keys<'a, T, ()>,
 }
@@ -318,6 +319,8 @@ impl<T> DoubleEndedIterator for IntoIter<T> {
 
 impl<T> ExactSizeIterator for IntoIter<T> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed; \
+    use `retain` or `extract_if().for_each(drop)` to remove and discard elements"]
 pub struct ExtractIf<'a, T, R, F> {
     inner: btree_map::ExtractIfInner<'a, T, (), R>,
     pred: F,
@@ -336,6 +339,7 @@ impl<'a, T: Ord, R: RangeBounds<T>, F: 'a + FnMut(&T) -> bool> Iterator for Extr
 
 impl<'a, T: Ord, R: RangeBounds<T>, F: 'a + FnMut(&T) -> bool> FusedIterator for ExtractIf<'a, T, R, F> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Range<'a, T: 'a> {
     iter: btree_map::Range<'a, T, ()>,
 }

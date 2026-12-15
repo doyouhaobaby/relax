@@ -7,6 +7,7 @@ use crate::intrinsics_mem as im;
 
 // ---------------------------------------------------------------- Map
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct Map<I, F> {
     iter: I,
@@ -56,6 +57,7 @@ unsafe impl<I: TrustedRandomAccessNoCoerce, F> TrustedRandomAccessNoCoerce for M
 
 // ---------------------------------------------------------------- Filter
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct Filter<I, P> {
     iter: I,
@@ -83,6 +85,7 @@ impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for Filter<I, P> {
         (0, upper)
     }
     // as core: the predicate's result added up, no branch per item
+    #[rustc_inherit_overflow_checks]
     fn count(self) -> usize {
         let Filter { mut iter, mut predicate } = self;
         let mut n = 0;
@@ -108,6 +111,7 @@ impl<I: FusedIterator, P: FnMut(&I::Item) -> bool> FusedIterator for Filter<I, P
 
 // ---------------------------------------------------------------- FilterMap
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct FilterMap<I, F> {
     iter: I,
@@ -150,6 +154,7 @@ impl<B, I: DoubleEndedIterator, F: FnMut(I::Item) -> Option<B>> DoubleEndedItera
 // ---------------------------------------------------------------- Enumerate
 
 #[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Enumerate<I> {
     iter: I,
     count: usize,
@@ -163,6 +168,7 @@ impl<I> Enumerate<I> {
 
 impl<I: Iterator> Iterator for Enumerate<I> {
     type Item = (usize, I::Item);
+    #[rustc_inherit_overflow_checks]
     fn next(&mut self) -> Option<(usize, I::Item)> {
         let a = self.iter.next()?;
         let i = self.count;
@@ -172,13 +178,57 @@ impl<I: Iterator> Iterator for Enumerate<I> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.iter.size_hint()
     }
+    #[rustc_inherit_overflow_checks]
     fn nth(&mut self, n: usize) -> Option<(usize, I::Item)> {
         let a = self.iter.nth(n)?;
         let i = self.count + n;
         self.count = i + 1;
         Some((i, a))
     }
+    fn try_fold<Acc, Fold, R>(&mut self, init: Acc, fold: Fold) -> R
+    where
+        Self: Sized,
+        Fold: FnMut(Acc, Self::Item) -> R,
+        R: crate::ops::Try<Output = Acc>,
+    {
+        #[inline]
+        fn enumerate<'a, T, Acc, R>(
+            count: &'a mut usize,
+            mut fold: impl FnMut(Acc, (usize, T)) -> R + 'a,
+        ) -> impl FnMut(Acc, T) -> R + 'a {
+            #[rustc_inherit_overflow_checks]
+            move |acc, item| {
+                let acc = fold(acc, (*count, item));
+                *count += 1;
+                acc
+            }
+        }
+
+        self.iter.try_fold(init, enumerate(&mut self.count, fold))
+    }
+
+    #[inline]
+    fn fold<Acc, Fold>(self, init: Acc, fold: Fold) -> Acc
+    where
+        Fold: FnMut(Acc, Self::Item) -> Acc,
+    {
+        #[inline]
+        fn enumerate<T, Acc>(
+            mut count: usize,
+            mut fold: impl FnMut(Acc, (usize, T)) -> Acc,
+        ) -> impl FnMut(Acc, T) -> Acc {
+            #[rustc_inherit_overflow_checks]
+            move |acc, item| {
+                let acc = fold(acc, (count, item));
+                count += 1;
+                acc
+            }
+        }
+
+        self.iter.fold(init, enumerate(self.count, fold))
+    }
     // core enumerate.rs: the count goes on by the items the inner iterator advanced
+    #[rustc_inherit_overflow_checks]
     fn advance_by(&mut self, n: usize) -> Result<(), usize> {
         let remaining = self.iter.advance_by(n);
         self.count += match remaining {
@@ -188,6 +238,7 @@ impl<I: Iterator> Iterator for Enumerate<I> {
         remaining
     }
     #[doc(hidden)]
+    #[rustc_inherit_overflow_checks]
     unsafe fn __iterator_get_unchecked(&mut self, idx: usize) -> (usize, I::Item) {
         // SAFETY: the caller keeps Iterator::__iterator_get_unchecked's contract
         let value = unsafe { try_get_unchecked(&mut self.iter, idx) };
@@ -220,6 +271,7 @@ unsafe impl<I: TrustedRandomAccessNoCoerce> TrustedRandomAccessNoCoerce for Enum
 // body of the impl real core would pick. `index`, `len` and `a_len` are only used by the
 // TrustedRandomAccess path.
 #[derive(Clone)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Zip<A, B> {
     a: A,
     b: B,
@@ -506,6 +558,7 @@ impl<A: fmt::Debug, B: fmt::Debug> fmt::Debug for Zip<A, B> {
 // ---------------------------------------------------------------- Rev
 
 #[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Rev<I> {
     iter: I,
 }
@@ -551,6 +604,7 @@ impl<I: DoubleEndedIterator + FusedIterator> FusedIterator for Rev<I> {}
 // ---------------------------------------------------------------- Take / Skip
 
 #[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Take<I> {
     iter: I,
     n: usize,
@@ -597,6 +651,7 @@ impl<I: Iterator> Iterator for Take<I> {
         }
     }
     // core take.rs: at most the items left to take, in one advance_by of the inner iterator
+    #[rustc_inherit_overflow_checks]
     fn advance_by(&mut self, n: usize) -> Result<(), usize> {
         let min = if self.n < n { self.n } else { n };
         let rem = match self.iter.advance_by(min) {
@@ -619,6 +674,25 @@ impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Take<I>
         let skip = self.iter.len().saturating_sub(n);
         self.iter.nth_back(skip)
     }
+    #[rustc_inherit_overflow_checks]
+    fn advance_back_by(&mut self, n: usize) -> Result<(), usize> {
+        // The amount by which the inner iterator needs to be shortened for it to be
+        // at most as long as the take() amount.
+        let trim_inner = self.iter.len().saturating_sub(self.n);
+        // The amount we need to advance inner to fulfill the caller's request.
+        // take(), advance_by() and len() all can be at most usize, so we don't have to worry
+        // about having to advance more than usize::MAX here.
+        let advance_by = trim_inner.saturating_add(n);
+
+        let remainder = match self.iter.advance_back_by(advance_by) {
+            Ok(()) => 0,
+            Err(rem) => rem,
+        };
+        let advanced_by_inner = advance_by - remainder;
+        let advanced_by = advanced_by_inner - trim_inner;
+        self.n -= advanced_by;
+        if n == advanced_by { Ok(()) } else { Err(n - advanced_by) }
+    }
 }
 
 impl<I: ExactSizeIterator> ExactSizeIterator for Take<I> {}
@@ -626,6 +700,7 @@ unsafe impl<I: super::TrustedLen> super::TrustedLen for Take<I> {}
 impl<I: FusedIterator> FusedIterator for Take<I> {}
 
 #[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Skip<I> {
     iter: I,
     n: usize,
@@ -664,6 +739,7 @@ impl<I: Iterator> Iterator for Skip<I> {
     }
     // core skip.rs: the skip and `n` in one advance_by of the inner iterator (their sum saturates:
     // the rest of `n` then goes in a second); a skip the inner iterator did not reach stays
+    #[rustc_inherit_overflow_checks]
     fn advance_by(&mut self, n: usize) -> Result<(), usize> {
         let mut n = n;
         let skip_inner = self.n;
@@ -727,6 +803,7 @@ unsafe impl<I: TrustedRandomAccessNoCoerce> TrustedRandomAccessNoCoerce for Skip
 
 // ---------------------------------------------------------------- StepBy
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone, Debug)]
 pub struct StepBy<I> {
     iter: I,
@@ -829,6 +906,7 @@ impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for StepBy<
 // ---------------------------------------------------------------- Chain
 
 #[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Chain<A, B> {
     a: Option<A>,
     b: Option<B>,
@@ -853,6 +931,18 @@ impl<A: Iterator, B: Iterator<Item = A::Item>> Iterator for Chain<A, B> {
             Some(b) => b.next(),
             None => None,
         }
+    }
+    #[rustc_inherit_overflow_checks]
+    fn count(self) -> usize {
+        let a_count = match self.a {
+            Some(a) => a.count(),
+            None => 0,
+        };
+        let b_count = match self.b {
+            Some(b) => b.count(),
+            None => 0,
+        };
+        a_count + b_count
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         let (al, au) = match &self.a {
@@ -953,6 +1043,7 @@ unsafe impl<A: super::TrustedLen, B: super::TrustedLen<Item = A::Item>> super::T
 
 // ---------------------------------------------------------------- Cloned / Copied
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone, Debug)]
 pub struct Cloned<I> {
     it: I,
@@ -992,6 +1083,7 @@ unsafe impl<I: TrustedRandomAccessNoCoerce> TrustedRandomAccessNoCoerce for Clon
     const MAY_HAVE_SIDE_EFFECT: bool = true;
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone, Debug)]
 pub struct Copied<I> {
     it: I,
@@ -1043,6 +1135,7 @@ unsafe impl<I: TrustedRandomAccessNoCoerce> TrustedRandomAccessNoCoerce for Copi
 // ---------------------------------------------------------------- Peekable
 
 #[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Peekable<I: Iterator> {
     iter: I,
     /// Some(None) = peeked the end
@@ -1091,6 +1184,32 @@ impl<I: Iterator> Peekable<I> {
             }
         }
     }
+    /// rustc 1.94.0 (peekable_next_if_map): consumes the mapped value or puts the returned item back.
+    pub fn next_if_map<R>(&mut self, f: impl FnOnce(I::Item) -> Result<R, I::Item>) -> Option<R> {
+        let unpeek = if let Some(item) = self.next() {
+            match f(item) {
+                Ok(result) => return Some(result),
+                Err(item) => Some(item),
+            }
+        } else {
+            None
+        };
+        self.peeked = Some(unpeek);
+        None
+    }
+    /// rustc 1.94.0 (peekable_next_if_map): consumes the mapped value or retains the modified item.
+    pub fn next_if_map_mut<R>(&mut self, f: impl FnOnce(&mut I::Item) -> Option<R>) -> Option<R> {
+        let unpeek = if let Some(mut item) = self.next() {
+            match f(&mut item) {
+                Some(result) => return Some(result),
+                None => Some(item),
+            }
+        } else {
+            None
+        };
+        self.peeked = Some(unpeek);
+        None
+    }
     pub fn next_if_eq<T: ?Sized>(&mut self, expected: &T) -> Option<I::Item>
     where
         I::Item: PartialEq<T>,
@@ -1121,6 +1240,7 @@ impl<I: Iterator> Iterator for Peekable<I> {
         };
         (lo, hi)
     }
+    #[rustc_inherit_overflow_checks]
     fn count(self) -> usize {
         match self.peeked {
             Some(None) => 0,
@@ -1171,6 +1291,7 @@ impl<I: FusedIterator> FusedIterator for Peekable<I> {}
 
 // ---------------------------------------------------------------- SkipWhile / TakeWhile / MapWhile
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct SkipWhile<I, P> {
     iter: I,
@@ -1201,6 +1322,7 @@ impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for SkipWhile<I, P> {
     }
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct TakeWhile<I, P> {
     iter: I,
@@ -1238,6 +1360,7 @@ impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for TakeWhile<I, P> {
     }
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct MapWhile<I, P> {
     iter: I,
@@ -1264,6 +1387,7 @@ impl<B, I: Iterator, P: FnMut(I::Item) -> Option<B>> Iterator for MapWhile<I, P>
 
 // ---------------------------------------------------------------- Scan
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct Scan<I, St, F> {
     iter: I,
@@ -1291,6 +1415,7 @@ impl<B, I: Iterator, St, F: FnMut(&mut St, I::Item) -> Option<B>> Iterator for S
 
 // ---------------------------------------------------------------- FlatMap / Flatten
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct FlatMap<I, U: IntoIterator, F> {
     iter: Fuse<Map<I, F>>,
     front: Option<U::IntoIter>,
@@ -1389,6 +1514,7 @@ where
 
 impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> FusedIterator for FlatMap<I, U, F> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Flatten<I: Iterator>
 where
     I::Item: IntoIterator,
@@ -1501,6 +1627,7 @@ impl<I: Iterator> FusedIterator for Flatten<I> where I::Item: IntoIterator {}
 // ---------------------------------------------------------------- Fuse / Inspect / Cycle
 
 #[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Fuse<I> {
     iter: Option<I>,
 }
@@ -1591,6 +1718,7 @@ unsafe impl<I: TrustedRandomAccessNoCoerce> TrustedRandomAccessNoCoerce for Fuse
     const MAY_HAVE_SIDE_EFFECT: bool = I::MAY_HAVE_SIDE_EFFECT;
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct Inspect<I, F> {
     iter: I,
@@ -1627,6 +1755,7 @@ impl<I: ExactSizeIterator, F: FnMut(&I::Item)> ExactSizeIterator for Inspect<I, 
 impl<I: FusedIterator, F: FnMut(&I::Item)> FusedIterator for Inspect<I, F> {}
 
 #[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Cycle<I> {
     orig: I,
     iter: I,
@@ -1655,6 +1784,24 @@ impl<I: Clone + Iterator> Iterator for Cycle<I> {
             (0, _) => (0, None),
             _ => (usize::MAX, None),
         }
+    }
+    #[rustc_inherit_overflow_checks]
+    fn advance_by(&mut self, n: usize) -> Result<(), usize> {
+        let mut n = match self.iter.advance_by(n) {
+            Ok(()) => return Ok(()),
+            Err(rem) => rem,
+        };
+
+        while n > 0 {
+            self.iter = self.orig.clone();
+            n = match self.iter.advance_by(n) {
+                Ok(()) => return Ok(()),
+                e @ Err(rem) if rem == n => return e,
+                Err(rem) => rem,
+            };
+        }
+
+        Ok(())
     }
 }
 

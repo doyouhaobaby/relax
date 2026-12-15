@@ -20,7 +20,8 @@
 use crate::passes::is_mem_effect;
 use crate::regalloc::{term_uses, uses_defs};
 use crate::rir::*;
-use std::collections::{HashMap, HashSet};
+use relax_base::fxhash::{HashMap, HashSet};
+use std::collections::BTreeSet;
 
 /// What this CPU has for 256-bit vectors (AVX is required to run the pass at all).
 #[derive(Clone, Copy)]
@@ -74,6 +75,7 @@ enum Kind {
     Sel,
     /// VSplat of this scalar
     Splat(VReg),
+    Const(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +97,7 @@ fn shape(f: &Func, i: &Inst, caps: Caps) -> Option<Shape> {
         Inst::VStoreX(b, x, sh, o, s) if v(s) && o <= i32::MAX - 16 => Some(Shape { kind: Kind::StoreX(b, x, sh), off: o, dest: None, ops: [s, z, z], n: 1 }),
         Inst::VX(op, d, a, b) if (op256(op) || (caps.ints && op256_ints(op))) && v(d) && v(a) && v(b) => Some(Shape { kind: Kind::Vx(op), off: 0, dest: Some(d), ops: [a, b, z], n: 2 }),
         Inst::VSel(d, m, a, b) if caps.ints && v(d) && v(m) && v(a) && v(b) => Some(Shape { kind: Kind::Sel, off: 0, dest: Some(d), ops: [m, a, b], n: 3 }),
+        Inst::VConst(d, k) if caps.ints && v(d) => Some(Shape { kind: Kind::Const(k), off: 0, dest: Some(d), ops: [z; 3], n: 0 }),
         Inst::VSplat(d, s) if caps.ints && v(d) && (caps.avx2 || f.vregs[s.0 as usize] == Cls::F32) => Some(Shape { kind: Kind::Splat(s), off: 0, dest: Some(d), ops: [z; 3], n: 0 }),
         Inst::VFma(np, na, keep, w, d, a, b, c) if caps.fma && v(d) => Some(Shape { kind: Kind::Fma(np, na, keep, w), off: 0, dest: Some(d), ops: [a, b, c], n: 3 }),
         Inst::Mov(d, a) if v(d) && v(a) && d != a => Some(Shape { kind: Kind::Mov, off: 0, dest: Some(d), ops: [a, z, z], n: 1 }),
@@ -234,7 +237,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
     // tiers (ints off) keep the pass as it was until these are measured on its workloads.
     let km = caps.ints;
     let nv = f.vregs.len();
-    let mut cx = Cx { sh: Vec::new(), defs: vec![Vec::new(); nv], uses: vec![Vec::new(); nv], bcast: HashMap::new() };
+    let mut cx = Cx { sh: Vec::new(), defs: vec![Vec::new(); nv], uses: vec![Vec::new(); nv], bcast: HashMap::default() };
     let mut any = false;
     let (mut u, mut d) = (Vec::new(), Vec::new());
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -278,10 +281,10 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
 
     // ---- candidates: anchors (loads/stores 16 bytes apart), then ops over known pairs
     let mut pairs: Vec<IPair> = Vec::new();
-    let mut paired: HashSet<(u32, u32)> = HashSet::new();
-    let mut pair_at: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut paired: HashSet<(u32, u32)> = HashSet::default();
+    let mut pair_at: HashMap<(u32, u32), usize> = HashMap::default();
     // vreg -> its pair (lo, hi)
-    let mut vp: HashMap<u32, (VReg, VReg)> = HashMap::new();
+    let mut vp: HashMap<u32, (VReg, VReg)> = HashMap::default();
     for &(x, y) in &seeds {
         let ok = |v: VReg| (v.0 as usize) < nv && f.vregs[v.0 as usize] == Cls::V128;
         if x != y && ok(x) && ok(y) && !vp.contains_key(&x.0) && !vp.contains_key(&y.0) {
@@ -415,7 +418,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
     if pairs.is_empty() {
         return false;
     }
-    let mut von: HashMap<(u32, u32), bool> = HashMap::new();
+    let mut von: HashMap<(u32, u32), bool> = HashMap::default();
     for p in &pairs {
         if let Some(x) = cx.sh[p.b as usize][p.lo as usize].unwrap().dest {
             let (l, h) = vp[&x.0];
@@ -432,8 +435,8 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
     loop {
         let mut changed = false;
         // definitions and covered uses of the on pairs
-        let mut def_by: HashMap<(u32, u32), (VReg, VReg)> = HashMap::new();
-        let mut covered: HashSet<(u32, u32, u32)> = HashSet::new();
+        let mut def_by: HashMap<(u32, u32), (VReg, VReg)> = HashMap::default();
+        let mut covered: HashSet<(u32, u32, u32)> = HashSet::default();
         for p in pairs.iter().filter(|p| p.on) {
             let (l, h) = (sh(p, true), sh(p, false));
             if let (Some(x), Some(y)) = (l.dest, h.dest) {
@@ -448,14 +451,17 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
             }
         }
         // the fused definition positions of an on vreg pair in a block: (lo pos, hi pos)
-        let mut dp: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
+        let mut dp: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::default();
         for p in pairs.iter().filter(|p| p.on) {
             if let Some(x) = sh(p, true).dest {
                 dp.entry((p.b, x.0)).or_default().push((p.lo, p.hi));
             }
         }
         let def_pairs = |b: u32, x: VReg| -> Vec<(u32, u32)> { dp.get(&(b, x.0)).cloned().unwrap_or_default() };
-        let keys: Vec<(u32, u32)> = von.iter().filter(|e| *e.1).map(|e| *e.0).collect();
+        // in vreg order, not the map's: which pair a round drops first, and so the code, must not
+        // differ from run to run (the map's order is seeded per process)
+        let mut keys: Vec<(u32, u32)> = von.iter().filter(|e| *e.1).map(|e| *e.0).collect();
+        keys.sort_unstable();
         for (x, y) in keys {
             let (xv, yv) = (VReg(x), VReg(y));
             let mut ok = cx.defs[x as usize].len() == cx.defs[y as usize].len()
@@ -546,9 +552,10 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
     }
 
     // ---- cost: one instruction saved per pair, one spent per half / join / broadcast
-    let mut covered: HashSet<(u32, u32, u32)> = HashSet::new();
+    let mut covered: HashSet<(u32, u32, u32)> = HashSet::default();
     let mut extra = 0usize;
-    let mut same: HashSet<u32> = HashSet::new();
+    // ordered: the rewrite numbers the joined registers in this order
+    let mut same: BTreeSet<u32> = BTreeSet::new();
     for p in &on {
         let (l, h) = (sh(p, true), sh(p, false));
         for k in 0..l.n {
@@ -573,7 +580,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
     // as they are (the xmm view of the register), and `t = lo | hi` read only by VAny tests are
     // one 256-bit test of the pair (vptest ymm)
     let lo_of = |v: u32| vp.get(&v).map(|e| e.0 .0 == v).unwrap_or(true);
-    let mut any_of: HashMap<u32, u32> = HashMap::new();
+    let mut any_of: HashMap<u32, u32> = HashMap::default();
     for (bi, b) in f.blocks.iter().enumerate().filter(|_| km) {
         for (k, i) in b.insts.iter().enumerate() {
             let Inst::VX(VX::Or, t, x, y) = *i else { continue };
@@ -602,7 +609,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
     halves.dedup();
     // a half read again before its pair is redefined reuses the first read's half (one Half per
     // block and definition of the pair, not per read)
-    let mut fused_defs: HashMap<u32, Vec<(u32, u32, u32)>> = HashMap::new();
+    let mut fused_defs: HashMap<u32, Vec<(u32, u32, u32)>> = HashMap::default();
     for p in &on {
         if let Some(x) = sh(p, true).dest {
             let (l, h) = vp[&x.0];
@@ -614,7 +621,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
     }
     let mut half_n = 0usize;
     {
-        let (mut cur_b, mut at, mut cached) = (u32::MAX, 0usize, HashSet::<u32>::new());
+        let (mut cur_b, mut at, mut cached) = (u32::MAX, 0usize, HashSet::<u32>::default());
         for &(b, k, v) in &halves {
             if b != cur_b {
                 cur_b = b;
@@ -641,9 +648,12 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
     }
 
     // ---- rewrite
-    let mut big: HashMap<u32, VReg> = HashMap::new();
-    let mut same_big: HashMap<u32, VReg> = HashMap::new();
-    let pair_of: Vec<(u32, u32)> = von.iter().filter(|e| *e.1).map(|e| *e.0).collect();
+    let mut big: HashMap<u32, VReg> = HashMap::default();
+    let mut same_big: HashMap<u32, VReg> = HashMap::default();
+    // in vreg order: the new registers' numbers steer register allocation, so the same kernel gets
+    // the same code in every run
+    let mut pair_of: Vec<(u32, u32)> = von.iter().filter(|e| *e.1).map(|e| *e.0).collect();
+    pair_of.sort_unstable();
     for (x, y) in pair_of {
         let w = f.vreg(Cls::V256);
         big.insert(x, w);
@@ -653,8 +663,8 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
         let w = f.vreg(Cls::V256);
         same_big.insert(*v, w);
     }
-    let mut at_q: HashMap<(u32, u32), IPair> = HashMap::new();
-    let mut gone: HashSet<(u32, u32)> = HashSet::new();
+    let mut at_q: HashMap<(u32, u32), IPair> = HashMap::default();
+    let mut gone: HashSet<(u32, u32)> = HashSet::default();
     for p in &on {
         at_q.insert((p.b, p.lo.min(p.hi)), *p);
         gone.insert((p.b, p.lo.max(p.hi)));
@@ -674,7 +684,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
         }
         let b = bi as u32;
         // the halves read so far in this block, until their pair is redefined
-        let mut hcache: HashMap<u32, VReg> = HashMap::new();
+        let mut hcache: HashMap<u32, VReg> = HashMap::default();
         for (k, i) in old.iter().enumerate() {
             let k32 = k as u32;
             let ps = old_pos.get(k).copied().unwrap_or(0);
@@ -728,6 +738,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
                     Inst::VFma(np, na, keep, w, ..) => Inst::VFma(np, na, keep, w, dest.unwrap(), ops[0], ops[1], ops[2]),
                     Inst::Mov(..) => Inst::Mov(dest.unwrap(), ops[0]),
                     Inst::VSel(..) => Inst::VSel(dest.unwrap(), ops[0], ops[1], ops[2]),
+                    Inst::VConst(_, k) => Inst::VConst(dest.unwrap(), k),
                     Inst::VSplat(_, s) => Inst::VSplat(dest.unwrap(), s),
                     _ => unreachable!("pair256: unfusable instruction"),
                 };

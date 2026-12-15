@@ -1,6 +1,17 @@
 //! Settling must be invisible to generated O1 code and to later closure rebuilds.
 use super::*;
 
+#[test]
+fn warm_worthwhile_skips_quiet_warm_restore_and_triggers_on_growth_or_added_crates() {
+    use settle_rebuild::{warm_worthwhile_counts, WARM_REBUILD_MIN_BUILDS};
+    const MB: u64 = 1024 * 1024;
+    assert!(!warm_worthwhile_counts(false, 250, 40 * MB, 38 * MB), "a quiet warm restore skips the rebuild");
+    assert!(warm_worthwhile_counts(true, 0, 38 * MB, 38 * MB), "a runtime-added crate needs a new image");
+    assert!(warm_worthwhile_counts(false, WARM_REBUILD_MIN_BUILDS, 38 * MB, 38 * MB), "enough fresh builds justify rebuilding");
+    assert!(warm_worthwhile_counts(false, 10, 70 * MB, 38 * MB), "32 MiB of live compiler arena growth triggers a rebuild");
+    assert!(!warm_worthwhile_counts(false, 10, 70 * MB, 0), "live compiler arena growth needs a first-present measurement");
+}
+
 /// Slot-owned allocations must never pin the front-end chunks replaced by a settle rebuild.
 #[test]
 fn settle_rebuild_segregates_slot_lifetimes() {
@@ -25,6 +36,7 @@ fn settle_rebuild_segregates_slot_lifetimes() {
     let session = std::sync::Arc::new(session);
     let cfg = crate::cfg::CfgSet::host(&session, &[]);
     let pre = vec![crate::preload::PreCrate {
+        is_bin: false, harness: false,
         name: "slot_lifetimes".into(), root: path.to_string_lossy().into_owned(), edition: 2021,
         cfg: cfg.clone(), deps: vec![], proc_macro: false, image_deps: vec![], image_dep_names: vec![],
     }];
@@ -201,6 +213,7 @@ fn settle_rebuild_covers_a_crate_added_at_run_time() {
     let cfg = crate::cfg::CfgSet::host(&session, &[]);
     let root = host.join("lib.rs").to_string_lossy().into_owned();
     let pre = vec![crate::preload::PreCrate {
+        is_bin: false, harness: false,
         name: "settle_host".into(), root: root.clone(), edition: 2021,
         cfg: cfg.clone(), deps: vec![], proc_macro: false, image_deps: vec![], image_dep_names: vec![],
     }];
@@ -294,6 +307,7 @@ fn settle_rebuild_keeps_coroutines() {
     let cfg = crate::cfg::CfgSet::host(&session, &[]);
     let root = path.to_string_lossy().into_owned();
     let pre = vec![crate::preload::PreCrate {
+        is_bin: false, harness: false,
         name: "settle_coroutines".into(), root: root.clone(), edition: 2021,
         cfg: cfg.clone(), deps: vec![], proc_macro: false, image_deps: vec![], image_dep_names: vec![],
     }];
@@ -364,17 +378,8 @@ fn settle_rebuild_keeps_coroutines() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Two instances of a program on one cache: the store's collected image is the other instance's,
-/// its interners grown otherwise (a game's second instance, warm: "regions running 69413,
-/// restored 69438"). The settle rebuild took that image as this program's (the warm start's
-/// counts were remembered), restored it, took the front write and failed its compare, each
-/// second, a hundred times, and the game stalled. The image is checked against the program before
-/// the front write and not taken again: the next try encodes this instance's own. A costly try
-/// that fails as the last one did ends the round.
-#[test]
-fn settle_rebuild_takes_another_instances_image_once() {
-    isolated_test!(settle_rebuild_takes_another_instances_image_once);
-    use settle_rebuild::Outcome;
+/// Independent cold loads of the same tiny crate, sharing one collected store.
+fn settle_instance_loader() -> (std::path::PathBuf, impl Fn() -> (Program, Tcx)) {
     std::env::set_var("RELAX_CACHE", "on");
     crate::borrowck::lazy::disable_gandalf();
     let dir = std::env::temp_dir().join(format!("relax-settle-instances-{}", std::process::id()));
@@ -389,13 +394,13 @@ fn settle_rebuild_takes_another_instances_image_once() {
     let cfg = crate::cfg::CfgSet::host(&session, &[]);
     let root = path.to_string_lossy().into_owned();
     let pre = vec![crate::preload::PreCrate {
+        is_bin: false, harness: false,
         name: "settle_instances".into(), root: root.clone(), edition: 2021,
         cfg: cfg.clone(), deps: vec![], proc_macro: false, image_deps: vec![], image_dep_names: vec![],
     }];
     settle_rebuild::remember_boot(&pre);
-    let _compiler = crate::zone_alloc::compiler();
     // an instance's program, as its load makes it
-    let load = || {
+    let load = move || {
         let mut prog = Program::new(&session);
         prog.record_front = true;
         prog.front_sink = Some(crate::cache::FrontSink::for_dir(&crate::dirs::cache_dir()));
@@ -409,7 +414,12 @@ fn settle_rebuild_takes_another_instances_image_once() {
         assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
         (prog, tcx)
     };
-    let (prog, tcx) = load();
+    (dir, load)
+}
+
+/// Remember the first instance's boot image and return a writer for the same store.
+fn store_settle_boot(prog: Program, tcx: Tcx) -> (Box<Unit>, impl FnOnce(&Program, &Tcx)) {
+    use settle_rebuild::Outcome;
     let mut u = Unit::new(prog, tcx, 0);
     let up = &mut *u as *mut Unit;
     let inputs = crate::owner::call(crate::owner::Class::Program, || {
@@ -424,18 +434,18 @@ fn settle_rebuild_takes_another_instances_image_once() {
         Outcome::Done => {}
         o => panic!("settle rebuild did not replace: {}", o.why()),
     }
-    // the other instance's over it: the same program, more region lists interned
-    let (other, other_tcx) = load();
-    let running = crate::owner::call(crate::owner::Class::Program, || u.tcx.tys.region_counts());
-    for n in 1.. {
-        if other_tcx.tys.region_counts().1 > running.1 { break; }
-        other_tcx.tys.intern_region_args(&vec![crate::types::RegionId::ERASED; n]);
-    }
-    let stop = || false;
-    match inputs.encode_now(&other, &other_tcx, &stop) {
-        crate::cache::CollectedRecord::Ready(dest, payload) => assert!(crate::cache::Cache::commit_collected(None, dest, payload, &stop).is_some(), "the other instance's image is stored"),
-        _ => panic!("the other instance's image was not encoded"),
-    }
+    let overwrite = move |other: &Program, other_tcx: &Tcx| {
+        let stop = || false;
+        match inputs.encode_now(other, other_tcx, &stop) {
+            crate::cache::CollectedRecord::Ready(dest, payload) => assert!(crate::cache::Cache::commit_collected(None, dest, payload, &stop).is_some(), "the other instance's image is stored"),
+            _ => panic!("the other instance's image was not encoded"),
+        }
+    };
+    (u, overwrite)
+}
+
+fn retry_foreign_settle_image(up: *mut Unit, expected: &str) {
+    use settle_rebuild::Outcome;
     // the tries as the run monitor makes them
     let encodes = settle_rebuild::encodes();
     let mut round = settle_rebuild::Round::default();
@@ -451,8 +461,34 @@ fn settle_rebuild_takes_another_instances_image_once() {
         }
     }
     assert_eq!(round.tries, 2, "the other instance's image is restored once, then this one's encoded: {said:?}");
-    assert!(said[0].starts_with("the store's image is not this program's"), "the image is checked before the replace: {said:?}");
+    assert!(said[0].starts_with(expected), "the image is checked before the replace: {said:?}");
     assert_eq!(settle_rebuild::encodes(), encodes + 1, "the second try encodes this instance's image");
+}
+
+/// Two instances of a program on one cache: the store's collected image is the other instance's,
+/// its interners grown otherwise (a game's second instance, warm: "regions running 69413,
+/// restored 69438"). The settle rebuild took that image as this program's (the warm start's
+/// counts were remembered), restored it, took the front write and failed its compare, each
+/// second, a hundred times, and the game stalled. The image is checked against the program before
+/// the front write and not taken again: the next try encodes this instance's own. A costly try
+/// that fails as the last one did ends the round.
+#[test]
+fn settle_rebuild_takes_another_instances_image_once() {
+    isolated_test!(settle_rebuild_takes_another_instances_image_once);
+    use settle_rebuild::Outcome;
+    let (dir, load) = settle_instance_loader();
+    let _compiler = crate::zone_alloc::compiler();
+    let (prog, tcx) = load();
+    let (mut u, overwrite) = store_settle_boot(prog, tcx);
+    // the other instance's over it: the same program, more region lists interned
+    let (other, other_tcx) = load();
+    let running = crate::owner::call(crate::owner::Class::Program, || u.tcx.tys.region_counts());
+    for n in 1.. {
+        if other_tcx.tys.region_counts().1 > running.1 { break; }
+        other_tcx.tys.intern_region_args(&vec![crate::types::RegionId::ERASED; n]);
+    }
+    overwrite(&other, &other_tcx);
+    retry_foreign_settle_image(&mut *u, "the store's image is not this program's");
     crate::owner::call(crate::owner::Class::Program, || {
         assert_eq!(u.tcx.tys.region_counts(), running, "the rebuilt interner is this program's");
     });
@@ -466,6 +502,44 @@ fn settle_rebuild_takes_another_instances_image_once() {
     assert_eq!(waits, [Some(1), Some(2), Some(4), Some(1), Some(8)]);
     assert_eq!(round.wait(&costly("stores: c", false)), None, "the same failure twice in a row ends the round");
     // The isolated process owns the runtime globals; no workers survive the child.
+    std::mem::forget((u, other, other_tcx));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A foreign boot with the same counts and two swapped IDs, both below the old live-table stride.
+#[test]
+fn settle_rebuild_rejects_foreign_boot_image_when_live_types_exceed_compare_stride() {
+    isolated_test!(settle_rebuild_rejects_foreign_boot_image_when_live_types_exceed_compare_stride);
+    let (dir, load) = settle_instance_loader();
+    let _compiler = crate::zone_alloc::compiler();
+    let (prog, tcx) = load();
+    let ty_a0 = tcx.tys.intern(TyKind::Slice(tcx.tys.u8_));
+    let ty_a1 = tcx.tys.intern(TyKind::Slice(tcx.tys.u32_));
+    let (mut u, overwrite) = store_settle_boot(prog, tcx);
+    let (boot, kinds) = crate::owner::call(crate::owner::Class::Program, || {
+        let tys = &u.tcx.tys;
+        let boot = tys.len();
+        for n in 0..20_000 { tys.mk_array(tys.u8_, tys.const_usize(n)); }
+        let kinds: Vec<_> = (0..tys.len()).map(|i| *tys.kind(TyId(i as u32))).collect();
+        (boot, kinds)
+    });
+    assert!(kinds.len() / 96 > boot, "the old compare stride must skip the swapped rows");
+
+    let (other, other_tcx) = load();
+    assert_eq!(other_tcx.tys.intern(TyKind::Slice(other_tcx.tys.u32_)), ty_a0);
+    assert_eq!(other_tcx.tys.intern(TyKind::Slice(other_tcx.tys.u8_)), ty_a1);
+    assert_eq!(other_tcx.tys.len(), boot);
+    overwrite(&other, &other_tcx);
+    retry_foreign_settle_image(&mut *u, "the store's image is not this program's: interned prefix differs");
+    crate::owner::call(crate::owner::Class::Program, || {
+        let tys = &u.tcx.tys;
+        assert!(tys.kind(ty_a0) == &TyKind::Slice(tys.u8_));
+        assert!(tys.kind(ty_a1) == &TyKind::Slice(tys.u32_));
+        assert_eq!(tys.len(), kinds.len());
+        for (i, kind) in kinds.iter().enumerate() {
+            assert!(tys.kind(TyId(i as u32)) == kind, "type {i} changed across the retry");
+        }
+    });
     std::mem::forget((u, other, other_tcx));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -503,7 +577,7 @@ fn round47_const_fn_body_invalidates_solver_answer() {
         let infcx = crate::infer::InferCtxt::new(&u.tcx, crate::tcx::TypingMode::PostAnalysis, Default::default());
         let expected = Const::new_value(&u.tcx.tys, ValTree::from_scalar_int(&u.tcx.tys, ScalarInt::try_from_uint(bits, 4).unwrap()), u.tcx.tys.u32_);
         let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause {
-            projection_term: AliasTerm::Const(AliasConst { kind: AliasConstKind::Free { def_id: value }, args: vec![].into() }), term: Term::Const(expected),
+            projection_term: AliasTerm::from_const(AliasConst::new(&u.tcx.tys, AliasConstKind::Free { def_id: value }, &[])), term: Term::Const(expected),
         }))) };
         infcx.evaluate_root_goal(&u.prog, goal, None).is_ok_and(|r| r.certainty.is_yes())
     };
@@ -649,6 +723,47 @@ fn allocator_swap_serves_background_finish() {
         "the allocator swap waits for a job whose finish the pause holds back");
     pauser.join().unwrap();
     job.join().unwrap();
+}
+
+#[test]
+fn a_pause_waits_for_a_request_the_owner_picked() {
+    isolated_test!(a_pause_waits_for_a_request_the_owner_picked);
+    static PAUSE_DONE: AtomicBool = AtomicBool::new(false);
+    owner::start();
+    let (picked_tx, picked_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let requester = std::thread::spawn(move || {
+        let tid = crate::os::thread::current();
+        *owner::PICKED_TEST.lock().unwrap() = Some((tid, Box::new(move || {
+            picked_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        })));
+        owner::call(owner::Class::Program, || PAUSE_DONE.load(Ordering::SeqCst))
+    });
+    picked_rx.recv().unwrap();
+    let busy_after_pick = owner::busy_for_other(crate::os::thread::current());
+    let (looks, wake) = &PAUSE_LOOKS;
+    *looks.lock().unwrap() = 0;
+    let pauser = std::thread::spawn(move || {
+        pause_compile_jobs("test: picked", false);
+        {
+            let _looks = looks.lock().unwrap();
+            PAUSE_DONE.store(true, Ordering::SeqCst);
+            wake.notify_all();
+        }
+        resume_compile_jobs(false);
+    });
+    let done_while_picked = {
+        let _looks = wake.wait_while(looks.lock().unwrap(), |n| *n < 2 && !PAUSE_DONE.load(Ordering::SeqCst)).unwrap();
+        PAUSE_DONE.load(Ordering::SeqCst)
+    };
+    go_tx.send(()).unwrap();
+    let done_in_request = requester.join().unwrap();
+    pauser.join().unwrap();
+    assert!(busy_after_pick, "a pauser must see the owner busy once it has dequeued a request");
+    assert!(!done_while_picked, "the pause ended while the owner held a picked request");
+    assert!(!done_in_request, "the picked request body must run before the pause ends");
+    assert!(PAUSE_DONE.load(Ordering::SeqCst), "the pause must end after the request");
 }
 
 #[test]
@@ -834,6 +949,108 @@ fn main() {}
     unsafe { call_jit(up, entry, &mut result as *mut u32 as u64) }
         .unwrap_or_else(|p| panic!("JIT call panicked: {}", p.message));
     assert_eq!(result, 19900);
+    // As in the settling fixture, process exit owns the runtime's teardown.
+    std::mem::forget(u);
+}
+
+/// The startup manifest is the install order as its window's close left it, whichever try
+/// records it, and the quit write adds what the session installed later as its tail: a first try
+/// that gives way while installs go on does not take them into the manifest (and its image), the
+/// quit write records the tail and leaves the manifest as it was, and the next launch links both
+/// from the cache. What the session compiles once it is quitting (its shutdown code) is cached
+/// code but no part of the order: the next quit links it from the cache, and the quit write's
+/// pass, before or after it, records the same tail.
+#[test]
+fn the_startup_manifest_keeps_its_windows_order_and_the_quit_adds_the_tail() {
+    const CHILD: &str = "RELAX_MANIFEST_WINDOW_TEST";
+    const DIR: &str = "RELAX_MANIFEST_WINDOW_TEST_DIR";
+    let Ok(phase) = std::env::var(CHILD) else {
+        let dir = std::env::temp_dir().join(format!("relax-manifest-window-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("input.rs"), r#"
+pub fn first(out: &mut u32) { *out = 11; }
+pub fn later(out: &mut u32) { *out = 22; }
+pub fn after_quit(out: &mut u32) { *out = 33; }
+fn main() {}
+"#).unwrap();
+        for phase in ["cold", "warm"] {
+            let output = crate::test_child::output(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "jit::settle_tests::the_startup_manifest_keeps_its_windows_order_and_the_quit_adds_the_tail", "--nocapture", "--test-threads=1"])
+                .env(CHILD, phase).env(DIR, &dir).env("RELAX_SPEC", "0"));
+            assert!(output.status.success(), "{phase}: {}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    };
+    crate::borrowck::lazy::disable_gandalf();
+    std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+    let dir = std::path::PathBuf::from(std::env::var_os(DIR).unwrap());
+    std::env::set_var("RELAX_CACHE_DIR", dir.join("cache"));
+    let session = std::sync::Arc::new(crate::Session::default());
+    let (prog, core, krate) = crate::load_with_std(&session, dir.join("input.rs").to_str().unwrap(), "manifest_window", false).unwrap();
+    let def = |name: &str| prog.defs.iter().enumerate().find_map(|(i, d)| {
+        let id = DefId(i as u32);
+        (d.krate == krate && prog.name(id) == name).then_some(id)
+    }).unwrap();
+    let (first_def, later_def, after_quit_def) = (def("first"), def("later"), def("after_quit"));
+    let mut tcx = Tcx::new();
+    tcx.collect(&prog);
+    assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+    let mut u = Unit::new(prog, tcx, core);
+    let up = &mut *u as *mut Unit;
+    let (first, later, after_quit) = crate::owner::call(crate::owner::Class::Program, || {
+        let ids = (
+            u.fn_id(FnKey::Inst(first_def, Vec::new())),
+            u.fn_id(FnKey::Inst(later_def, Vec::new())),
+            u.fn_id(FnKey::Inst(after_quit_def, Vec::new())),
+        );
+        let mut cache = crate::cache::Cache::open(&u, crate::cache::Mode::ReadOnly).unwrap();
+        cache.mode = crate::cache::Mode::On;
+        u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
+        ids
+    });
+    let compile = |id: u32| match crate::owner::call(crate::owner::Class::Program, || unsafe { compile_slot_locked(up, id, false) }) {
+        Compiled::Code(c) => c,
+        Compiled::Back(_) => panic!("a nested compile builds here"),
+    };
+    let run = |entry: u64| {
+        let mut out = 0u32;
+        unsafe { call_jit(up, entry, &mut out as *mut u32 as u64) }.unwrap_or_else(|p| panic!("JIT call panicked: {}", p.message));
+        out
+    };
+    if phase == "cold" {
+        assert_eq!(run(compile(first)), 11);
+        // the start ends, and the manifest's window with it (ORDER_UNTIL_NS stays 0)
+        QUIET_START_NS.store(wall_ns().max(1), Ordering::Release);
+        // the first write past the window: its manifest gives way, as to a waiting request
+        crate::run::MANIFEST_GIVES_WAY.store(1, Ordering::SeqCst);
+        let gave_way = unsafe { crate::run::quit_write_pass(up) };
+        assert_eq!(crate::run::MANIFEST_GIVES_WAY.load(Ordering::SeqCst), 0, "the first write past the window tried the manifest: {gave_way:?}");
+        // the session installs on, then the next write records the manifest
+        assert_eq!(run(compile(later)), 22);
+        let recorded = unsafe { crate::run::quit_write_pass(up) };
+        assert!(recorded.is_some(), "the write after it ran");
+        // the quit write: the session's tail
+        QUIT_SEEN.store(true, Ordering::Relaxed);
+        assert_eq!(run(compile(after_quit)), 33);
+        let quit = unsafe { crate::run::quit_write_pass(up) };
+        assert!(quit.is_some(), "the quit write ran");
+    } else {
+        let held = crate::owner::call(crate::owner::Class::Program, || {
+            let mut cache = u.cache.take().unwrap();
+            cache.load_manifest(crate::layout::root_crate());
+            let held = (cache.manifest_holds(&u, first), cache.manifest_holds(&u, later), cache.manifest_holds(&u, after_quit));
+            u.cache = Some(cache);
+            held
+        });
+        assert_eq!(held, (Some(true), Some(false), None), "the manifest holds the slot its window installed, the tail the one installed after it, and neither the one the quit compiled (manifest, tail, quit)");
+        let entries = crate::owner::call(crate::owner::Class::Program, || unsafe {
+            (ready_code_locked(up, first), ready_code_locked(up, later), ready_code_locked(up, after_quit))
+        });
+        let (Some(a), Some(b), Some(c)) = entries else { panic!("the next launch links all three from the cache: {entries:?}") };
+        assert_eq!((run(a), run(b), run(c)), (11, 22, 33));
+        assert!(u.cache.as_ref().unwrap().stats.hits >= 3, "all three came from the cache, not a build");
+    }
     // As in the settling fixture, process exit owns the runtime's teardown.
     std::mem::forget(u);
 }
@@ -1109,10 +1326,10 @@ fn unrelated(x: u32) -> u32 { x + 1 }
         drop(checking);
         u.fns[id as usize].calls = saved_calls;
         u.fns[id as usize].building = false;
-        u.fns[id as usize].inflight = true;
+        u.fns[id as usize].inflight.store(true, Ordering::Release);
         unsafe { settle_drop(up) };
         assert!(u.fns[id as usize].rir.is_some());
-        u.fns[id as usize].inflight = false;
+        u.fns[id as usize].inflight.store(false, Ordering::Release);
         drop_completed_body(&mut u, id);
         assert!(u.fns[id as usize].rir.is_none(), "installation releases the completed slot immediately");
         assert!(!u.has_body(id, file));
@@ -1474,31 +1691,185 @@ fn round50_inline_const_reload() {
 }
 
 #[test]
-fn copy_versions_move_with_the_flags_their_code_reads() {
-    isolated_test!(copy_versions_move_with_the_flags_their_code_reads);
-    // Copy versions (note_guard_reads): code that reads patch flags notes the copy versions it
-    // reads under each. A flag set before the install moves them at the install (a callee patched
-    // before it is caught), one set after moves them at the patch (set_patched); a slot whose code
-    // reads no flag that was set keeps its version. The disk cache never stores code naming a
-    // version that moved: a later session's starts at 0 and would reach the value again while the
-    // code's copies may be stale. Control: the same record naming a version at 0 is encoded.
+fn live_o3_split_keeps_the_saved_host_current() {
+    const CHILD: &str = "RELAX_TEST_OUTLINE_OPT";
+    let Ok(tokens) = std::env::var(CHILD) else {
+        // the default (in-function) form every user runs, and the outlined one; which tokens choose
+        // each is outline_requested_needs_plus_outline_without_minus's
+        for opt in ["", "+outline"] {
+            let result = crate::test_child::output(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "jit::settle_tests::live_o3_split_keeps_the_saved_host_current", "--nocapture"])
+                .env(CHILD, opt).env("RELAX_OPT", opt).env("RELAX_CACHE", "off").env("RELAX_O3_STATS", "1")
+                .env("RELAX_DUMP_RIR", "split_live::caller")
+                .env("RELAX_GANDALF", "0").env_remove("RELAX_OUTLINE_WHOLE"));
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"), "RELAX_OPT={opt}\n{stdout}\n{stderr}");
+            if opt == "+outline" {
+                assert!(stderr.contains("Call(Part(Some(0)),"), "O3 must pass exit zero as an immediate\n{stderr}");
+            }
+            for line in stderr.lines().filter(|l| l.starts_with("relax o3-stats: outline ")) { eprintln!("{line}"); }
+        }
+        return;
+    };
     crate::borrowck::lazy::disable_gandalf();
     std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
-    let dir = std::env::temp_dir().join(format!("relax-copy-versions-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("relax-outline-live-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("input.rs"), "pub fn hot(out: &mut u32) { *out = 7; }\npub fn cool(out: &mut u32) { *out = 8; }\npub fn early() {}\npub fn late() {}\nfn main() {}\n").unwrap();
-    std::env::set_var("RELAX_CACHE_DIR", dir.join("cache"));
-    let session = std::sync::Arc::new(crate::Session::default());
-    let (prog, core, krate) = crate::load_with_std(&session, dir.join("input.rs").to_str().unwrap(), "copy_versions", false).unwrap();
-    let def = |name: &str| prog.defs.iter().enumerate().find_map(|(i, d)| (d.krate == krate && prog.name(DefId(i as u32)) == name).then_some(DefId(i as u32))).unwrap();
-    let defs = [def("hot"), def("cool"), def("early"), def("late")];
+    let path = dir.join("input.rs");
+    // Only the range starts at zero. O3 used to keep that initializer live for exit zero.
+    let source = "#[inline] pub fn leaf(x: u32) -> u32 { (x << 1) ^ (x >> 3) ^ 7 }\n\
+        pub fn caller(out: &mut u32) { let n = *out; let mut s = 1u32; for i in 0..n { s = s.wrapping_add(leaf(i)); } *out = s; }\nfn main() {}";
+    std::fs::write(&path, source).unwrap();
+    let mut session = crate::Session::default();
+    session.options.live = true;
+    session.options.opt = tokens.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "split_live", false).unwrap();
+    let [leaf, caller] = ["leaf", "caller"].map(|name| prog.defs.iter().enumerate().find_map(|(i, d)| {
+        let id = DefId(i as u32);
+        (d.krate == krate && prog.name(id) == name).then_some(id)
+    }).unwrap());
+    let file = prog.def(leaf).file;
     let mut tcx = Tcx::new();
     tcx.collect(&prog);
     assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
     let mut u = Unit::new(prog, tcx, core);
     let up = &mut *u as *mut Unit;
+    unsafe { UNIT = up };
+    let caller = crate::owner::call(crate::owner::Class::Program, || {
+        let ids = [leaf, caller].map(|d| u.fn_id(FnKey::Inst(d, vec![])));
+        for id in ids {
+            let (code, map, relocs) = unsafe { compile_fn(up, id) }.unwrap();
+            u.install(id, &code, &relocs, map, 0).unwrap();
+        }
+        ids[1]
+    });
+    assert!(unsafe { compile_tier1(up, caller) }, "the live O3 host installs");
+    tier1_stats_report();
+    let host = &u.fns[caller as usize];
+    let saved = host.code;
+    let end = saved + u64::from(host.code_len);
+    {
+        let tables = u.code.read().unwrap();
+        assert!(crate::invalid::group_of(&u, caller, 0, &[]).is_none(), "the fresh host uses the hot code chunk");
+        assert_eq!(tables.version_of(saved).map(|(v, n, _)| (v, n)), Some((2, 2)), "one baseline and one hot install");
+        let part = tables.function_base(saved, end - 1);
+        if tokens == "+outline" {
+            assert!(part > saved && part < end, "the joined continuation has its own function base");
+            assert_eq!(tables.function_base(saved, part - 1), saved);
+            assert_eq!(tables.function_base(saved, part), part);
+        } else {
+            assert_eq!(part, saved, "the default build keeps its patched path in the function");
+            let mut split = false;
+            host.pc_map.each(|off, pos| { split |= off != u32::MAX && relax_backend::rir::pos_patched(pos); true });
+            assert!(split, "the default build has a patched path");
+        }
+    }
+    let run_saved = || {
+        let mut result = 100u32;
+        unsafe { call_jit(up, saved, &mut result as *mut u32 as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
+        result
+    };
+    assert_eq!(run_saved(), 1 + 9984);
+    let outcome = unsafe { crate::reload::apply(up, vec![crate::reload::Edit {
+        file, path: path.to_string_lossy().into_owned(), src: source.replace("(x << 1) ^ (x >> 3) ^ 7", "((x << 1) ^ (x >> 3) ^ 7) + 1").into_bytes(),
+    }]) };
+    assert_eq!(outcome.rung, crate::reload::Rung::Patch, "{:?}", outcome.lines);
+    assert_eq!(run_saved(), 1 + 10084, "the original host reaches the patched leaf");
+    unsafe { UNIT = std::ptr::null_mut() };
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn outline_requested_needs_plus_outline_without_minus() {
+    for (live, tokens, on) in [(true, "", false), (true, "+outline", true), (true, "+outline,-outline", false), (true, "-outline", false), (false, "+outline", false)] {
+        let mut session = crate::Session::default();
+        session.options.live = live;
+        session.options.opt = tokens.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect();
+        assert_eq!(outline_requested(&session.options), on, "live={live} RELAX_OPT={tokens}");
+    }
+}
+
+#[test]
+fn part_flag_misses_register_each_slot_once() {
+    use relax_backend::rir::{part_trailer_words, unwind_info_words, Reloc, RelocAt, RelocKind};
+    isolated_test!(part_flag_misses_register_each_slot_once);
+    std::env::set_var("RELAX_O3_STATS", "1");
+    let path = std::env::temp_dir().join(format!("relax-part-flags-{}.rs", std::process::id()));
+    std::fs::write(&path, "#![no_std] fn early() {} fn late() {} fn listed() {} fn host() {}").unwrap();
+    let mut session = crate::Session::default();
+    session.options.live = true;
+    let session = std::sync::Arc::new(session);
+    let mut prog = Program::new(&session);
+    prog.load_crate("part_flags", path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
+    let defs = ["early", "late", "listed", "host"].map(|name| prog.defs.iter().enumerate()
+        .find_map(|(i, _)| (prog.name(DefId(i as u32)) == name).then_some(DefId(i as u32))).unwrap());
+    let mut tcx = Tcx::new();
+    tcx.collect(&prog);
+    let mut u = Unit::new(prog, tcx, 0);
     crate::owner::call(crate::owner::Class::Program, || {
-        let [hot, cool, early, late] = defs.map(|d| u.fn_id(FnKey::Inst(d, Vec::new())));
+        let [early, late, listed, host] = defs.map(|d| u.fn_id(FnKey::Inst(d, vec![])));
+        let flag = |at, slot| RelocAt { at, kind: RelocKind::Pool64, target: Reloc::Sym(patch_flag(&u, slot).unwrap()) };
+        let relocs = [flag(0, host), flag(16, early), flag(24, early), flag(32, late), flag(40, listed), flag(48, host)];
+        let mut words = vec![0u32; 12];
+        let trailer = unwind_info_words(&[], &[], &[], 16);
+        words.extend(&trailer);
+        words.extend(&trailer);
+        words.extend(part_trailer_words(16, trailer.len()));
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let ver = |u: &Unit| unsafe { (*tier_rec(&u.slots, host).add((TIER_COPY / 8) as usize)).load(Ordering::Acquire) };
+        set_patched(&u, early);
+        let mut inlined = vec![listed];
+        let n = append_part_flags(&u, &code, &relocs, &mut inlined);
+        assert_eq!(n, 2, "only distinct missing flags in P's range");
+        assert_eq!(inlined, [listed, early, late]);
+        assert_eq!(ver(&u), 0, "checking a candidate does not register it");
+        register_part_flags(&mut u, host, &inlined[inlined.len() - n..]);
+        assert_eq!(TIER1_STATS.lock().unwrap().as_ref().unwrap().outline[&("flag miss", "absent from inlined")].0, 2);
+        assert_eq!(ver(&u), 1, "a pre-set flag moves the host once");
+        set_patched(&u, late);
+        assert_eq!(ver(&u), 2, "a later patch moves the registered host");
+        for c in [early, late] {
+            assert_eq!(u.fns[c as usize].history().copy_hosts, [host]);
+            assert_eq!(u.fns[c as usize].history().inlined_into, [host]);
+        }
+    });
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn copy_versions_move_with_the_flags_their_code_reads() {
+    isolated_test!(copy_versions_move_with_the_flags_their_code_reads);
+    // Copy versions (note_guard_reads): code that reads patch flags notes the copy versions it
+    // reads under each. A flag set before the install moves them at the install (a callee patched
+    // before it is caught), one set after moves them at the patch (set_patched); a slot whose code
+    // reads no flag that was set keeps its version. P's flag and the host exit's copy version
+    // pair only when scanned in one relocation list, whether the patch precedes or follows
+    // the scan. The disk cache never stores code naming a version that moved: a later session's
+    // starts at 0 and would reach the value again while the code's copies may be stale.
+    // Control: the same record naming a version at 0 is encoded.
+    crate::borrowck::lazy::disable_gandalf();
+    std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+    let dir = std::env::temp_dir().join(format!("relax-copy-versions-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("input.rs"), concat!(
+        "pub fn hot(out: &mut u32) { *out = 7; }\npub fn cool(out: &mut u32) { *out = 8; }\n",
+        "pub fn early() {}\npub fn late() {}\npub fn split_leaf() {}\npub fn split_host() {}\n",
+        "pub fn joined_leaf() {}\npub fn joined_host() {}\npub fn later_host() {}\nfn main() {}\n",
+    )).unwrap();
+    std::env::set_var("RELAX_CACHE_DIR", dir.join("cache"));
+    let session = std::sync::Arc::new(crate::Session::default());
+    let (prog, core, krate) = crate::load_with_std(&session, dir.join("input.rs").to_str().unwrap(), "copy_versions", false).unwrap();
+    let def = |name: &str| prog.defs.iter().enumerate().find_map(|(i, d)| (d.krate == krate && prog.name(DefId(i as u32)) == name).then_some(DefId(i as u32))).unwrap();
+    let defs = ["hot", "cool", "early", "late", "split_leaf", "split_host", "joined_leaf", "joined_host", "later_host"].map(def);
+    let mut tcx = Tcx::new();
+    tcx.collect(&prog);
+    assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+    let mut u = Unit::new(prog, tcx, core);
+    let up = &mut *u as *mut Unit;
+    let (split, joined_before, joined_after, already_set) = crate::owner::call(crate::owner::Class::Program, || {
+        let [hot, cool, early, late, split_leaf, split_host, joined_leaf, joined_host, later_host] =
+            defs.map(|d| u.fn_id(FnKey::Inst(d, Vec::new())));
         let at = |u: &Unit, id: u32, off: i64| {
             let s = loop_counter_sym(u, id);
             relax_backend::rir::Sym { id: s.id, off: s.off + off }
@@ -1513,6 +1884,25 @@ fn copy_versions_move_with_the_flags_their_code_reads() {
         let reads = [at(&u, cool, COPY_VER_OFF)];
         note_guard_reads(&mut u, reads.into_iter());
         assert_eq!(ver(&u, cool), 0, "code that reads no flag keeps its version");
+
+        let flag = at(&u, split_leaf, PATCH_FLAG_OFF);
+        let version = at(&u, split_host, COPY_VER_OFF);
+        note_guard_reads(&mut u, [flag].into_iter());
+        note_guard_reads(&mut u, [version].into_iter());
+        set_patched(&u, split_leaf);
+        let split = ver(&u, split_host);
+
+        let flag = at(&u, joined_leaf, PATCH_FLAG_OFF);
+        let version = at(&u, joined_host, COPY_VER_OFF);
+        note_guard_reads(&mut u, [flag, version].into_iter());
+        let joined_before = ver(&u, joined_host);
+        set_patched(&u, joined_leaf);
+        let joined_after = ver(&u, joined_host);
+
+        let version = at(&u, later_host, COPY_VER_OFF);
+        note_guard_reads(&mut u, [flag, version].into_iter());
+        let already_set = ver(&u, later_host);
+
         let mut cache = crate::cache::Cache::open(&u, crate::cache::Mode::ReadOnly).unwrap();
         cache.mode = crate::cache::Mode::On;
         u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
@@ -1526,14 +1916,19 @@ fn copy_versions_move_with_the_flags_their_code_reads() {
             relocs.push(relax_backend::rir::RelocAt { at: word, kind: relax_backend::rir::RelocKind::Pool64, target: relax_backend::rir::Reloc::Sym(at(&u, id, COPY_VER_OFF)) });
             let mut cache = u.cache.take().unwrap();
             let before = cache.stats.recorded;
-            let pending = cache.defer_record(&u, id, &code, &relocs, &built.1).expect("a fresh install is deferrable");
+            let pending = cache.defer_record(&u, id, &code, &relocs, &built.1, None).expect("a fresh install is deferrable");
             cache.record_pending(&u, &pending);
             assert_eq!(cache.stats.recorded > before, stored, "{}: a record naming a copy version at {} is {}", u.fns[id as usize].name, ver(&u, id), if stored { "encoded" } else { "never encoded" });
             u.cache = Some(cache);
         }
+        (split, joined_before, joined_after, already_set)
     });
     std::fs::remove_dir_all(&dir).unwrap();
     std::mem::forget(u);
+    assert_eq!(split, 0, "two relocation sets scanned apart never pair; a joined payload must carry P's flags and the exit's version in one list");
+    assert_eq!(joined_before, 0, "a joined scan with a clear flag keeps the host's version at install");
+    assert_eq!(joined_after, 1, "a patch after a joined scan moves the host's version");
+    assert_eq!(already_set, 1, "a joined scan with an already-set flag moves the new host's version at install");
 }
 
 #[test]
@@ -1621,7 +2016,7 @@ fn deferred_cache_record_is_dropped_when_a_source_changed() {
         u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
         let built = unsafe { compile_fn(up, id) }.unwrap();
         let mut cache = u.cache.take().unwrap();
-        let pending = cache.defer_record(&u, id, &built.0, &built.2, &built.1).expect("a fresh install is deferrable");
+        let pending = cache.defer_record(&u, id, &built.0, &built.2, &built.1, None).expect("a fresh install is deferrable");
         if phase == "stale" {
             bump_patch_epoch();
         }
@@ -1729,6 +2124,124 @@ fn preempted_check_under_a_front_read_gives_way() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A type check ahead that a waiting front writer preempts gives its work up once a pause of the
+/// compile jobs waits for its job (a program's fork: `relax_fork` pauses them). It retried behind
+/// the writer, every 5 ms, while the writer waited for a thread the pause held: the fork waited for
+/// the job for good (a test's spawn, about 1 run in 8 under a full suite's load, 11-17).
+#[test]
+fn a_preempted_check_gives_way_to_a_pause() {
+    isolated_test!(a_preempted_check_gives_way_to_a_pause);
+    crate::borrowck::lazy::disable_gandalf();
+    std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+    let dir = std::env::temp_dir().join(format!("relax_preempted_pause_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("input.rs");
+    std::fs::write(&path, "pub fn checked(x: u32) -> u32 { x + 1 }\nfn main() { let _ = checked(1); }\n").unwrap();
+    let mut session = crate::Session::default();
+    session.runtime.settle_drop = true;
+    // (no slot is an inline candidate: a completed slot's lowered body is the settle's to drop,
+    // so the fork child's drop_completed_body below would reach the tier queue and TIER_ACTIVE)
+    session.options.inline_src = Some(0);
+    let session = std::sync::Arc::new(session);
+    let (prog, core, krate) = crate::load_with_std(&session, path.to_str().unwrap(), "preempted_pause", false).unwrap();
+    let def = prog.defs.iter().enumerate().find_map(|(i, d)| {
+        let id = DefId(i as u32);
+        (d.krate == krate && prog.name(id) == "checked").then_some(id)
+    }).unwrap();
+    let mut tcx = Tcx::new();
+    tcx.collect(&prog);
+    assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+    let u = Unit::new(prog, tcx, core);
+    let front = u.front.clone();
+    // a writer waits from the start, and never takes the front: the check is preempted at its
+    // first point, every time it is done again
+    let writer = crate::preempt::WriterWaiting::new();
+    let (running_tx, running_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _job = compile_job();
+        running_tx.send(()).unwrap();
+        let _preemptible = crate::preempt::Preemptible::on();
+        typeck_ahead(&front, def, Vec::new(), 0, false, false);
+        done_tx.send(()).unwrap();
+    });
+    // the job runs: a fork pauses the jobs and waits for it
+    running_rx.recv().unwrap();
+    let pause = std::thread::spawn(|| {
+        pause_compile_jobs("test: a fork", false);
+        resume_compile_jobs(false);
+    });
+    let gave_way = done_rx.recv_timeout(std::time::Duration::from_secs(30)).is_ok();
+    drop(writer);
+    pause.join().unwrap();
+    assert!(gave_way, "a preempted check waited for the writer while a pause waited for its job");
+    #[cfg(unix)]
+    {
+        let mut u = u;
+        let up = &mut *u as *mut Unit;
+        // (said outside the owner's call: a panic in a request it serves is a silent compile error)
+        let (id, built, state, droppable) = owner::call(owner::Class::Program, || unsafe {
+            let id = u.fn_id(FnKey::Inst(def, Vec::new()));
+            let built = compile_fn(up, id).map_err(|e| format!("compile: {e:?}"))
+                .and_then(|c| u.install(id, &c.0, &c.2, c.1, 0).map(|_| ()).map_err(|e| format!("install: {e:?}")))
+                .and_then(|_| build_rir(up, id).map(|_| ()).map_err(|e| format!("build_rir: {e:?}")));
+            let f = &u.fns[id as usize];
+            (id, built, (f.compiled, f.building, f.inflight.load(Ordering::Acquire)), f.rir.is_some() && !inline_source_wanted(&u, id, false))
+        });
+        built.unwrap();
+        assert_eq!(state, (true, false, false), "the slot is compiled, not building, not in flight");
+        assert!(droppable, "its lowered body is the settle's to drop: drop_completed_body reaches the tier checks when jobs are enabled");
+        let probe = |released: bool| {
+            let (sites, code) = (u.sites.clone(), u.code.clone());
+            std::thread::spawn(move || {
+                let start = std::time::Instant::now();
+                loop {
+                    let jit = [sites.try_lock().is_ok(), if released { code.try_write().is_ok() } else { code.try_read().is_ok() },
+                        queue::queue().try_lock().is_ok(), queue::AHEAD_INBOX.try_lock().is_ok(),
+                        TIER_ACTIVE.try_lock().is_ok(), O2_SEEN.try_lock().is_ok(), crate::harness::reach::fork_lock_free()];
+                    let vfs = crate::vfs::fork_locks_available(released);
+                    if !released || (jit, vfs) == ([true; 7], [true; 7]) || start.elapsed().as_secs() >= 10 {
+                        break (jit, vfs);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }).join().unwrap()
+        };
+        fork_prepare();
+        let during = probe(false);
+        fork_parent();
+        assert_eq!(during, ([false; 7], [false; 7]), "prepare must hold every JIT and VFS lock");
+        assert_eq!(probe(true), ([true; 7], [true; 7]), "parent must release every JIT and VFS lock");
+
+        let (stage, progress) = std::sync::mpsc::channel();
+        let address = up as usize;
+        queue::fork_child();
+        let q = queue::queue().lock().unwrap();
+        let active = TIER_ACTIVE.lock().unwrap();
+        let worker = std::thread::spawn(move || {
+            let empty = queue::tiers().is_empty();
+            stage.send(empty).unwrap();
+            owner::call(owner::Class::Program, || unsafe { drop_completed_body(&mut *(address as *mut Unit), id) });
+            stage.send(true).unwrap();
+        });
+        let bound = std::time::Duration::from_secs(10);
+        let tiers = progress.recv_timeout(bound);
+        let dropped = tiers.is_ok() && progress.recv_timeout(bound).is_ok();
+        drop(active);
+        drop(q);
+        let joined = worker.join();
+        queue::leave_child_for_test();
+        joined.unwrap();
+        assert!(tiers.expect("fork-child tiers blocked on QUEUE"), "fork-child tiers must be empty");
+        assert!(dropped, "fork-child drop_completed_body blocked on TIER_ACTIVE");
+        assert!(u.fns[id as usize].rir.is_some(), "a fork child keeps the completed slot's lowered body");
+        drop(u);
+    }
+    #[cfg(not(unix))]
+    drop(u);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The run monitor's settle sweep runs in steps, one owner request each (JITOWNER: one request
 /// over every slot held the owner 10-50 ms while a large app's UI dragged on a cold start): a main-thread
 /// request that comes during a step is served when that step ends, while the sweep still has steps to go,
@@ -1817,6 +2330,90 @@ fn a_settle_sweep_lets_main_through_between_steps() {
     drop(u);
 }
 
+/// SPEC-V: an O3 build of verified code that meets a twin among its candidates keeps the call and
+/// waits for nothing. The twin comes in with a callee whose body was lowered before its verdict and
+/// still names it. A twin's flag never clears, so the wait the build took for it never ended:
+/// `makepad live`'s settle (o3_settled) never came, and why-tier said the root waited for an
+/// "unverifiable" callee (an app's live simulation, 11-18: its stepper waited for 3 all session).
+#[test]
+fn a_twin_left_out_of_a_verified_build_holds_no_settle() {
+    const CHILD: &str = "RELAX_TWIN_SETTLE_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let output = crate::test_child::output(std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "jit::settle_tests::a_twin_left_out_of_a_verified_build_holds_no_settle", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1").env("RELAX_GANDALF_ALL", "0"));
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    CHECK_FIRST.store(false, Ordering::Relaxed);
+    SPECV_HOLD.store(1, Ordering::Relaxed);
+    std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+    let dir = std::env::temp_dir().join(format!("relax-twin-settle-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("app/src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
+    std::fs::write(dir.join("app/Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    std::fs::write(dir.join("app/src/lib.rs"), "#[inline(never)] pub fn leaf(a: &mut u32, b: &u32) -> u32 { *a += *b; *a }\n\
+        pub fn inner(out: &mut u32) { let mut x = 1u32; let y = 2u32; *out = leaf(&mut x, &y); }\n\
+        pub fn outer(out: &mut u32) { inner(out); *out += 1; }\n").unwrap();
+    let app = dir.join("app/src/lib.rs").to_string_lossy().into_owned();
+    let session = std::sync::Arc::new(crate::Session::default());
+    let (prog, core, app_crate) = crate::load_with_std(&session, &app, "twin_settle", false).unwrap();
+    let graph = format!(r#"{{"units":[{{"pkg_id":"path+file://{}/app#app@0.1.0","target":{{"name":"app","src_path":{}}}}}]}}"#, dir.display().to_string().replace('\\', "\\\\"), crate::diag::quote(&app));
+    let roots = crate::reload::gandalf_app_roots(&crate::unitgraph::Units::from_json(graph.as_bytes()).unwrap(), dir.join("app").to_str().unwrap());
+    let find = |name: &str| prog.defs.iter().enumerate().find_map(|(i, d)| {
+        let id = DefId(i as u32);
+        (d.krate == app_crate && prog.name(id) == name).then_some(id)
+    }).unwrap();
+    let (leaf_def, inner_def, outer_def) = (find("leaf"), find("inner"), find("outer"));
+    let mut tcx = Tcx::new();
+    tcx.collect(&prog);
+    crate::borrowck::event::set_app_scope(roots);
+    let mut u = Unit::new(prog, tcx, core);
+    let up = &mut *u as *mut Unit;
+    crate::syms::set_unit(up);
+    let (leaf, inner, outer, inner_entry) = crate::owner::call(crate::owner::Class::Program, || {
+        let (l, i, o) = (u.fn_id(FnKey::Inst(leaf_def, vec![])), u.fn_id(FnKey::Inst(inner_def, vec![])), u.fn_id(FnKey::Inst(outer_def, vec![])));
+        (l, i, o, u.entry(i))
+    });
+    let call = |entry: u64, want: u32, label: &str| {
+        let mut result = 0u32;
+        unsafe { call_jit(up, entry, &mut result as *mut u32 as u64) }.unwrap_or_else(|p| panic!("JIT call panicked: {}", p.message));
+        assert_eq!(result, want, "{label}");
+    };
+    // held verdicts: `inner` is lowered as unverified code, its call going to leaf's twin
+    call(inner_entry, 3, "inner, unverified");
+    let twin = u.plain_twin_of(leaf).expect("inner's call made leaf's twin");
+    assert!(u.fns[inner as usize].rir.as_ref().is_some_and(|r| r.plain_calls), "inner's lowering calls the twin");
+    // every verdict comes clean (outer never ran: its check is asked for); inner's flag clears, its
+    // lowering still names the twin
+    specv_release();
+    crate::owner::call(crate::owner::Class::Program, || unsafe { prioritize_verdicts(up, &[outer]) });
+    let t0 = std::time::Instant::now();
+    while ![leaf, inner, outer].iter().all(|&i| u.verdict_clean(i)) {
+        crate::borrowck::settle().recv().unwrap();
+        assert!(t0.elapsed().as_secs() < 20, "no clean verdicts");
+    }
+    assert!(u.refresh_verified(inner));
+    assert!(u.fns[inner as usize].rir.as_ref().is_some_and(|r| r.plain_calls), "the test needs inner's lowering from before its verdict");
+    assert!(u.fns[twin as usize].unverified.load(Ordering::Relaxed), "a twin stays flagged");
+    // outer runs as verified code. Its O3 snapshot meets the twin among its candidates (in an app, a
+    // callee whose body was lowered before its verdict still names it): the twin stays a call, and
+    // the build waits for no verdict
+    let outer_entry = crate::owner::call(crate::owner::Class::Program, || u.entry(outer));
+    call(outer_entry, 4, "outer, verified");
+    assert!(!u.fns[outer as usize].unverified.load(Ordering::Relaxed), "outer is verified code");
+    let rir = u.fns[outer as usize].rir.clone().expect("outer's RIR");
+    let views: std::collections::HashMap<u32, O3View> = [(twin, o3_view(&u, twin))].into_iter().collect();
+    let mut a = crate::owner::call(crate::owner::Class::Program, || unsafe { o3_assemble(up, owner_front(up), outer, &rir, &[twin], &views, false) });
+    assert!(!a.snap.iter().any(|x| x.0 == twin), "verified code never inlines a twin");
+    crate::owner::call(crate::owner::Class::Program, || unsafe { o3_assemble_owner(up, &unit_session(up).options, &mut a) });
+    assert!(a.unverified_left.is_empty(), "the build waits for no verdict: {:?}", a.unverified_left);
+    let left: Vec<u32> = UNVERIFIED_LEFT.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|x| x.0 == up as usize && x.2 == outer).map(|x| x.1).collect();
+    assert!(left.is_empty(), "outer waits for no verdict (o3_settled reads this): {left:?}, twin #{twin}");
+    std::mem::forget(u);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// SPEC-V: a twin that turns hot asks for its base's verdict then: the base's check is the next one
 /// the background checker runs (RANK_HOT, no check ahead of it), from the pool worker's pick after
 /// its inbox drain (prioritize_hot_verdicts). A twin has no owner of its own, so it asked for
@@ -1847,7 +2444,7 @@ fn hot_twin_asks_for_its_base_verdict() {
     let app = dir.join("app/src/lib.rs").to_string_lossy().into_owned();
     let session = std::sync::Arc::new(crate::Session::default());
     let (prog, core, app_crate) = crate::load_with_std(&session, &app, "hot_twin_verdict", false).unwrap();
-    let graph = format!(r#"{{"units":[{{"pkg_id":"path+file://{}/app#app@0.1.0","target":{{"name":"app","src_path":{}}}}}]}}"#, dir.display(), crate::diag::quote(&app));
+    let graph = format!(r#"{{"units":[{{"pkg_id":"path+file://{}/app#app@0.1.0","target":{{"name":"app","src_path":{}}}}}]}}"#, dir.display().to_string().replace('\\', "\\\\"), crate::diag::quote(&app));
     let roots = crate::reload::gandalf_app_roots(&crate::unitgraph::Units::from_json(graph.as_bytes()).unwrap(), dir.join("app").to_str().unwrap());
     let find = |name: &str| prog.defs.iter().enumerate().find_map(|(i, d)| {
         let id = DefId(i as u32);
@@ -1886,6 +2483,38 @@ fn hot_twin_asks_for_its_base_verdict() {
     drain_tier_inbox();
     prioritize_hot_verdicts();
     assert_eq!(place(), Some((crate::borrowck::lazy::RANK_HOT, 0)), "mid's check is the checker's next");
+    std::mem::forget(u);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A settle that comes while the collected program is captured gives way and takes no front
+/// write: the capture holds its front read for seconds and starts over for a waiting writer, and
+/// the monitor asks the settle again next round. Settles every 330 ms (RELAX_SETTLE_STRESS) had a
+/// 2.6 s capture start over 183 times, and the settle rebuild, which waits for the run's
+/// collected image, never ran.
+#[test]
+fn a_settle_gives_way_to_the_collected_capture() {
+    isolated_test!(a_settle_gives_way_to_the_collected_capture);
+    crate::borrowck::lazy::disable_gandalf();
+    let dir = std::env::temp_dir().join(format!("relax-settle-capture-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("lib.rs");
+    std::fs::write(&path, "#![no_std]\npub fn one() -> u32 { 1 }").unwrap();
+    let session = std::sync::Arc::new(crate::Session::default());
+    let mut prog = Program::new(&session);
+    prog.load_crate("settle_capture", path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
+    let mut tcx = Tcx::new();
+    tcx.collect(&prog);
+    let mut u = Unit::new(prog, tcx, 0);
+    let up = &mut *u as *mut Unit;
+    let epoch = front_epoch();
+    {
+        let _capture = crate::run::CaptureLive::enter();
+        assert!(!unsafe { crate::run::settle_pass(up) }, "a settle during the capture gives way");
+        assert_eq!(front_epoch(), epoch, "a settle during the capture took no front write");
+    }
+    unsafe { crate::run::settle_pass(up) };
+    assert!(front_epoch() > epoch, "with no capture under way the settle takes the front write");
     std::mem::forget(u);
     std::fs::remove_dir_all(dir).unwrap();
 }

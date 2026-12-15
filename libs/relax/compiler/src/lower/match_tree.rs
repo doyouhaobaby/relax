@@ -182,16 +182,17 @@ impl<'a> Lcx<'a> {
         let ast = self.ast();
         let mut out = Vec::new();
         match ast.pat(pat) {
-            Pat::TupleStruct(_, v) => {
+            Pat::TupleStruct(r) => {
+                let fields = ast.list(ast.row(*r).fields);
                 let n = self.variant_len(ty, vi);
-                let idx = seq_indices(ast, ast.list(*v), n);
+                let idx = seq_indices(ast, fields, n);
                 for (pi, fi) in idx {
                     let (fp, ft) = self.project(place, ty, vi, fi);
-                    out.push(Ob { place: fp, ty: ft, pat: ast.list(*v)[pi] });
+                    out.push(Ob { place: fp, ty: ft, pat: fields[pi] });
                 }
             }
-            Pat::Struct(_, _, fields) => {
-                for fp in ast.list(*fields) {
+            Pat::Struct(r) => {
+                for fp in ast.list(ast.row(*r).fields()) {
                     let fname = {
                         let tx = self.ident_text(fp.name);
                         match crate::ast::tuple_index(tx).ok_or(()) {
@@ -230,7 +231,7 @@ impl<'a> Lcx<'a> {
 
     /// The value of a literal / constant pattern expression of integer-like type `ty`.
     fn dt_const_int(&mut self, e: ExprId, ty: TyId) -> Option<i128> {
-        if let ExprKind::Unary(UnOp::Neg, inner) = self.ast().expr(e).kind {
+        if let ExprKind::Unary(UnOp::Neg, inner) = self.ast().expr(e).kind() {
             return self.dt_const_int(inner, ty).map(|v| -v);
         }
         let v = self.lower_expr_coerced(e, ty);
@@ -368,7 +369,7 @@ impl<'a> Lcx<'a> {
                     }
                 }
                 if all_ints {
-                    merged.sort();
+                    merged.sort_unstable();
                     let mut m: Vec<(i128, i128)> = Vec::new();
                     for (lo, hi) in merged {
                         match m.last_mut() {
@@ -506,7 +507,7 @@ impl<'a> Lcx<'a> {
                 }
             }
         }
-        points.sort();
+        points.sort_unstable();
         points.dedup();
         // cells: [points[i], points[i+1] - 1], the last up to dmax; rows per cell
         let mut kids: Vec<(Vec<u32>, u32, Vec<(i128, i128)>, Vec<DRow>)> = Vec::new(); // (row ids, block, ranges, rows)
@@ -552,7 +553,7 @@ impl<'a> Lcx<'a> {
                 }
             }
         }
-        tests.sort();
+        tests.sort_unstable();
         let kc = |x: i128| x as i64;
         for (i, &(lo, hi, to)) in tests.iter().enumerate() {
             let next = if i + 1 == tests.len() { default } else { self.f.block() };

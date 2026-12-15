@@ -143,40 +143,42 @@ pub fn idoms(f: &Func) -> Vec<u32> {
     // reverse postorder
     let mut rpo: Vec<u32> = Vec::with_capacity(n);
     let mut seen = vec![false; n];
-    let mut stack: Vec<(u32, u8)> = Vec::with_capacity(2 * n);
-    stack.push((0, 0));
-    while let Some((b, st)) = stack.pop() {
-        if st == 0 {
-            if seen[b as usize] {
-                continue;
-            }
-            seen[b as usize] = true;
-            stack.push((b, 1));
-            // pushed in reverse: the first successor is visited first
-            let succ: Vec<u32> = succs_of(b).collect();
-            for t in succ.iter().rev() {
-                stack.push((*t, 0));
-            }
-        } else {
+    let mut stack: Vec<(u32, bool)> = Vec::with_capacity(2 * n);
+    stack.push((0, false));
+    while let Some((b, done)) = stack.pop() {
+        if done {
             rpo.push(b);
+        } else if !std::mem::replace(&mut seen[b as usize], true) {
+            stack.push((b, true));
+            // pushed, then reversed in place: the first successor is visited first
+            let at = stack.len();
+            stack.extend(succs_of(b).map(|t| (t, false)));
+            stack[at..].reverse();
         }
     }
     rpo.reverse();
-    let mut order = vec![u32::MAX; n];
+    // one table: per block its reverse-postorder number, then the predecessor offsets, then the
+    // fill cursors
+    let mut table = vec![0u32; 3 * n + 2];
+    let (order, rest) = table.split_at_mut(n);
+    let (pred_off, fill) = rest.split_at_mut(n + 1);
+    order.fill(u32::MAX);
     for (i, b) in rpo.iter().enumerate() {
         order[*b as usize] = i as u32;
     }
     // predecessors in reverse postorder, flat (pred_off[b]..pred_off[b + 1])
-    let mut pred_off = vec![0u32; n + 1];
+    // whether an edge goes back (or stays) in reverse postorder: a loop
+    let mut retreats = false;
     for &b in &rpo {
         for t in succs_of(b) {
             pred_off[t as usize + 1] += 1;
+            retreats |= order[t as usize] <= order[b as usize];
         }
     }
     for i in 0..n {
         pred_off[i + 1] += pred_off[i];
     }
-    let mut fill = pred_off.clone();
+    fill.copy_from_slice(pred_off);
     let mut preds = vec![0u32; pred_off[n] as usize];
     for &b in &rpo {
         for t in succs_of(b) {
@@ -212,7 +214,8 @@ pub fn idoms(f: &Func) -> Vec<u32> {
             }
             if new != u32::MAX && idom[b as usize] != new {
                 idom[b as usize] = new;
-                changed = true;
+                // without a retreating edge every predecessor was final when read
+                changed = retreats;
             }
         }
     }

@@ -130,7 +130,7 @@ fn borrow(g: &mut Gen, s: &Src) {
     match s {
         Src::Expr(e) => tg!(g; & #expr(*e)),
         Src::RefTmp => tg!(g; && __relax_tmp),
-        Src::Capture(n, at) => tg!(g; & #word_at(n, *at)),
+        Src::Capture(n, at) => tg!(g; & #ident_at(n, *at)),
         Src::Local(t) => tg!(g; & (#word(t))),
         Src::Call0(t) => tg!(g; & (#word(t) ! ())),
         Src::Nested(b) => tg!(g; & (#append(b))),
@@ -148,11 +148,11 @@ impl<'a> Parser<'a> {
         if !s2 {
             return Ok(None);
         }
-        let (nlo, nhi) = match self.ast.segs(path.segs).last() {
-            Some(s) => (s.name.lo, s.name.hi),
+        let ident = match self.ast.segs(path.segs).last() {
+            Some(s) => self.ast.seg_name(*s),
             None => return Ok(None),
         };
-        let mut name = String::from_utf8_lossy(self.bytes(nlo, nhi)).into_owned();
+        let mut name = String::from_utf8_lossy(self.bytes(ident.lo, ident.hi)).into_owned();
         if path.segs.len() > 1 || path.global() {
             let segs = self.ast.segs(path.segs);
             let mut full = Vec::new();
@@ -166,7 +166,7 @@ impl<'a> Parser<'a> {
         if !is_builtin(name.as_bytes()) { return Ok(None); }
         // rustc_resolve: `#[no_implicit_prelude]` (edition 2018 and later) takes the std prelude's macros away
         if self.no_prelude_hides(path, &name) {
-            return Err(PErr { pos: nlo, msg: format!("cannot find macro `{name}` in this scope") });
+            return Err(PErr { pos: ident.lo, msg: format!("cannot find macro `{name}` in this scope") });
         }
         let save = self.pos;
         self.pos = toks.lo as usize;
@@ -911,17 +911,17 @@ impl<'a> Parser<'a> {
             _ => return None,
         };
         loop {
-            match &self.ast.expr(e).kind {
+            match &self.ast.expr(e).kind() {
                 ExprKind::Paren(x) | ExprKind::AddrOf(false, false, x) => e = *x,
                 _ => break,
             }
         }
         let ex = self.ast.expr(e);
-        let kind = match &ex.kind {
+        let kind = match &ex.kind() {
             ExprKind::Lit(k) => k.clone(),
             _ => return None,
         };
-        let text = String::from_utf8_lossy(self.bytes(ex.lo, ex.hi)).into_owned();
+        let text = String::from_utf8_lossy(self.bytes(ex.lo, self.ast.expr_hi(e))).into_owned();
         match kind {
             LitKind::Str | LitKind::RawStr => Some(crate::lit::unescape_str(&text)),
             LitKind::Int => {
@@ -982,8 +982,7 @@ impl<'a> Parser<'a> {
             if let Some(&&(at, e)) = interps.peek() {
                 if at as usize == i {
                     interps.next();
-                    let x = self.ast.expr(e);
-                    let (lo, hi) = (x.lo, x.hi);
+                    let (lo, hi) = self.ast.expr_span(e);
                     self.interp.insert(self.toks.len() as u32, e);
                     self.toks.push(Tok { kind: T::Interp, lo, hi });
                     continue;
@@ -1074,7 +1073,13 @@ fn arg_ref(a: &str) -> Result<ArgRef, String> {
     if let Ok(n) = a.parse::<usize>() {
         return Ok(ArgRef::Index(n));
     }
-    let a = a.strip_prefix("r#").unwrap_or(a);
+    // (rustc_parse_format `position` and `word`: a raw identifier and a lone `_` are no names)
+    if a.starts_with("r#") {
+        return Err("invalid format string: raw identifiers are not supported".to_string());
+    }
+    if a == "_" {
+        return Err("invalid format string: invalid argument name `_`".to_string());
+    }
     let ok = a.chars().next().map_or(false, |c| c.is_alphabetic() || c == '_') && a.chars().all(|c| c.is_alphanumeric() || c == '_');
     if !ok {
         return Err(format!("invalid format argument `{}` -- use a name, an index or nothing", a));

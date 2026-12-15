@@ -55,6 +55,9 @@ pub struct ProvidedCrate {
     pub name: String,
     /// key (`type_name` of the fn item; a handle's trait ops `<path as Clone>::clone` ..) -> op
     pub shims: HashMap<String, Shim>,
+    /// each op's [`key_tail`] -> its key: the op a fn is when its key reads another path
+    /// (jit.rs warn_unbound_op)
+    pub op_tails: HashMap<String, String>,
     /// opaque handles by def path: (size, align, drop, a struct's field offsets in declaration
     /// order: same_layout_handles, primitive-repr enum layout table)
     pub types: HashMap<String, (u64, u64, Option<DropFn>, &'static [u64], &'static [u64])>,
@@ -67,6 +70,10 @@ pub struct ProvidedCrate {
     pub per_side: std::collections::HashSet<String>,
     /// Statics marked bare `#[relax_api]`, by def path: (the loader's address, rustc's size, align).
     pub shared: HashMap<String, (usize, u64, u64)>,
+    /// Fns and statics only the loader's code uses (`#[relax_api(loader = "..")]`), by key (a fn's
+    /// `type_name`, a static's def path): the text of JIT code's error at a call, fn pointer or
+    /// read of one (lower.rs check_loader_only, static_use). Read from `table`.
+    pub loader: HashMap<String, &'static str>,
     pub last_panic: LastPanicFn,
     /// the source identity rustc built it from (srchash.rs; the loader's build.rs): what
     /// check_sources compares the program's copy of the crate with
@@ -82,9 +89,17 @@ pub struct ProvidedCrate {
     pub table: Vec<&'static relax_api::Entry>,
 }
 
+impl ProvidedCrate {
+    /// Whether one of the crate's ops is marked `run`: what it allocates is the program's, so a
+    /// program with a `#[global_allocator]` has its allocator probed and routed to (domain.rs).
+    pub fn runs_in_program(&self) -> bool {
+        self.table.iter().any(|e| e.kind == relax_api::OP && e.run)
+    }
+}
+
 impl Clone for ProvidedCrate {
     fn clone(&self) -> Self {
-        ProvidedCrate { name: self.name.clone(), shims: self.shims.clone(), types: self.types.clone(), layouts: self.layouts.clone(), per_side: self.per_side.clone(), shared: self.shared.clone(), last_panic: self.last_panic, source: self.source, binding: self.binding, manifest: self.manifest, table: self.table.clone() }
+        ProvidedCrate { name: self.name.clone(), shims: self.shims.clone(), op_tails: self.op_tails.clone(), types: self.types.clone(), layouts: self.layouts.clone(), per_side: self.per_side.clone(), shared: self.shared.clone(), loader: self.loader.clone(), last_panic: self.last_panic, source: self.source, binding: self.binding, manifest: self.manifest, table: self.table.clone() }
     }
 }
 
@@ -120,17 +135,19 @@ pub fn register(
     table: Vec<&'static relax_api::Entry>,
 ) {
     let name = name.replace('-', "_");
-    let binding = binding_identity(&name, &shims, &types, &layouts, &per_side, &shared);
-    REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).push(ProvidedCrate { name, shims, types, layouts, per_side, shared, last_panic, source, binding, manifest, table });
+    let loader: HashMap<String, &'static str> = table.iter().filter(|e| e.kind == relax_api::LOADER).map(|e| (norm((e.key)()), (e.sig)())).collect();
+    let binding = binding_identity(&name, &shims, &types, &layouts, &per_side, &shared, &loader);
+    let op_tails = shims.keys().map(|k| (key_tail(k), k.clone())).collect();
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).push(ProvidedCrate { name, shims, op_tails, types, layouts, per_side, shared, loader, last_panic, source, binding, manifest, table });
 }
 
 /// The identity of what JIT code depends on in a provided crate beyond its source text (which
 /// the interface fingerprints and body keys already cover, as for any crate): which fns are
 /// bound and their rustc signatures and argument layouts (the bridge bodies, lower.rs
 /// bridge_func, call shims by symbol), the opaque handles' rustc size, align, drop and field
-/// offsets, the plain types' rustc layouts, and the per-side/shared statics with shared rustc
-/// sizes and alignments (never addresses, which differ per process), and the binary's Option
-/// layout table. The program's copy of the crate is the loader's own source (check_sources),
+/// offsets, the plain types' rustc layouts, the per-side/shared statics with shared rustc
+/// sizes and alignments (never addresses, which differ per process), the items kept for the
+/// loader with their texts (a use of one is an error), and the binary's Option layout table. The program's copy of the crate is the loader's own source (check_sources),
 /// so a change of these follows a source
 /// change; a change of the crate's native fn bodies alone (a HAL fix) keeps them, and with them
 /// every stored build of the code above the crate.
@@ -141,6 +158,7 @@ fn binding_identity(
     layouts: &HashMap<String, (u64, u64, &'static [u64], &'static [u64])>,
     per_side: &std::collections::HashSet<String>,
     shared: &HashMap<String, (usize, u64, u64)>,
+    loader: &HashMap<String, &'static str>,
 ) -> u64 {
     let mut h = crate::sip::Sip128::new();
     h.str("provided-binding");
@@ -196,6 +214,13 @@ fn binding_identity(
         h.str(k);
         h.u64(*size);
         h.u64(*align);
+    }
+    let mut keys: Vec<&String> = loader.keys().collect();
+    keys.sort_unstable();
+    h.u32(keys.len() as u32);
+    for k in keys {
+        h.str(k);
+        h.str(loader[k]);
     }
     let options = OPTION_LAYOUTS.get();
     let mut keys: Vec<&String> = options.into_iter().flat_map(|m| m.keys()).collect();
@@ -647,6 +672,20 @@ pub fn read_identity_files(pkgs: &[crate::srchash::SrcPkg]) {
     }
 }
 
+/// Every registered crate's `(name, binding)` (`ProvidedCrate::binding`), sorted by name: what
+/// JIT code sees of the loader's provided crates, readable before any program is loaded (a boot
+/// cache probe keys its host ABI on it; `take_for` needs a loaded program).
+pub fn binding_identities() -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| (p.name.clone(), p.binding)).collect();
+    out.sort();
+    out
+}
+
+/// The names of every crate the loader registered (`makepad_script`).
+pub(crate) fn registered_names() -> Vec<String> {
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| p.name.clone()).collect()
+}
+
 /// The loader's provided crates present in a source-only program, matched by name as
 /// `take_for` matches them, without a source-identity check or any host binding table.
 pub(crate) fn registered_in(prog: &Program) -> Vec<u32> {
@@ -773,6 +812,9 @@ pub fn static_use(u: &crate::jit::Unit, d: DefId, t: TyId) -> StaticUse {
     let Some((_, p)) = u.provided.iter().find(|(k, _)| *k == krate) else { return StaticUse::NotProvided };
     let path = prog.def_path(d);
     let key = norm(&path);
+    if let Some(text) = p.loader.get(&key) {
+        return StaticUse::Refused(format!("static `{path}` of provided crate `{}` is the loader's alone (#[relax_api(loader)]): {text}", p.name));
+    }
     let class_2 = || {
         let ts = crate::typeck::ty_to_string(false, prog, tcx, t);
         if let Some(reason) = option_layout_reason(prog, tcx, t) {
@@ -1097,7 +1139,7 @@ pub(crate) fn option_entry_rows(prog: &Program, tcx: &Tcx, krate: u32, covered: 
                     types.push(match receiver { SelfParam::Typed(_, t) => Some(t), _ => None });
                 }
                 types.extend(ast.list(written.params).iter().map(|p| Some(p.ty)));
-                for (j, &t) in sig.params.iter().enumerate() {
+                for (j, &t) in sig.params(&tcx.tys).iter().enumerate() {
                     roots.push((t, types.get(j).copied().flatten(), item.lo));
                 }
                 roots.push((sig.ret, written.ret.get(), item.lo));
@@ -1148,11 +1190,11 @@ pub(crate) fn option_entry_rows(prog: &Program, tcx: &Tcx, krate: u32, covered: 
                     };
                     if let Some(p) = path {
                         if let Some(seg) = ast.segs(p.segs).last() {
-                            if let Some(crate::ast::GenericArgs::Angle(args)) = ast.gargs(seg.args()) {
-                                for a in ast.list(*args) {
-                                    match a {
-                                        crate::ast::GenericArg::Type(t) => spellings.push(Some(*t)),
-                                        crate::ast::GenericArg::Const(_) => spellings.push(None),
+                            if let Some(crate::ast::GenericArgsKind::Angle(args)) = ast.gargs_kind(ast.seg_args(*seg)) {
+                                for a in ast.list(args) {
+                                    match a.kind() {
+                                        crate::ast::GenericArgKind::Type(t) => spellings.push(Some(t)),
+                                        crate::ast::GenericArgKind::Const(_) => spellings.push(None),
                                         _ => {}
                                     }
                                 }
@@ -1218,9 +1260,9 @@ fn option_entry_path(path: &str) -> String {
 
 /// The actual payload text of a resolved Option path. Aliases fall back to Relax's name.
 fn option_payload_spelling(file: &crate::parser::ParsedFile, path: &crate::ast::Path) -> Option<String> {
-    let seg = file.ast.segs(path.segs).last()?;
-    let (toks, base) = file.part_at(seg.name.lo).map_or((&file.toks, 0), |p| (&p.toks, p.tok_base));
-    let start = toks.iter().position(|t| t.lo == seg.name.lo)?;
+    let name = file.ast.seg_name(*file.ast.segs(path.segs).last()?);
+    let (toks, base) = file.part_at(name.lo).map_or((&file.toks, 0), |p| (&p.toks, p.tok_base));
+    let start = toks.iter().position(|t| t.lo == name.lo)?;
     let open = base + start as u32 + 1;
     if file.tok_text(open) != "<" { return None; }
     let lo = file.tok(open).hi;
@@ -1324,12 +1366,12 @@ pub fn key(prog: &Program, tcx: &Tcx, d: DefId) -> String {
     let def = prog.def(d);
     let name = prog.syms.str(def.name);
     if def.parent != crate::program::NO_DEF && prog.def(def.parent).kind == DefKind::Impl {
-        if let Some(&st) = tcx.impl_self.get(&def.parent) {
+        if let Some(st) = tcx.impl_self(prog, def.parent) {
             let ty = crate::typeck::type_name(prog, tcx, st);
-            return norm(&match tcx.impl_trait.get(&def.parent) {
-                Some(&tr) => {
+            return norm(&match tcx.impl_trait(prog, def.parent) {
+                Some(tr) => {
                     let mut t = crate::typeck::item_path(prog, tcx, tr);
-                    if let Some(a) = tcx.impl_trait_args.get(&def.parent).filter(|a| !a.is_empty()) {
+                    if let Some(a) = Some(tcx.impl_trait_args(prog, def.parent)).filter(|a| !a.is_empty()) {
                         t.push_str(&format!("<{}>", a.iter().map(|x| crate::typeck::type_name(prog, tcx, *x)).collect::<Vec<_>>().join(", ")));
                     }
                     format!("<{} as {}>::{}", ty, t, name)
@@ -1339,6 +1381,20 @@ pub fn key(prog: &Program, tcx: &Tcx, d: DefId) -> String {
         }
     }
     norm(&crate::typeck::item_path(prog, tcx, d))
+}
+
+/// An op key's owner and trait, each by its last segment, and its name ([`norm`]ed keys:
+/// `<makepad_hal::world::Hal>::new` is `Hal::new`, `<a::Hal as core::Clone>::clone`
+/// `Hal as Clone::clone`, `makepad_hal::a11y::dispatch_ui` `a11y::dispatch_ui`): what two spellings
+/// of one op's key share when they name its paths differently.
+pub fn key_tail(key: &str) -> String {
+    let Some((owner, name)) = key.rsplit_once("::") else { return key.to_string() };
+    let owner = owner.strip_prefix('<').unwrap_or(owner);
+    let last = |p: &str| p.split(['<', '>']).next().unwrap_or(p).rsplit("::").next().unwrap_or("").to_string();
+    match owner.split_once(" as ") {
+        Some((ty, tr)) => format!("{} as {}::{}", last(ty), last(tr), name),
+        None => format!("{}::{}", last(owner), name),
+    }
 }
 
 /// A key or signature as both sides compare it: no lifetimes, no spaces, no empty `<>` (rustc
@@ -1351,8 +1407,9 @@ pub fn norm(s: &str) -> String {
     for c in s.chars() {
         if c == ':' && out.ends_with(':') {
             for k in ["alloc:", "std:"] {
-                let at = out.len() - k.len();
-                if out.ends_with(k) && !out[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                // (`out` may be shorter than `k`: the length only once it ends with `k`)
+                let Some(at) = out.strip_suffix(k).map(str::len) else { continue };
+                if !out[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
                     out.truncate(at);
                     out.push_str("core:");
                     break;
@@ -1420,7 +1477,7 @@ pub fn opaque_method_key(prog: &Program, d: DefId, method: &str) -> String {
 /// source, lifetimes and spacing dropped (rustc's side: the same of `#[relax_api]`'s record).
 pub fn sig(prog: &Program, tcx: &Tcx, d: DefId) -> String {
     let Some(s) = tcx.fn_sig(prog, d) else { return String::new() };
-    let params: Vec<String> = s.params.iter().map(|p| crate::typeck::type_name(prog, tcx, *p)).collect();
+    let params: Vec<String> = s.params(&tcx.tys).iter().map(|p| crate::typeck::type_name(prog, tcx, *p)).collect();
     let unit = matches!(tcx.tys.kind(s.ret), TyKind::Tuple(v) if v.is_empty());
     let unsafe_ = if s.header.safety == crate::types::Safety::Unsafe { "unsafe " } else { "" };
     let text = if unit { format!("{unsafe_}fn({})", params.join(", ")) } else { format!("{unsafe_}fn({}) -> {}", params.join(", "), crate::typeck::type_name(prog, tcx, s.ret)) };
@@ -1452,7 +1509,7 @@ pub fn sig_norm(s: &str) -> String {
 pub fn first_untrusted_signature_type(prog: &Program, tcx: &Tcx, krate: u32, d: DefId, opaque: &dyn Fn(DefId) -> bool) -> Option<TyId> {
     let s = tcx.fn_sig(prog, d)?;
     let crosses = |t: TyId| trusted(prog, tcx, krate, t, 0) || matches!(tcx.tys.kind(t), TyKind::Adt(d, a, _) if a.is_empty() && opaque(*d));
-    s.params.iter().chain(std::iter::once(&s.ret)).copied().find(|t| !crosses(*t))
+    s.params(&tcx.tys).iter().chain(std::iter::once(&s.ret)).copied().find(|t| !crosses(*t))
 }
 
 /// Why `d` (a fn of provided crate `krate`) is compiled from source instead of bound to a shim;
@@ -1466,7 +1523,7 @@ pub fn unbound_reason(prog: &Program, tcx: &Tcx, krate: u32, d: DefId, opaque: &
     if s.n_generics > 0 {
         return Some("generic");
     }
-    if s.header.abi.is_c_like() || s.header.c_variadic || s.track_caller {
+    if s.header.abi.is_c_like() || s.header.c_variadic || s.track_caller() {
         return Some("abi");
     }
     if crate::jit::inline_attrs(prog, d) & relax_codegen::opt::ATTR_ALWAYS != 0 {
@@ -1479,12 +1536,12 @@ pub fn unbound_reason(prog: &Program, tcx: &Tcx, krate: u32, d: DefId, opaque: &
     // Eq's derived assertion is a rustc-internal type-check helper, not a callable API.
     if parent.kind == DefKind::Impl
         && prog.syms.str(def.name) == "assert_fields_are_eq"
-        && tcx.impl_trait.get(&def.parent).is_some_and(|t| prog.def_path(*t) == "core::cmp::Eq")
+        && tcx.impl_trait(prog, def.parent).is_some_and(|t| prog.def_path(t) == "core::cmp::Eq")
     {
         return Some("Eq assertion (compiler internal)");
     }
     // `Drop::drop` runs inside the type's drop shim (rustc refuses an explicit call, E0040)
-    if parent.kind == DefKind::Impl && tcx.impl_trait.get(&def.parent).is_some_and(|t| tcx.lang_items.get(LangItem::Drop) == Some(*t)) {
+    if parent.kind == DefKind::Impl && tcx.impl_trait(prog, def.parent).is_some_and(|t| tcx.lang_items.get(LangItem::Drop) == Some(t)) {
         return Some("Drop::drop (in the drop shim)");
     }
     if let Some(t) = first_untrusted_signature_type(prog, tcx, krate, d, opaque) {
@@ -1520,7 +1577,7 @@ pub fn crossing_types(prog: &Program, tcx: &Tcx, krates: &[u32], bound: &dyn Fn(
             continue;
         }
         if let Some(sg) = tcx.fn_sig(prog, d) {
-            stack.extend(sg.params.iter().copied());
+            stack.extend(sg.params(&tcx.tys).iter().copied());
             stack.push(sg.ret);
         }
     }
@@ -1798,7 +1855,7 @@ pub(crate) fn same_layout_handles_with_reasons(prog: &Program, tcx: &Tcx, cands:
         }
     }
     let mut v: Vec<DefId> = ok.into_iter().collect();
-    v.sort_by_key(|d| d.0);
+    v.sort_unstable();
     (v, rejected)
 }
 
@@ -1851,6 +1908,41 @@ fn same_bytes(prog: &Program, tcx: &Tcx, krate: u32, t: TyId, ok: &dyn Fn(DefId)
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    /// The host bridge's keys name std's items by crate and last segment, `core` for std and alloc
+    /// alike, and leave other paths alone: a short or a global path among them (`a::b`, `::x`; their
+    /// first `::` overflowed the `alloc:` test's length in a debug build), an identifier that only
+    /// ends in `std`, and a path inside a type's brackets.
+    #[test]
+    fn norm_keys_std_items_by_crate_and_name() {
+        for (path, key) in [
+            ("std::vec::Vec", "core::Vec"),
+            ("alloc::string::String", "core::String"),
+            ("a::b", "a::b"),
+            ("::x", "::x"),
+            ("mystd::io::Read", "mystd::io::Read"),
+            ("Option<std::rc::Rc<u8>>", "Option<core::Rc<u8>>"),
+        ] {
+            assert_eq!(norm(path), key, "the key of {path}");
+        }
+    }
+
+    /// An op's key tail keeps the owner, the trait and the name by their last segments, so a key
+    /// that names the op's paths otherwise still finds it (jit.rs warn_unbound_op), and a method
+    /// of another trait does not.
+    #[test]
+    fn key_tails_name_an_op_by_its_last_segments() {
+        for (key, tail) in [
+            ("<makepad_hal::world::Hal>::new", "Hal::new"),
+            ("<makepad_hal::Hal>::new", "Hal::new"),
+            ("makepad_hal::a11y::dispatch_ui", "a11y::dispatch_ui"),
+            ("<a::Foo<core::String>>::get", "Foo::get"),
+            (&norm("<a::Hal as core::clone::Clone>::clone"), "Hal as Clone::clone"),
+            (&norm("<a::Hal as core::fmt::Debug>::clone"), "Hal as Debug::clone"),
+        ] {
+            assert_eq!(key_tail(key), tail, "the tail of {key}");
+        }
+    }
 
     #[test]
     fn option_layout_checks_every_tag_word() {

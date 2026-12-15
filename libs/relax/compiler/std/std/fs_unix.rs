@@ -5,6 +5,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_void, CStr};
+use super::{FileTimes, TryLockError, needs_write};
 use core::fmt;
 use core::mem::MaybeUninit;
 
@@ -92,10 +93,6 @@ fn cvt_r<F: FnMut() -> c_int>(mut f: F) -> io::Result<c_int> {
     }
 }
 
-fn needs_write() -> io::Error {
-    io::Error::from_string(io::ErrorKind::InvalidInput, String::from("creating or truncating a file requires write or append access"))
-}
-
 // ---- File
 
 pub struct File {
@@ -138,12 +135,12 @@ fn virtual_dir_fd() -> io::Result<OwnedFd> {
 
 #[derive(Clone, Debug)]
 pub struct OpenOptions {
-    read: bool,
-    write: bool,
-    append: bool,
-    truncate: bool,
-    create: bool,
-    create_new: bool,
+    pub(super) read: bool,
+    pub(super) write: bool,
+    pub(super) append: bool,
+    pub(super) truncate: bool,
+    pub(super) create: bool,
+    pub(super) create_new: bool,
     custom_flags: i32,
     mode: u32,
 }
@@ -151,30 +148,6 @@ pub struct OpenOptions {
 impl OpenOptions {
     pub fn new() -> OpenOptions {
         OpenOptions { read: false, write: false, append: false, truncate: false, create: false, create_new: false, custom_flags: 0, mode: 0o666 }
-    }
-    pub fn read(&mut self, read: bool) -> &mut OpenOptions {
-        self.read = read;
-        self
-    }
-    pub fn write(&mut self, write: bool) -> &mut OpenOptions {
-        self.write = write;
-        self
-    }
-    pub fn append(&mut self, append: bool) -> &mut OpenOptions {
-        self.append = append;
-        self
-    }
-    pub fn truncate(&mut self, truncate: bool) -> &mut OpenOptions {
-        self.truncate = truncate;
-        self
-    }
-    pub fn create(&mut self, create: bool) -> &mut OpenOptions {
-        self.create = create;
-        self
-    }
-    pub fn create_new(&mut self, create_new: bool) -> &mut OpenOptions {
-        self.create_new = create_new;
-        self
     }
     pub(crate) fn set_mode(&mut self, mode: u32) {
         self.mode = mode;
@@ -193,6 +166,14 @@ impl OpenOptions {
             vfs::note(&abs, b'f');
             return match k {
                 vfs::Kind::File(stat) => {
+                    // a file the run wrote (its edits folder's copy, a folder mount's file) opens on
+                    // the disk, so its reader sees later writes, as it would natively. A file only
+                    // the repository's store holds reads from a copy: the run's own first write to
+                    // it makes the edits folder's copy, which a reader opened before does not see
+                    // (an overlay's copy-up). A held landing's file reads as every read of it does.
+                    if let Some(Ok(disk)) = vfs::edit_target(&*abs, vfs::Edit::Read) {
+                        return run_path_with_cstr(&disk, &|c| self.open_c(c));
+                    }
                     let data = vfs::read(&*abs)?;
                     let mut file = File { fd: virtual_fd()?, virtual_stat: None };
                     cvt_r(|| unsafe { sys::fchmod(file.raw(), 0o644 as sys::mode_t) })?;
@@ -203,13 +184,12 @@ impl OpenOptions {
                 }
                 // open(2) of a folder for reading succeeds on the disk (its reads fail EISDIR; a
                 // folder's fd is fsync'd to make its entries durable): the run's edits copy of the
-                // folder when there is one, else a folder fd of its own
+                // folder when there is one (its open's error is the answer, as natively), else, for
+                // a folder only the store holds, a folder fd of its own
                 vfs::Kind::Dir => {
                     self.access_mode()?;
                     if let Some(Ok(disk)) = vfs::edit_target(&*abs, vfs::Edit::Existing) {
-                        if let Ok(file) = run_path_with_cstr(&disk, &|c| self.open_c(c)) {
-                            return Ok(file);
-                        }
+                        return run_path_with_cstr(&disk, &|c| self.open_c(c));
                     }
                     Ok(File { fd: virtual_dir_fd()?, virtual_stat: None })
                 }
@@ -270,60 +250,13 @@ impl OpenOptions {
     }
 }
 
-impl Default for OpenOptions {
-    fn default() -> OpenOptions {
-        OpenOptions::new()
-    }
-}
-
-#[derive(Debug)]
-pub enum TryLockError {
-    Error(io::Error),
-    WouldBlock,
-}
-
-impl fmt::Display for TryLockError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            TryLockError::Error(_) => f.pad("lock acquisition failed due to I/O error"),
-            TryLockError::WouldBlock => f.pad("lock acquisition failed because the operation would block"),
-        }
-    }
-}
-
-impl core::error::Error for TryLockError {}
-
-impl From<TryLockError> for io::Error {
-    fn from(err: TryLockError) -> io::Error {
-        match err {
-            TryLockError::Error(e) => e,
-            TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
-        }
-    }
-}
-
 impl File {
-    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<File> {
-        OpenOptions::new().read(true).open(path.as_ref())
-    }
-    pub fn create<P: AsRef<Path>>(path: P) -> io::Result<File> {
-        OpenOptions::new().write(true).create(true).truncate(true).open(path.as_ref())
-    }
-    pub fn create_new<P: AsRef<Path>>(path: P) -> io::Result<File> {
-        OpenOptions::new().read(true).write(true).create_new(true).open(path.as_ref())
-    }
-    pub fn options() -> OpenOptions {
-        OpenOptions::new()
-    }
     fn raw(&self) -> c_int {
         self.fd.as_raw_fd()
     }
     pub fn sync_all(&self) -> io::Result<()> {
         cvt_r(|| unsafe { sys::fsync(self.raw()) })?;
         Ok(())
-    }
-    pub fn sync_data(&self) -> io::Result<()> {
-        self.sync_all()
     }
     pub fn set_len(&self, size: u64) -> io::Result<()> {
         if self.virtual_stat.is_some() {
@@ -355,9 +288,6 @@ impl File {
     pub fn set_times(&self, times: FileTimes) -> io::Result<()> {
         cvt(set_fd_times(self.raw(), &times))?;
         Ok(())
-    }
-    pub fn set_modified(&self, time: SystemTime) -> io::Result<()> {
-        self.set_times(FileTimes::new().set_modified(time))
     }
     pub fn lock(&self) -> io::Result<()> {
         cvt(unsafe { sys::flock(self.raw(), sys::os::LOCK_EX) })?;
@@ -410,6 +340,13 @@ impl File {
             Ok(r as usize)
         }
     }
+    /// One writev(2) of the buffers (real std's File::write_vectored)
+    fn write_vectored_raw(&self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        if self.virtual_stat.is_some() {
+            return Err(vfs::read_only());
+        }
+        io::fd_write_vectored(self.raw(), bufs)
+    }
     fn seek_raw(&self, pos: SeekFrom) -> io::Result<u64> {
         let (whence, off) = match pos {
             SeekFrom::Start(o) => (sys::SEEK_SET, o as i64),
@@ -437,45 +374,12 @@ impl File {
     }
 }
 
-impl Read for File {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.read_raw(buf)
-    }
-    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-        (&*self).read_to_end(buf)
-    }
-}
-
 impl Read for &File {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.read_raw(buf)
     }
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-        if let Some(n) = File::size_hint(*self) {
-            buf.reserve(n);
-        }
-        let start = buf.len();
-        let mut chunk = [0u8; 8 * 1024];
-        loop {
-            match self.read_raw(&mut chunk) {
-                Ok(0) => return Ok(buf.len() - start),
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                Err(e) => {
-                    if !e.is_interrupted() {
-                        return Err(e);
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl Write for File {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.write_raw(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        super::read_to_end(*self, buf, File::size_hint(*self))
     }
 }
 
@@ -483,14 +387,14 @@ impl Write for &File {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.write_raw(buf)
     }
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.write_vectored_raw(bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
-    }
-}
-
-impl Seek for File {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.seek_raw(pos)
     }
 }
 
@@ -567,15 +471,6 @@ impl Metadata {
     pub fn file_type(&self) -> FileType {
         FileType { mode: self.st.mode() }
     }
-    pub fn is_dir(&self) -> bool {
-        self.file_type().is_dir()
-    }
-    pub fn is_file(&self) -> bool {
-        self.file_type().is_file()
-    }
-    pub fn is_symlink(&self) -> bool {
-        self.file_type().is_symlink()
-    }
     pub fn len(&self) -> u64 {
         self.st.st_size as u64
     }
@@ -596,40 +491,6 @@ impl Metadata {
     }
     pub(crate) fn stat(&self) -> &stat_t {
         &self.st
-    }
-}
-
-impl fmt::Debug for Metadata {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("Metadata")
-            .field("file_type", &self.file_type())
-            .field("permissions", &self.permissions())
-            .field("len", &self.len())
-            .finish_non_exhaustive()
-    }
-}
-
-/// Times to set on a file (File::set_times); the creation time is set through
-/// std::os::darwin::fs::FileTimesExt.
-#[derive(Copy, Clone, Debug, Default)]
-pub struct FileTimes {
-    accessed: Option<SystemTime>,
-    modified: Option<SystemTime>,
-    #[cfg(target_vendor = "apple")]
-    pub(crate) created: Option<SystemTime>,
-}
-
-impl FileTimes {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn set_accessed(mut self, t: SystemTime) -> Self {
-        self.accessed = Some(t);
-        self
-    }
-    pub fn set_modified(mut self, t: SystemTime) -> Self {
-        self.modified = Some(t);
-        self
     }
 }
 
@@ -660,6 +521,7 @@ const UTIME_OMIT: i64 = (1 << 30) - 2;
 #[cfg(not(target_vendor = "apple"))]
 extern "C" {
     fn futimens(fd: c_int, times: *const FutimensSpec) -> c_int;
+    fn utimensat(dirfd: c_int, path: *const c_char, times: *const FutimensSpec, flags: c_int) -> c_int;
 }
 
 #[cfg(not(target_vendor = "apple"))]
@@ -699,6 +561,7 @@ const ATTR_CMN_ACCTIME: u32 = 0x0000_1000;
 #[cfg(target_vendor = "apple")]
 extern "C" {
     fn fsetattrlist(fd: c_int, attr_list: *mut c_void, attr_buf: *mut c_void, attr_buf_size: usize, options: u32) -> c_int;
+    fn setattrlist(path: *const c_char, attr_list: *mut c_void, attr_buf: *mut c_void, attr_buf_size: usize, options: u32) -> c_int;
 }
 
 /// real std sys/fs/unix.rs TimesAttrlist: the times that are set, in the attribute order
@@ -768,16 +631,6 @@ impl FileType {
     }
 }
 
-impl fmt::Debug for FileType {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("FileType")
-            .field("is_file", &self.is_file())
-            .field("is_dir", &self.is_dir())
-            .field("is_symlink", &self.is_symlink())
-            .finish_non_exhaustive()
-    }
-}
-
 impl Permissions {
     pub fn readonly(&self) -> bool {
         self.mode & 0o222 == 0
@@ -810,7 +663,7 @@ impl fmt::Debug for Permissions {
 
 pub struct ReadDir {
     dir: *mut c_void, // DIR*; null for a virtual folder
-    root: Arc<PathBuf>,
+    pub(super) root: Arc<PathBuf>,
     end: bool,
     /// a virtual folder's entries (name, is folder), taken from the back
     virt: Vec<(Vec<u8>, bool)>,
@@ -883,12 +736,6 @@ impl Drop for ReadDir {
     }
 }
 
-impl fmt::Debug for ReadDir {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_tuple("ReadDir").field(&*self.root).finish()
-    }
-}
-
 impl DirEntry {
     pub fn path(&self) -> PathBuf {
         self.root.join(OsStr::from_raw_bytes(&self.name))
@@ -917,33 +764,34 @@ impl DirEntry {
     }
 }
 
-impl fmt::Debug for DirEntry {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_tuple("DirEntry").field(&self.path()).finish()
-    }
-}
-
 #[derive(Debug)]
 pub struct DirBuilder {
     mode: u32,
-    recursive: bool,
+    pub(super) recursive: bool,
 }
 
 impl DirBuilder {
     pub fn new() -> DirBuilder {
         DirBuilder { mode: 0o777, recursive: false }
     }
-    pub fn recursive(&mut self, recursive: bool) -> &mut DirBuilder {
-        self.recursive = recursive;
-        self
-    }
     pub(crate) fn set_mode(&mut self, mode: u32) {
         self.mode = mode;
     }
+    /// In a virtual folder the folder is made in the edits folder, with every folder above it
+    /// it needs there; without one, the disk as before. A virtual folder is on no disk: a mkdir(2)
+    /// of the path as given made the overlay's virtual root on the box's disk (Town's confine
+    /// made `local/screencap` there at its start with a DirBuilder of mode 0o700), and the box
+    /// refused every other overlay lease while it stood (11-28).
     pub fn create<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
         let path = path.as_ref();
+        if let Some(Ok(disk)) = vfs::edit_target(path, vfs::Edit::Dir) {
+            return DirBuilder { mode: self.mode, recursive: true }.create_on_disk(&disk);
+        }
+        self.create_on_disk(path)
+    }
+    fn create_on_disk(&self, path: &Path) -> io::Result<()> {
         if self.recursive {
-            self.create_dir_all(path)
+            super::create_dir_all_with(path, &|p| self.mkdir(p))
         } else {
             self.mkdir(path)
         }
@@ -954,71 +802,9 @@ impl DirBuilder {
             Ok(())
         })
     }
-    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
-        if path == Path::new("") {
-            return Ok(());
-        }
-        match self.mkdir(path) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                if e.kind() != io::ErrorKind::NotFound {
-                    if path.is_dir() {
-                        return Ok(());
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        match path.parent() {
-            Some(p) => self.create_dir_all(p)?,
-            None => return Err(io::const_error!(io::ErrorKind::Uncategorized, "failed to create whole tree")),
-        }
-        match self.mkdir(path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                if path.is_dir() {
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            }
-        }
-    }
-}
-
-impl Default for DirBuilder {
-    fn default() -> DirBuilder {
-        DirBuilder::new()
-    }
 }
 
 // ---- free functions
-
-pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
-    if let Some((abs, vfs::Kind::File(_))) = vfs::kind(path.as_ref()) {
-        vfs::note(&abs, b'f');
-        return vfs::read(&*abs);
-    }
-    let mut file = File::open(path.as_ref())?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
-    if let Some((abs, vfs::Kind::File(_))) = vfs::kind(path.as_ref()) {
-        vfs::note(&abs, b'f');
-        return String::from_utf8(vfs::read(&*abs)?).map_err(|_| io::Error::INVALID_UTF8);
-    }
-    let mut file = File::open(path.as_ref())?;
-    let mut s = String::new();
-    file.read_to_string(&mut s)?;
-    Ok(s)
-}
-
-pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result<()> {
-    File::create(path.as_ref())?.write_all(contents.as_ref())
-}
 
 pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
     if let Some((abs, k)) = vfs::kind(path.as_ref()) {
@@ -1037,11 +823,25 @@ pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
 }
 
 pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
-    if vfs::kind(path.as_ref()).is_some() {
+    if let Some((abs, _)) = vfs::kind(path.as_ref()) {
+        // a symlink the run made in a virtual folder (its edits folder's entry) is a symlink, its
+        // target there or not; every other virtual path has none (metadata follows nothing)
+        if let Some(Ok(disk)) = vfs::edit_target(&abs, vfs::Edit::Read) {
+            if let Ok(meta) = lstat(&disk) {
+                if meta.is_symlink() {
+                    vfs::note(&abs, b'p');
+                    return Ok(meta);
+                }
+            }
+        }
         return metadata(path);
     }
     vfs::note(path.as_ref(), b'p');
-    run_path_with_cstr(path.as_ref(), &|c| {
+    lstat(path.as_ref())
+}
+
+fn lstat(path: &Path) -> io::Result<Metadata> {
+    run_path_with_cstr(path, &|c| {
         let mut st = stat_t::zeroed();
         cvt(unsafe { sys::os::lstat(c.as_ptr(), &mut st as *mut stat_t) })?;
         Ok(Metadata { st })
@@ -1122,22 +922,16 @@ pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<u64> {
     io::copy(&mut reader, &mut writer)
 }
 
-pub fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    // in a virtual folder: in the edits folder (without one, the disk as before)
-    if let Some(Ok(disk)) = vfs::edit_target(path.as_ref(), vfs::Edit::Dir) {
-        return DirBuilder::new().recursive(true).create(&disk);
-    }
-    DirBuilder::new().create(path.as_ref())
-}
-
-pub fn create_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    if let Some(Ok(disk)) = vfs::edit_target(path.as_ref(), vfs::Edit::Dir) {
-        return DirBuilder::new().recursive(true).create(&disk);
-    }
-    DirBuilder::new().recursive(true).create(path.as_ref())
-}
-
 pub fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    // in a virtual folder: a folder the run made there (in its edits folder; NotFound without
+    // one). It went to rmdir(2) on the virtual path, which is on no disk: NotFound for a folder
+    // create_dir had just made (11-25).
+    if let Some(disk) = vfs::edit_target(path.as_ref(), vfs::Edit::Existing) {
+        return run_path_with_cstr(&disk?, &|c| {
+            cvt(unsafe { sys::rmdir(c.as_ptr()) })?;
+            Ok(())
+        });
+    }
     run_path_with_cstr(path.as_ref(), &|c| {
         cvt(unsafe { sys::rmdir(c.as_ptr()) })?;
         Ok(())
@@ -1238,7 +1032,20 @@ pub fn canonicalize<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
 }
 
 pub fn read_link<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
-    run_path_with_cstr(path.as_ref(), &|c| {
+    // in a virtual folder: a symlink the run made there is its edits folder's entry; a store file
+    // or folder is no link (EINVAL, readlink(2)'s answer for one: 22 on Linux and the Apple OSes)
+    if let Some((abs, k)) = vfs::kind(path.as_ref()) {
+        return match vfs::edit_target(&abs, vfs::Edit::Read) {
+            Some(Ok(disk)) => read_link_disk(&disk),
+            _ if matches!(k, vfs::Kind::Missing) => Err(io::Error::from(io::ErrorKind::NotFound)),
+            _ => Err(io::Error::from_raw_os_error(22)),
+        };
+    }
+    read_link_disk(path.as_ref())
+}
+
+fn read_link_disk(path: &Path) -> io::Result<PathBuf> {
+    run_path_with_cstr(path, &|c| {
         let mut buf: Vec<u8> = Vec::with_capacity(256);
         loop {
             let cap = buf.capacity();
@@ -1262,6 +1069,37 @@ pub fn set_permissions<P: AsRef<Path>>(path: P, perm: Permissions) -> io::Result
         cvt_r(|| unsafe { sys::chmod(c.as_ptr(), perm.mode as sys::mode_t) })?;
         Ok(())
     })
+}
+
+fn set_path_times(path: &Path, times: FileTimes, follow_symlinks: bool) -> io::Result<()> {
+    run_path_with_cstr(path, &|p| {
+        #[cfg(target_vendor = "apple")]
+        let result = {
+            const FSOPT_NOFOLLOW: u32 = 1;
+            let ta = TimesAttrlist::from_times(&times);
+            let options = if follow_symlinks { 0 } else { FSOPT_NOFOLLOW };
+            unsafe { setattrlist(p.as_ptr(), ta.attrlist(), ta.times_buf(), ta.times_buf_size(), options) }
+        };
+        #[cfg(not(target_vendor = "apple"))]
+        let result = {
+            const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
+            let spec = [file_time_to_timespec(times.accessed), file_time_to_timespec(times.modified)];
+            let flags = if follow_symlinks { 0 } else { AT_SYMLINK_NOFOLLOW };
+            unsafe { utimensat(sys::os::AT_FDCWD, p.as_ptr(), spec.as_ptr(), flags) }
+        };
+        cvt(result)?;
+        Ok(())
+    })
+}
+
+/// rustc 1.99.0 (fs_set_times): Sets a file's timestamps, following symbolic links.
+pub fn set_times<P: AsRef<Path>>(path: P, times: FileTimes) -> io::Result<()> {
+    set_path_times(path.as_ref(), times, true)
+}
+
+/// rustc 1.99.0 (fs_set_times): Sets a file's timestamps without following the final symbolic link.
+pub fn set_times_nofollow<P: AsRef<Path>>(path: P, times: FileTimes) -> io::Result<()> {
+    set_path_times(path.as_ref(), times, false)
 }
 
 // chown(2), lchown(2) and fchown(2), as real std's sys fs: `u32::MAX` (-1) leaves that id as it is.
@@ -1291,8 +1129,17 @@ pub fn soft_link<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> io::Re
 }
 
 pub(crate) fn symlink_raw(original: &Path, link: &Path) -> io::Result<()> {
+    // a link made in a virtual folder: in the run's edits folder (read-only without one), as a
+    // file it creates there; `original` is kept as written (the link's text, resolved by whoever
+    // follows it). Over a file or folder the virtual folder has: EEXIST (17 on Linux and the
+    // Apple OSes), as symlink(2) answers.
+    let link = match vfs::kind(link) {
+        Some((_, k)) if !matches!(k, vfs::Kind::Missing) => return Err(io::Error::from_raw_os_error(17)),
+        Some((abs, _)) => vfs::edit_target(&abs, vfs::Edit::Replace).unwrap_or_else(|| Err(vfs::read_only()))?,
+        None => link.to_path_buf(),
+    };
     run_path_with_cstr(original, &|a| {
-        run_path_with_cstr(link, &|b| {
+        run_path_with_cstr(&link, &|b| {
             cvt(unsafe { sys::symlink(a.as_ptr(), b.as_ptr()) })?;
             Ok(())
         })

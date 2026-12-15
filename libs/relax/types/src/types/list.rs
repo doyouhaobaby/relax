@@ -17,6 +17,8 @@ impl<T> List<T> {
     /// Every empty list is EMPTY (interning returns it), so this needs no arena read.
     #[inline]
     pub fn is_empty(self) -> bool { self.0 == 0 }
+    #[inline(always)]
+    pub fn is_scratch(self) -> bool { super::scratch::is_scratch_raw(self.0) }
     pub(crate) fn from_raw(id: u32) -> Self { List(id, std::marker::PhantomData) }
     pub(crate) fn raw(self) -> u32 { self.0 }
 }
@@ -32,13 +34,44 @@ impl<T> std::fmt::Debug for List<T> {
 
 /// Element types a list holds: plain u32 words, `WORDS` per element.
 /// SAFETY: implementors are exactly `WORDS` u32s (size, alignment, no padding, any value
-/// this build wrote reads back as itself).
-pub unsafe trait ListElem: Copy + 'static { const WORDS: usize; }
-unsafe impl ListElem for TyId { const WORDS: usize = 1; }
+/// this build wrote reads back as itself). Lists are deduplicated by their words alone, so an
+/// element type whose first word is a tag keeps that tag's high nibble apart from every other
+/// element type's (GenericArg 0x4, PackedBoundVar 0x5, PackedCanonicalVarKind 0x6,
+/// PredefinedOpaque 0x7; ids are below 2^28).
+pub unsafe trait ListElem: Copy + 'static {
+    const WORDS: usize;
+    #[inline(always)]
+    fn is_scratch(self) -> bool { false }
+    #[inline(always)]
+    fn has_infer(self, _tys: &Types) -> bool { false }
+}
+unsafe impl ListElem for TyId {
+    const WORDS: usize = 1;
+    #[inline(always)]
+    fn is_scratch(self) -> bool { super::scratch::is_scratch_raw(self.0) }
+    #[inline(always)]
+    fn has_infer(self, tys: &Types) -> bool {
+        tys.fl(self) & TypeFlags::HAS_ANY_INFER.bits() != 0
+    }
+}
 unsafe impl ListElem for DefId { const WORDS: usize = 1; }
-unsafe impl ListElem for (DefId, TyId, u32) { const WORDS: usize = 3; }
+unsafe impl ListElem for super::RegionId {
+    const WORDS: usize = 1;
+    #[inline(always)]
+    fn has_infer(self, tys: &Types) -> bool { tys.is_re_var(self) }
+}
+unsafe impl ListElem for (DefId, TyId, u32) {
+    const WORDS: usize = 3;
+    #[inline(always)]
+    fn is_scratch(self) -> bool { super::scratch::is_scratch_raw(self.1.0) }
+    #[inline(always)]
+    fn has_infer(self, tys: &Types) -> bool {
+        tys.fl(self.1) & TypeFlags::HAS_ANY_INFER.bits() != 0
+    }
+}
 const _: () = {
     assert!(std::mem::size_of::<TyId>() == 4 && std::mem::align_of::<TyId>() == 4);
+    assert!(std::mem::size_of::<super::RegionId>() == 4 && std::mem::align_of::<super::RegionId>() == 4);
     assert!(std::mem::size_of::<DefId>() == 4 && std::mem::align_of::<DefId>() == 4);
     assert!(std::mem::size_of::<(DefId, TyId, u32)>() == 12 && std::mem::align_of::<(DefId, TyId, u32)>() == 4);
     assert!(std::mem::offset_of!((DefId, TyId, u32), 0) == 0);
@@ -49,9 +82,9 @@ const _: () = {
 /// Words per arena chunk; a list never crosses a chunk (chunks never move: `list` hands out
 /// slices into them), so a list holds at most LIST_CHUNK - 1 words.
 const LIST_CHUNK_BITS: u32 = 16;
-const LIST_CHUNK: usize = 1 << LIST_CHUNK_BITS;
-/// 2^29 words at most (a list id holds a position in its high 29 bits).
-const LIST_MAX_CHUNKS: usize = 1 << 13;
+pub(super) const LIST_CHUNK: usize = 1 << LIST_CHUNK_BITS;
+/// 2^28 words at most (bit 31 is reserved for thread-local scratch lists).
+const LIST_MAX_CHUNKS: usize = 1 << 12;
 /// A list id's low bits: its word count, or LONG when a length word precedes the words.
 const LEN_BITS: u32 = 3;
 const LONG: u32 = (1 << LEN_BITS) - 1;
@@ -88,28 +121,131 @@ impl Drop for Lists {
 }
 
 impl Lists {
-    /// The settle rebuild's top-up (Types::top_up_from): `self`, restored from an image of `live`
-    /// and unused since, gets the lists `live` made past the image's end, their words at the same
-    /// positions and their slots claimed in position order (as `intern` claims them). Nothing
-    /// interns into either while it runs.
-    pub(super) fn top_up_from(&mut self, live: &Lists) {
+    /// `extra` lists' room in a restored image's delta index before they are interned (Index::reserve_delta).
+    pub(super) fn reserve_delta(&self, extra: usize) {
+        self.index.reserve_delta(extra);
+    }
+
+    /// Exact slot membership check safe under concurrent interning/table doubling in `self`:
+    /// lock-free fast path, falling back to `self.index.lock()` on a miss in case a retired
+    /// table's pages were discarded (`Index::find`).
+    fn has_slot_exact(&self, h: u32, w: &[u32], id: u32) -> bool {
+        if self.find(h, w) == Some(id) {
+            return true;
+        }
+        let _g = self.index.lock();
+        self.find(h, w) == Some(id)
+    }
+
+    /// True iff `self` (unused/private) is an exact word-for-word and slot-for-slot prefix of `live`.
+    /// Safe to call while other threads concurrently intern into `live` (`front_read`).
+    pub(super) fn is_prefix_of(&self, live: &Lists) -> bool {
         let (e0, e1) = (self.end(), live.end());
-        for p in e0..e1 {
-            // (word_at: a chunk skipped over whole, after a mapped prefix, was never allocated)
-            let w = live.word_at(p);
-            if w != 0 {
-                let c = self.chunk(p >> LIST_CHUNK_BITS);
-                unsafe { *c.add(p & (LIST_CHUNK - 1)) = w };
+        if e0 > e1 {
+            return false;
+        }
+        if !(0..e0).all(|p| self.word_at(p) == live.word_at(p)) {
+            return false;
+        }
+        self.index.all_filled().all(|s| {
+            let id = s as u32;
+            let h = (s >> 32) as u32;
+            let p = (id >> LEN_BITS) as usize;
+            if id == 0 || p == 0 || p >= e0 {
+                return false;
+            }
+            let n = match id & LONG {
+                LONG => self.word_at(p - 1) as usize,
+                n => n as usize,
+            };
+            if n == 0 || n > e0 - p {
+                return false;
+            }
+            if p < self.mapped.len() && p + n > self.mapped.len() {
+                return false;
+            }
+            live.has_slot_exact(h, self.words(id), id)
+        })
+    }
+
+    /// Validate-before-mutate pass (called under exclusive/quiescent access on both `self` and `live`
+    /// after `self.is_prefix_of(live)`): scans `live.index.all_filled()` (both `base` and `table`),
+    /// verifies `live` holds no extra list slots below `e0` (exact bijection on `0..e0`), and returns
+    /// the sorted post-`e0` slots to claim.
+    pub(super) fn collect_top_up(&self, live: &Lists) -> Option<Vec<u64>> {
+        let (e0, e1) = (self.end(), live.end());
+        if e0 > e1 {
+            return None;
+        }
+        let mut below = 0usize;
+        let mut new = Vec::new();
+        for s in live.index.all_filled() {
+            let id = s as u32;
+            let pos = (id >> LEN_BITS) as usize;
+            let start = pos.checked_sub(usize::from((id & LONG) == LONG))?;
+            if start < e0 {
+                if pos >= e0 {
+                    return None;
+                }
+                below += 1;
+            } else {
+                new.push(s);
+            }
+        }
+        if below != self.index.count() {
+            return None;
+        }
+        new.sort_unstable_by_key(|&s| (s as u32) >> LEN_BITS);
+        Some(new)
+    }
+
+    /// Applies a validated `collect_top_up` slot list. Copies chunks via `copy_nonoverlapping`,
+    /// allocating every live chunk in `e0..e1` (including all-zero chunks such as `[TyId(0)]`),
+    /// and claims `new` in position order.
+    pub(super) fn apply_top_up(&mut self, live: &Lists, new: Vec<u64>) {
+        let (e0, e1) = (self.end(), live.end());
+        debug_assert!(e0 <= e1);
+        let mut p = e0;
+        while p < e1 {
+            let ci = p >> LIST_CHUNK_BITS;
+            let chunk_end = ((ci + 1) << LIST_CHUNK_BITS).min(e1);
+            if p < live.mapped.len() {
+                let src_end = chunk_end.min(live.mapped.len());
+                let dst = self.chunk(ci);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        live.mapped.as_ptr().add(p),
+                        dst.add(p & (LIST_CHUNK - 1)),
+                        src_end - p,
+                    );
+                }
+                p = src_end;
+            } else {
+                let src = live.chunks[ci].load(Ordering::Acquire);
+                if !src.is_null() {
+                    let dst = self.chunk(ci);
+                    let off = p & (LIST_CHUNK - 1);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src.add(off), dst.add(off), chunk_end - p);
+                    }
+                }
+                p = chunk_end;
+            }
+        }
+        // Guarantee every claimed post-mapped slot has an allocated chunk even if all words are 0.
+        for &slot in &new {
+            let pos = ((slot as u32) >> LEN_BITS) as usize;
+            if pos >= self.mapped.len() {
+                let _ = self.chunk(pos >> LIST_CHUNK_BITS);
             }
         }
         self.end.store(e1 as u32, Ordering::Release);
-        // the new lists' slots: the live table's entries whose words start past the image's end
-        let mut new: Vec<u64> = live.index.table().filled().filter(|&s| ((s as u32) >> LEN_BITS) as usize >= e0).collect();
-        new.sort_unstable_by_key(|&s| (s as u32) >> LEN_BITS);
         let mut g = self.index.lock();
         for slot in new {
             let h = (slot >> 32) as u32;
-            self.index.claim(&mut g, h, slot, || self.index.table().filled().map(|s| ((s >> 32) as u32, s)).chain(std::iter::once((h, slot))));
+            self.index.claim(&mut g, h, slot, || {
+                self.index.table().filled().map(|s| ((s >> 32) as u32, s)).chain(std::iter::once((h, slot)))
+            });
         }
     }
 
@@ -155,8 +291,33 @@ impl Lists {
         unsafe { std::slice::from_raw_parts(c.add(p & (LIST_CHUNK - 1)), n) }
     }
 
+    /// The elements of a region list.
     #[inline]
-    fn find(&self, h: u32, w: &[u32]) -> Option<u32> {
+    pub(super) fn regions(&self, l: List<super::RegionId>) -> &[super::RegionId] {
+        let w = self.words(l.raw());
+        // SAFETY: as Types::list
+        unsafe { std::slice::from_raw_parts(w.as_ptr() as *const super::RegionId, w.len()) }
+    }
+
+    /// Whether `id` names words inside the mapped prefix (a restored image's check).
+    pub(super) fn mapped_holds(&self, id: u32) -> bool {
+        let p = (id >> LEN_BITS) as usize;
+        if id == 0 || p == 0 || p >= self.mapped.len() { return false; }
+        let n = match id & LONG { LONG => self.mapped[p - 1] as usize, n => n as usize };
+        n > 0 && n <= self.mapped.len() - p
+    }
+
+    #[inline]
+    pub(super) fn hash_words(w: &[u32]) -> u32 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = crate::fxhash::FxHasher::default();
+        w.hash(&mut hasher);
+        // the high half: the high bits of the multiplicative hash mix best
+        (hasher.finish() >> 32) as u32
+    }
+
+    #[inline]
+    pub(super) fn find(&self, h: u32, w: &[u32]) -> Option<u32> {
         let s = self.index.find(h, |s| (s >> 32) as u32 == h && self.words(s as u32) == w)?;
         Some(s as u32)
     }
@@ -167,11 +328,7 @@ impl Lists {
         if w.is_empty() {
             return 0;
         }
-        use std::hash::{Hash, Hasher};
-        let mut hasher = crate::fxhash::FxHasher::default();
-        w.hash(&mut hasher);
-        // the high half: the high bits of the multiplicative hash mix best
-        let h = (hasher.finish() >> 32) as u32;
+        let h = Self::hash_words(w);
         if let Some(id) = self.find(h, w) {
             return id;
         }
@@ -198,6 +355,7 @@ impl Lists {
         }
         self.end.store((p + need) as u32, Ordering::Release);
         let id = (((p + head_words) as u32) << LEN_BITS) | (w.len() as u32).min(LONG);
+        debug_assert!(!super::scratch::is_scratch_raw(id));
         let slot = (h as u64) << 32 | id as u64;
         self.index.claim(&mut g, h, slot, || self.index.table().filled().map(|s| ((s >> 32) as u32, s)).chain(std::iter::once((h, slot))));
         id
@@ -260,22 +418,21 @@ impl Lists {
     /// The image's view of the table: the end position and the slots of the lists below it.
     /// Read under the lock, so every list below the end is in the table read; a list claimed
     /// since lies past the end and reads as empty, which cuts no other list's probe run (slots
-    /// are claimed in position order). A table replaced meanwhile stays allocated.
+    /// are claimed in position order). A table replaced meanwhile is held as it was (pinned).
     /// `stop`: as Table::snapshot.
     pub(super) fn image_slots(&self, stop: &dyn Fn() -> bool) -> Option<(usize, Vec<u64>)> {
-        let (end, t) = {
-            let _g = self.index.lock();
-            (self.end(), self.index.table())
-        };
-        Some((end, t.snapshot(|s| ((s as u32) >> LEN_BITS) as usize >= 1 && (((s as u32) >> LEN_BITS) as usize) < end, stop)?))
+        let (end, t) = self.index.pin(|| self.end());
+        // (a slot is `hash << 32 | id`: a merge with a mapped base puts each at its hash's home)
+        Some((end, self.index.snapshot(&t, |s| ((s as u32) >> LEN_BITS) as usize >= 1 && (((s as u32) >> LEN_BITS) as usize) < end, |s| (s >> 32) as u32, stop)?))
     }
 
-    /// A collected image's words and intern table; new lists follow the mapped words.
-    pub(super) fn restored(mapped: &'static [u32], slots: &[u64]) -> Option<Self> {
+    /// A collected image's words and intern table of `count` lists (its slots probed where they
+    /// are mapped: Index::restored_mapped); new lists follow the mapped words.
+    pub(super) fn restored(mapped: &'static [u32], slots: &'static [u64], count: usize) -> Option<Self> {
         if mapped.first() != Some(&0) || mapped.len() >= LIST_MAX_CHUNKS * LIST_CHUNK {
             return None;
         }
-        let index = Index::restored(slots, |s| s as u32 != 0 && (((s as u32) >> LEN_BITS) as usize) < mapped.len())?;
+        let index = Index::restored_mapped(slots, count)?;
         let mut l = Lists::new();
         l.index = index;
         l.mapped = mapped;
@@ -288,6 +445,11 @@ impl Types {
     /// The elements of an interned list.
     #[inline(always)]
     pub fn list<T: ListElem>(&self, l: List<T>) -> &[T] {
+        if l.is_scratch() {
+            let (ptr, len) = super::scratch::list_words(self.instance_id, l.0);
+            // SAFETY: scratch lists of T were interned from &[T] and chunks never move while live.
+            return unsafe { std::slice::from_raw_parts(ptr as *const T, len / T::WORDS) };
+        }
         let w = self.lists.words(l.0);
         // SAFETY: lists of T were interned from &[T] (ListElem: T is WORDS plain u32s)
         unsafe { std::slice::from_raw_parts(w.as_ptr() as *const T, w.len() / T::WORDS) }
@@ -295,8 +457,26 @@ impl Types {
 
     /// Interns a list (`List::EMPTY` for an empty one).
     pub fn mk_list<T: ListElem>(&self, v: &[T]) -> List<T> {
+        if v.is_empty() {
+            return List::EMPTY;
+        }
         // SAFETY: as `list`
         let w = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u32, v.len() * T::WORDS) };
+        if v.iter().any(|e| e.is_scratch()) {
+            return List(super::scratch::intern_list(self.instance_id, w), std::marker::PhantomData);
+        }
+        if self.scratch_active() && v.iter().any(|e| e.has_infer(self)) {
+            let h = Lists::hash_words(w);
+            // The frame first: a list already interned there keeps its id even if another thread
+            // has interned the same words globally since.
+            if let Some(id) = super::scratch::find_list(self.instance_id, h, w) {
+                return List(id, std::marker::PhantomData);
+            }
+            if let Some(id) = self.lists.find(h, w) {
+                return List(id, std::marker::PhantomData);
+            }
+            return List(super::scratch::intern_list_hashed(self.instance_id, h, w), std::marker::PhantomData);
+        }
         List(self.lists.intern(w), std::marker::PhantomData)
     }
 }

@@ -45,7 +45,7 @@ fn pe_headers(image: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// Section (VirtualAddress, VirtualSize) pairs in PE header order.
-pub(crate) fn pe_sections(image: &[u8]) -> Vec<(u32, u32)> {
+pub fn pe_sections(image: &[u8]) -> Vec<(u32, u32)> {
     let Some((_, sections)) = pe_headers(image) else { return Vec::new() };
     sections.chunks_exact(40).filter_map(|s| Some((u32_at(s, 12)?, u32_at(s, 8)?))).collect()
 }
@@ -71,7 +71,7 @@ fn pe_rva<'a>(image: &'a [u8], sections: &[u8], rva: u32, size: usize) -> Option
 }
 
 /// The UTF-8 PDB path in a PE32+ image's RSDS debug record.
-pub(crate) fn pdb_path(image: &[u8]) -> Option<String> {
+pub fn pdb_path(image: &[u8]) -> Option<String> {
     let (optional, sections) = pe_headers(image)?;
     if u16_at(optional, 0)? != 0x20b || u32_at(optional, 108)? <= 6 {
         return None;
@@ -188,7 +188,7 @@ fn public_symbol(data: &[u8], sections: &[(u32, u32)]) -> Option<(u32, String)> 
 }
 
 /// Raw public code and function names from the PDB, sorted by image-relative RVA.
-pub(crate) fn public_symbols(pdb: &[u8], sections: &[(u32, u32)]) -> Vec<(u32, String)> {
+pub fn public_symbols(pdb: &[u8], sections: &[(u32, u32)]) -> Vec<(u32, String)> {
     let Some(dir) = directory(pdb) else { return Vec::new() };
     let Some(dbi) = stream(pdb, &dir, 3) else { return Vec::new() };
     let Some(index) = u16_at(&dbi, 20) else { return Vec::new() };

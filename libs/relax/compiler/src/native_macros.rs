@@ -330,7 +330,8 @@ mod tests {
         std::fs::write(&helper, b"// changed helper").unwrap();
         let mismatch = checked(&reg).unwrap_err();
         assert_eq!(mismatch.package, "makepad_micro_proc_macro");
-        assert_eq!(mismatch.file, helper.to_string_lossy());
+        // (the same file: the mismatch joins the package root and the listed `src/macro_lib.rs`)
+        assert_eq!(std::path::Path::new(&mismatch.file), helper.as_path());
         assert_eq!(mismatch.reason, "source bytes differ");
         // Only a reload transaction changes certification; use-time lookup reads no files.
         assert!(graph.find(&entry).unwrap().is_some());
@@ -341,7 +342,7 @@ mod tests {
         let before = SOURCE_READS.load(std::sync::atomic::Ordering::Relaxed);
         assert!(graph.find(&entry).err().unwrap().contains("source bytes differ"));
         assert_eq!(SOURCE_READS.load(std::sync::atomic::Ordering::Relaxed), before);
-        assert!(mismatch.to_string().contains("the proc macros in this tree differ from those built into relax: rebuild relax by starting it through cargo: cargo run --release -p makepad-run --bin makepad --"));
+        assert!(mismatch.to_string().contains("the proc macros in this tree differ from those built into relax: rebuild relax by starting it through cargo: cargo run --profile host -p makepad-run --bin makepad --"));
         std::fs::write(&helper, &original).unwrap();
         let before = SOURCE_READS.load(std::sync::atomic::Ordering::Relaxed);
         graph.reload(&[(helper.to_str().unwrap(), None), (helper.to_str().unwrap(), None)]);

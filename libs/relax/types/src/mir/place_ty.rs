@@ -16,7 +16,7 @@ impl PlaceTy {
     /// ADT fields are substituted and normalized at the shared Tcx boundary.
     /// rustc statement.rs:124; rustc_middle/src/ty/mod.rs:1050: caller-owned typing environment.
     pub fn field_ty(self, prog: &Program, tcx: &Tcx, env: TypingEnv, field: FieldIdx) -> Option<TyId> {
-        if self.ty.0 as usize >= tcx.tys.len() { return None; }
+        if !tcx.tys.contains(self.ty) { return None; }
         match tcx.tys.kind(self.ty) {
             TyKind::Adt(def, args, _) => {
                 let adt = tcx.adts.get(def)?;
@@ -45,7 +45,7 @@ impl PlaceTy {
     /// obtains that type through field_ty before applying this shared projection rule.
     /// Invalid/incomplete MIR yields None so the structural validator can also use it.
     pub fn projection_ty(self, tcx: &Tcx, elem: &PlaceElem) -> Option<Self> {
-        if self.ty.0 as usize >= tcx.tys.len() { return None; }
+        if !tcx.tys.contains(self.ty) { return None; }
         if self.variant_index.is_some() && !matches!(elem, PlaceElem::Field(..)) { return None; }
         let ty = match elem {
             PlaceElem::Deref => match tcx.tys.kind(self.ty) {
@@ -71,23 +71,23 @@ impl PlaceTy {
             },
             PlaceElem::Downcast(_, variant) => return Some(Self { ty: self.ty, variant_index: Some(*variant) }),
         };
-        if ty.0 as usize >= tcx.tys.len() { return None; }
+        if !tcx.tys.contains(ty) { return None; }
         Some(Self::from_ty(ty))
     }
 }
 
 impl Place {
     pub fn ty_normalized(&self, body: &Body, prog: &Program, tcx: &Tcx, env: TypingEnv) -> Option<PlaceTy> {
-        let mut ty = PlaceTy::from_ty(body.local_decls.get(self.local.0 as usize)?.ty);
-        if ty.ty.0 as usize >= tcx.tys.len() { return None; }
-        for elem in &self.projection { ty = ty.projection_ty_normalized(prog, tcx, env, elem)?; }
+        let mut ty = PlaceTy::from_ty(body.local_decls.get_ty(self.local.0 as usize)?);
+        if !tcx.tys.contains(ty.ty) { return None; }
+        for elem in body.projs.elems(self.proj) { ty = ty.projection_ty_normalized(prog, tcx, env, elem)?; }
         Some(ty)
     }
 
     pub fn ty(&self, body: &Body, tcx: &Tcx) -> Option<PlaceTy> {
-        let mut ty = PlaceTy::from_ty(body.local_decls.get(self.local.0 as usize)?.ty);
-        if ty.ty.0 as usize >= tcx.tys.len() { return None; }
-        for elem in &self.projection { ty = ty.projection_ty(tcx, elem)?; }
+        let mut ty = PlaceTy::from_ty(body.local_decls.get_ty(self.local.0 as usize)?);
+        if !tcx.tys.contains(ty.ty) { return None; }
+        for elem in body.projs.elems(self.proj) { ty = ty.projection_ty(tcx, elem)?; }
         Some(ty)
     }
 }

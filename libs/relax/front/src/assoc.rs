@@ -128,7 +128,11 @@ fn link_trait(prog: &mut Program, ti: usize, previous: &crate::fxhash::HashMap<D
             items.push(assoc);
             synthetics.push(assoc);
         }
-        prog.associated_types_for_impl_traits.insert(method, synthetics);
+        if !synthetics.is_empty() {
+            prog.associated_types_for_impl_traits.insert(method, synthetics);
+        } else {
+            prog.associated_types_for_impl_traits.remove(&method);
+        }
     }
     prog.traits[ti] = items;
 }
@@ -189,7 +193,11 @@ fn link_impl(prog: &mut Program, ii: usize, previous: &crate::fxhash::HashMap<De
             items.push(assoc);
             synthetics.push(assoc);
         }
-        prog.associated_types_for_impl_traits.insert(item, synthetics);
+        if !synthetics.is_empty() {
+            prog.associated_types_for_impl_traits.insert(item, synthetics);
+        } else {
+            prog.associated_types_for_impl_traits.remove(&item);
+        }
     }
     prog.impls[ii].items = items;
 }
@@ -219,7 +227,7 @@ impl RPITVisitor<'_> {
             Ty::Tuple(ts) => for &t in ast.list(ts) { self.visit_ty(t); },
             Ty::Path(p) => {
                 if let Some(q) = ast.qself(&p) { self.visit_ty(q.ty); }
-                for seg in ast.segs(p.segs) { self.visit_args(seg.args()); }
+                for seg in ast.segs(p.segs) { self.visit_args(ast.seg_args(*seg)); }
             }
             Ty::Fn(sig) => {
                 let sig = ast.fn_ptr(sig);
@@ -234,23 +242,32 @@ impl RPITVisitor<'_> {
         let ast = &self.prog.files[self.file as usize].ast;
         for bound in ast.list(bounds) {
             if let crate::ast::Bound::Trait { path, .. } = bound {
-                for seg in ast.segs(path.segs) { self.visit_args(seg.args()); }
+                for seg in ast.segs(path.segs) { self.visit_args(ast.seg_args(*seg)); }
             }
         }
     }
     fn visit_args(&mut self, args: crate::ast::GenericArgsId) {
         use crate::ast::*;
         let ast = &self.prog.files[self.file as usize].ast;
-        match ast.gargs(args) {
-            Some(GenericArgs::Angle(args)) => for arg in ast.list(*args) {
-                match *arg {
-                    GenericArg::Type(t) => self.visit_ty(t),
-                    GenericArg::Binding(_, args, t) => { self.visit_args(args); self.visit_ty(t); }
-                    GenericArg::Constraint(_, args, bs) => { self.visit_args(args); self.visit_bounds(bs); },
+        match ast.gargs_kind(args) {
+            Some(GenericArgsKind::Angle(args)) => for arg in ast.list(args) {
+                match arg.kind() {
+                    GenericArgKind::Type(t) => self.visit_ty(t),
+                    GenericArgKind::Binding(row) => {
+                        let row = ast.row(row);
+                        self.visit_args(row.args);
+                        self.visit_ty(row.ty);
+                    }
+                    GenericArgKind::Constraint(row) => {
+                        let row = ast.row(row);
+                        self.visit_args(row.args);
+                        self.visit_bounds(row.bounds);
+                    }
                     _ => {}
                 }
             },
-            Some(GenericArgs::Paren(ps, ret)) => {
+            Some(GenericArgsKind::Paren(row)) => {
+                let ParenArgsRow { inputs: ps, ret } = ast.row(row);
                 for &t in ast.list(*ps) { self.visit_ty(t); }
                 if let Some(t) = &ret.get() { self.visit_ty(*t); }
             }

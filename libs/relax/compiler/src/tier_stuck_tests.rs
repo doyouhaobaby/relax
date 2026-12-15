@@ -214,6 +214,30 @@ fn main() {
     let h = Handle { x: 5 };
     let _ = h.clone().get();
 }
+// the loader build's statics check, as the CPU budget was when every app's start refused it: a
+// plain fn reads an unmarked OnceLock; an op reads another, and a private fn only the op calls a third
+static MACHINE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+pub fn machine_cores() -> usize { *MACHINE.get_or_init(|| 4) }
+static NATIVE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+pub fn native_cores() -> usize { *NATIVE.get_or_init(native_only) }
+static UNUSED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+fn native_only() -> usize { *UNUSED.get_or_init(|| 2) }
+pub static LIMIT: usize = 8;
+// a pub fn of a private module is no way in; a `pub use` of one is, and so is the drop of a type
+// a pub fn gives out (unnameable, in that module)
+mod inner {
+    pub fn hidden() -> usize { *super::HIDDEN.get_or_init(|| 3) }
+    pub fn shown() -> usize { *super::SHOWN.get_or_init(|| 5) }
+    pub struct Lease;
+    impl Drop for Lease {
+        fn drop(&mut self) { super::RETURNED.get_or_init(|| 1); }
+    }
+}
+pub use inner::shown;
+pub fn lease() -> inner::Lease { inner::Lease }
+static HIDDEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static SHOWN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static RETURNED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 "#;
 
 /// A provided crate's opaque type (as the loader binds makepad-script's ScriptHeap) keeps the
@@ -221,6 +245,11 @@ fn main() {
 /// off the owner too. They were refused there as if every impl's method were bridged, and the O3
 /// builds of their hot callers left them calls for the rest of the run ("its front is not made off
 /// the owner: refused": ScriptHeap::heap_key and ::value under a text view's draw).
+/// The same crate holds the loader build's provided-statics cases (boundary::statics): an unmarked
+/// static a plain fn reaches fails with the runtime's refusal and the way in, marked `per_side` it
+/// passes, an op's statics are the loader's, and the allow list passes a refusal but not a row that
+/// names none. Ways in are what another crate can reach: a pub fn of a private module is none, a
+/// `pub use` of it is one, and so is the drop of an unnameable type a pub fn gives out.
 #[test]
 fn an_opaque_types_own_methods_are_made_off_the_owner() {
     isolated_test!(an_opaque_types_own_methods_are_made_off_the_owner);
@@ -245,7 +274,7 @@ fn an_opaque_types_own_methods_are_made_off_the_owner() {
     // the fixture's crate provided as the loader provides makepad-script: Handle an opaque handle
     // laid out as rustc does, no op listed
     unsafe extern "C" fn no_panic_text(_: *mut *const u8, _: *mut usize) {}
-    let fixture = crate::provided::ProvidedCrate { name: "opaque_front".into(), shims: Default::default(), types: Default::default(), layouts: Default::default(), per_side: Default::default(), shared: Default::default(), last_panic: no_panic_text, source: 0, binding: 0, manifest: &[], table: Vec::new() };
+    let fixture = crate::provided::ProvidedCrate { name: "opaque_front".into(), shims: Default::default(), op_tails: Default::default(), types: Default::default(), layouts: Default::default(), per_side: Default::default(), shared: Default::default(), loader: Default::default(), last_panic: no_panic_text, source: 0, binding: 0, manifest: &[], table: Vec::new() };
     u.provided.push((krate, fixture));
     u.provided_types.insert(handle_d, 0);
     assert!(u.provided_rustc_layout(handle_d));
@@ -260,6 +289,30 @@ fn an_opaque_types_own_methods_are_made_off_the_owner() {
     let get = crate::owner::call(crate::owner::Class::Program, || u.fn_id(FnKey::Inst(get_d, Vec::new())));
     let front = crate::owner::call(crate::owner::Class::Program, || u.front.clone());
     assert!(prefront_slot(&front, get), "the front of Handle::get was not made off the owner");
+
+    // the loader build's statics check over the same crate: native_cores is an op (its body rustc's)
+    unsafe extern "C" fn no_op(_: *const *mut u8, _: *mut u8) -> u32 { 0 }
+    let native = def(&u.prog, "native_cores", DefKind::Fn);
+    let key = crate::provided::key(&u.prog, &u.tcx, native);
+    u.provided[0].1.shims.insert(key, crate::provided::Shim { sig: "", slots: &[], f: no_op });
+    let statics = |u: &Unit, allowed: &[(String, String)]| crate::owner::call(crate::owner::Class::Program, || crate::boundary::statics(u, &["opaque_front".to_string()], allowed, "allow.tsv"));
+    let (report, failed) = statics(&*u, &[]);
+    assert_eq!(failed, 3, "the unmarked MACHINE, SHOWN and RETURNED are the failures:\n{report}");
+    let refusal = "static `opaque_front::MACHINE` (`OnceLock<usize>`) is laid out and run by rustc's std on the loader's side and by Relax's on this side (a lock, a lazy cell, a collection, a box or an Rc/Arc): reach it through an op of the crate (#[relax_api] fn), or mark it `#[relax_api(per_side)]`";
+    assert!(report.contains(&format!("static\tFAIL\topaque_front::MACHINE\t{refusal}\n  reached\topaque_front::machine_cores\n")), "the runtime's refusal, and the plain fn it is reached through:\n{report}");
+    assert!(!report.contains("NATIVE") && !report.contains("UNUSED"), "an op's body, and the fn only it calls, are rustc's:\n{report}");
+    assert!(!report.contains("HIDDEN"), "a pub fn of a private module is no way in:\n{report}");
+    assert!(report.contains("static\tFAIL\topaque_front::SHOWN\t") && report.contains("  reached\topaque_front::inner::shown\n"), "a `pub use` of a private module's fn is a way in:\n{report}");
+    assert!(report.contains("static\tFAIL\topaque_front::RETURNED\t") && report.contains("  reached\topaque_front::inner::::drop [JIT code holds `opaque_front::inner::Lease`: the signature of `opaque_front::lease`]\n"), "the drop of a type a pub fn gives out is a way in, and the row says which signature hands JIT code the type:\n{report}");
+    let rest = ["SHOWN", "RETURNED"].map(|s| (format!("opaque_front::{s}"), "a way in".to_string()));
+    let allowed: Vec<_> = rest.iter().cloned().chain([("opaque_front::MACHINE".to_string(), "a refusal case".to_string())]).collect();
+    let (report, failed) = statics(&*u, &allowed);
+    assert!(failed == 0 && report.contains("static\tallowed\topaque_front::MACHINE\ta refusal case\n"), "a listed refusal passes:\n{report}");
+    u.provided[0].1.per_side.insert(crate::provided::norm("opaque_front::MACHINE"));
+    let (report, failed) = statics(&*u, &rest);
+    assert_eq!(failed, 0, "marked per_side, JIT code keeps its own instance:\n{report}");
+    let (report, failed) = statics(&*u, &allowed);
+    assert!(failed == 1 && report.contains("allow\tFAIL\topaque_front::MACHINE\tlisted in allow.tsv"), "a listed static that is no refusal fails, so the list keeps to what is true:\n{report}");
     // (process exit owns the runtime's teardown)
     std::mem::forget(u);
     std::fs::remove_dir_all(dir).unwrap();
@@ -702,6 +755,415 @@ fn a_front_made_after_a_patch_of_its_file_is_taken() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A closure's front lowers it from its parent's checked body, and its take refuses a lowering
+/// from a body the parent no longer has. The take of the parent's own lowering made ahead puts the
+/// body that lowering came from (a new one), and the closure's next front found the old lowering,
+/// said "already lowered" and counted as made: the tries went to a front no take could use, and
+/// the O3 build of a hot caller left the closure out ("made, and needed again": 109 of 114
+/// left-out lines of the runs of a scenario test of a large app, 11-20).
+#[test]
+fn a_closure_front_from_its_parents_old_body_is_made_again() {
+    isolated_test!(a_closure_front_from_its_parents_old_body_is_made_again);
+    crate::borrowck::lazy::disable_gandalf();
+    if std::env::var_os("RELAX_STD").is_none() {
+        std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+    }
+    let dir = std::env::temp_dir().join(format!("relax-closure-old-body-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("input.rs");
+    std::fs::write(&path, HINTED_SOURCE).unwrap();
+    let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(crate::Session::default()), path.to_str().unwrap(), "closure_old_body", false).unwrap();
+    let fit_d = prog.defs.iter().enumerate().find_map(|(i, d)| {
+        let id = DefId(i as u32);
+        (d.krate == krate && d.kind == DefKind::Fn && prog.name(id) == "fit").then_some(id)
+    }).unwrap();
+    let mut tcx = Tcx::new();
+    tcx.collect(&prog);
+    assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+    let mut u = Unit::new(prog, tcx, core);
+    let up = &mut *u as *mut Unit;
+    unsafe { UNIT = up };
+    enable_pipelining(&u.prog.session.options);
+    // fit's build makes the closure's slot
+    let (fit, closure) = crate::owner::call(crate::owner::Class::Program, || {
+        let u = unsafe { &mut *up };
+        let fit = u.fn_id(FnKey::Inst(fit_d, Vec::new()));
+        unsafe { compile_fn(up, fit) }.unwrap();
+        (fit, (0..u.fns.len() as u32).find(|&id| matches!(u.fns[id as usize].key, FnKey::Closure(_, _, p) if p == fit)))
+    });
+    let closure = closure.expect("fit's closure has a slot");
+    let front = crate::owner::call(crate::owner::Class::Program, || unsafe { (*up).front.clone() });
+    assert!(prefront_slot(&front, closure), "the closure's first front was not made off the owner");
+    // fit's lowering made ahead is taken: the parent's body is the new one that lowering came from
+    crate::owner::call(crate::owner::Class::Program, || {
+        let u = unsafe { &mut *up };
+        let FnKey::Closure(cfile, _, _) = u.fns[closure as usize].key else { unreachable!() };
+        let checked = crate::typeck::try_codegen_body(&u.prog, &u.tcx, fit_d, &[]).expect("fit's body is checked");
+        assert_eq!(checked.file, cfile, "the fixture: the closure is in fit's body");
+        let again = std::sync::Arc::new((*checked).clone());
+        assert!(u.body_of(fit, cfile).is_none_or(|b| !std::sync::Arc::ptr_eq(b, &again)), "the fixture: fit's body is a new one");
+        u.put_body(fit, again);
+    });
+    assert!(prefront_slot(&front, closure), "the closure's front was not made off the owner after its parent's new body");
+    let taken = crate::owner::call(crate::owner::Class::Program, || unsafe { take_lowered_ahead(&mut *up, closure).is_some() });
+    assert!(taken, "the closure's front after its parent's new body was refused at its take: lowered from the old body");
+    // (process exit owns the runtime's teardown)
+    std::mem::forget(u);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A hot fn whose O3 take gives way for a cause that lasts (TAKE_GIVES_WAY stands in for one: a
+/// front never made off the owner, a wait that never ends) is tried again once per change, not
+/// once per call. A take that gave way counted the slot again from the cost it had, over the
+/// threshold, so its next call queued it for the same take: a live session's O3 workers ran ~68
+/// builds a second for minutes with nothing edited (11-17). A build on the owner or an edit is a
+/// change: one more take each. A slot in flight is no such cause: a take that meets one waits for
+/// its end off the owner and builds.
+#[test]
+fn a_take_that_gives_way_waits_for_a_change() {
+    isolated_test!(a_take_that_gives_way_waits_for_a_change);
+    crate::borrowck::lazy::disable_gandalf();
+    if std::env::var_os("RELAX_STD").is_none() {
+        std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+    }
+    let dir = std::env::temp_dir().join(format!("relax-take-gives-way-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("input.rs");
+    std::fs::write(&path, TAKE_SOURCE).unwrap();
+    let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(crate::Session::default()), path.to_str().unwrap(), "gives_way", false).unwrap();
+    let def = |prog: &Program, n: &str| prog.defs.iter().enumerate().find_map(|(i, d)| {
+        let id = DefId(i as u32);
+        (d.krate == krate && d.kind == DefKind::Fn && prog.name(id) == n).then_some(id)
+    }).unwrap();
+    let (twice, main) = (def(&prog, "twice"), def(&prog, "main"));
+    let mut tcx = Tcx::new();
+    tcx.collect(&prog);
+    assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+    let mut u = Unit::new(prog, tcx, core);
+    let up = &mut *u as *mut Unit;
+    unsafe { UNIT = up };
+    assert!(u.tier1.is_some(), "the fixture needs O3");
+    enable_pipelining(&u.prog.session.options);
+    // twice runs its first code under its count stub; its takes give way
+    let id = crate::owner::call(crate::owner::Class::Program, || {
+        let id = u.fn_id(FnKey::Inst(twice, Vec::new()));
+        let c = unsafe { compile_fn(up, id) }.unwrap();
+        u.install(id, &c.0, &c.2, c.1, 0).unwrap();
+        let code = u.fns[id as usize].code;
+        u.arm_counter_as(id, code, true);
+        id
+    });
+    TAKE_GIVES_WAY.store(id, Ordering::Relaxed);
+    let rec = crate::owner::call(crate::owner::Class::Program, || tier_rec(&u.slots, id) as usize) as *const AtomicU64;
+    let state = || unsafe { (*rec.add(3)).load(Ordering::Acquire) };
+    assert_eq!(state(), T_COUNTING, "twice counts its calls");
+    // a call turned it hot and queued it (queue_counting, without the inbox: no worker runs here)
+    let queue_again = || unsafe {
+        let (code, stub) = ((*rec.add(1)).load(Ordering::Relaxed), (*rec.add(2)).load(Ordering::Relaxed));
+        let _ = crate::owner::call(crate::owner::Class::Program, || SlotWord::of(&(&*up).slots, id).compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst));
+        assert!((*rec.add(3)).compare_exchange(T_COUNTING, T_QUEUED, Ordering::SeqCst, Ordering::SeqCst).is_ok(), "twice was counting");
+    };
+    queue_again();
+    let mut takes = 0;
+    loop {
+        takes += 1;
+        assert!(!unsafe { compile_tier1(up, id) }, "twice's take gave way");
+        if state() != T_COUNTING || takes == 6 {
+            break;
+        }
+        queue_again();
+    }
+    assert_eq!(takes, 2, "with nothing changed, a take that gave way counted twice again after each of its {} takes: each next call queued it for the same take", takes);
+    assert_eq!(state(), T_QUEUED, "twice waits for a change: its calls are not counted");
+    // `why-tier stuck` names it, and what it waits for
+    crate::inspect::tierlog::drain();
+    crate::owner::call(crate::owner::Class::Program, || {
+        let stuck = tier_stuck(&u);
+        assert!(stuck.iter().any(|s| s.0 == id && s.1.contains("nothing changed")), "twice is stuck below O3 and says why: {:?}", stuck);
+    });
+    // a build on the owner is a change: one more take, then it waits again
+    crate::owner::call(crate::owner::Class::Program, || {
+        let m = u.fn_id(FnKey::Inst(main, Vec::new()));
+        let c = unsafe { compile_fn(up, m) }.unwrap();
+        u.install(m, &c.0, &c.2, c.1, 0).unwrap();
+    });
+    rearm_bailed(up);
+    assert_eq!(state(), T_COUNTING, "twice counts again after a build on the owner");
+    queue_again();
+    assert!(!unsafe { compile_tier1(up, id) }, "twice's take gave way again");
+    assert_eq!(state(), T_QUEUED, "one take per change: twice waits for the next one");
+    rearm_bailed(up);
+    assert_eq!(state(), T_QUEUED, "nothing changed since: twice still waits");
+    // a take that meets a slot in flight (a candidate's preparation waiting for another thread's
+    // back end) waits for that flight's end off the owner and takes again: it builds, rather than
+    // give way and wait for an unrelated change ("gave way on a wait again")
+    TAKE_GIVES_WAY.store(u32::MAX, Ordering::Relaxed);
+    let m = crate::owner::call(crate::owner::Class::Program, || u.fn_id(FnKey::Inst(main, Vec::new())));
+    *TAKE_MEETS_FLIGHT.lock().unwrap() = Some((id, m));
+    let waits = || crate::owner::BAILS[3].load(Ordering::Relaxed);
+    let waits0 = waits();
+    struct P(*mut Unit);
+    unsafe impl Send for P {}
+    let p = P(up);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let p = p;
+        let me = crate::waits::me();
+        crate::owner::call(crate::owner::Class::Program, || unsafe { begin_flight(p.0, m, me, &[m]) });
+        tx.send(()).unwrap();
+        // the flight ends once the take gave the owner back for it (bounded: a take that never
+        // waits is the failure below, not a hang)
+        let t0 = std::time::Instant::now();
+        while waits() == waits0 && t0.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        crate::owner::call(crate::owner::Class::Program, || unsafe { end_flight(p.0, &[m]) });
+    });
+    rx.recv().unwrap();
+    assert!(unsafe { compile_tier1(up, id) }, "twice's take met a slot in flight: it waited for the flight's end and built");
+    holder.join().unwrap();
+    assert_eq!(waits(), waits0 + 1, "the take met the flight once (a wait bail), then took again after its end");
+    *TAKE_MEETS_FLIGHT.lock().unwrap() = None;
+    // (process exit owns the runtime's teardown)
+    std::mem::forget(u);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+const EDIT_SOURCE: &str = r#"
+pub fn hot(out: &mut u32) { *out = 6; }
+pub struct Key { f: fn() -> u32 }
+fn one() -> u32 { 1 }
+fn two() -> u32 { 2 }
+const KEY: Key = Key { f: one };
+#[inline(always)]
+fn call(k: &'static Key) -> u32 { (k.f)() }
+pub fn keyed(out: &mut u32) { *out = call(&KEY); }
+fn main() {
+    let mut x = 0;
+    hot(&mut x);
+    keyed(&mut x);
+}
+"#;
+
+/// A hot fn edited mid-run counts its calls again, in front of its patch's code, and returns to O3
+/// within its normal count: whether the edit found it counting, at O3, in its counted (PGO)
+/// window, with its O3 take running, or final by the verdict an earlier run stored (which the
+/// settled state's periodic look counts again at a raised bar, final again unless its rate rose
+/// to it, where it counts a slot this run made final again at the threshold). A patch left a slot marked queued (O3 code, a counted
+/// window, a take) with its count stub gone, and a take it dropped left its slot the same: their
+/// calls were never counted again, and a live app's edited draw ran O1 code for the rest of the
+/// run (11-17). And a hot fn that calls through a fn pointer in constant data (a thread-local
+/// key's getter, a known vtable's method) calls that function directly at O3 and inlines it; an
+/// edit that points the constant at another function makes new data, which the next call and
+/// the next O3 build follow.
+#[test]
+fn a_hot_fn_edited_mid_run_returns_to_o3() {
+    isolated_test!(a_hot_fn_edited_mid_run_returns_to_o3);
+    crate::borrowck::lazy::disable_gandalf();
+    if std::env::var_os("RELAX_STD").is_none() {
+        std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+    }
+    let dir = std::env::temp_dir().join(format!("relax-edited-hot-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("input.rs");
+    std::fs::write(&path, EDIT_SOURCE).unwrap();
+    let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(crate::Session::default()), path.to_str().unwrap(), "edited_hot", false).unwrap();
+    let def = |prog: &Program, n: &str| prog.defs.iter().enumerate().find_map(|(i, d)| {
+        let id = DefId(i as u32);
+        (d.krate == krate && d.kind == DefKind::Fn && prog.name(id) == n).then_some(id)
+    }).unwrap();
+    let (hot, keyed, one, two) = (def(&prog, "hot"), def(&prog, "keyed"), def(&prog, "one"), def(&prog, "two"));
+    let mut tcx = Tcx::new();
+    tcx.collect(&prog);
+    assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+    let mut u = Unit::new(prog, tcx, core);
+    let up = &mut *u as *mut Unit;
+    unsafe { UNIT = up };
+    assert!(u.tier1.is_some(), "the fixture needs O3");
+    enable_pipelining(&u.prog.session.options);
+    let threshold = u.tier1.as_ref().unwrap().threshold;
+    // hot runs its first code under its count stub
+    let (id, file) = crate::owner::call(crate::owner::Class::Program, || {
+        let id = u.fn_id(FnKey::Inst(hot, Vec::new()));
+        let c = unsafe { compile_fn(up, id) }.unwrap();
+        u.install(id, &c.0, &c.2, c.1, 0).unwrap();
+        let code = u.fns[id as usize].code;
+        u.arm_counter_as(id, code, true);
+        (id, u.prog.def(hot).file)
+    });
+    let rec = crate::owner::call(crate::owner::Class::Program, || tier_rec(&u.slots, id) as usize) as *const AtomicU64;
+    // its count stub is in the slot, in front of the code it runs, and its count starts below the threshold
+    let counting = |what: &str| crate::owner::call(crate::owner::Class::Program, || unsafe {
+        let u = &*up;
+        let (code, stub) = ((*rec.add(1)).load(Ordering::Relaxed), (*rec.add(2)).load(Ordering::Relaxed));
+        assert_eq!((*rec.add(3)).load(Ordering::Acquire), T_COUNTING, "{what}: hot counts its calls");
+        assert!(stub != 0 && SlotWord::of(&u.slots, id).load(Ordering::SeqCst) == stub, "{what}: hot's count stub is in its slot");
+        assert_eq!(code, u.fns[id as usize].code, "{what}: the count stub runs hot's newest code");
+        assert!(!u.fns[id as usize].o3.load(Ordering::Relaxed), "{what}: hot's code is not O3");
+        let (now, _) = tier_clocks();
+        tier_cost_now(rec, threshold, now).0
+    });
+    let run = || {
+        let entry = unsafe { (&*up).fns[id as usize].code };
+        let mut r = 0u32;
+        unsafe { call_jit(up, entry, &mut r as *mut u32 as u64) }.unwrap_or_else(|p| panic!("JIT call panicked: {}", p.message));
+        r
+    };
+    // a call turned it hot and queued it (queue_counting, without the inbox: no worker runs here)
+    let queue_again = || unsafe {
+        let (code, stub) = ((*rec.add(1)).load(Ordering::Relaxed), (*rec.add(2)).load(Ordering::Relaxed));
+        let _ = crate::owner::call(crate::owner::Class::Program, || SlotWord::of(&(&*up).slots, id).compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst));
+        assert!((*rec.add(3)).compare_exchange(T_COUNTING, T_QUEUED, Ordering::SeqCst, Ordering::SeqCst).is_ok(), "hot was counting");
+    };
+    let mut src = EDIT_SOURCE.to_string();
+    let mut edit = |from: &str, to: &str| {
+        src = src.replace(from, to);
+        let outcome = unsafe { crate::reload::apply(up, vec![crate::reload::Edit { file, path: path.to_string_lossy().into_owned(), src: src.clone().into_bytes() }]) };
+        assert_eq!(outcome.rung, crate::reload::Rung::Patch, "{:?}", outcome.lines);
+    };
+    assert_eq!(run(), 6);
+    // edited while counting: it counts on, in front of the patch's code
+    edit("= 6;", "= 7;");
+    counting("counting, then edited");
+    assert_eq!(run(), 7);
+    // edited at O3: it counts again from nothing, and its next take builds the edit at O3
+    queue_again();
+    assert!(unsafe { compile_tier1(up, id) }, "hot gets O3 code");
+    assert!(u.fns[id as usize].o3.load(Ordering::Relaxed));
+    edit("= 7;", "= 8;");
+    let cost = counting("at O3, then edited");
+    assert!(cost < threshold, "an edited O3 fn counts from nothing: cost {cost} of {threshold}");
+    assert_eq!(run(), 8);
+    queue_again();
+    assert!(unsafe { compile_tier1(up, id) }, "the edited hot gets O3 code again");
+    assert!(u.fns[id as usize].o3.load(Ordering::Relaxed));
+    assert_eq!(run(), 8);
+    // edited in its counted (PGO) window: the window of the old body closes, it counts again
+    edit("= 8;", "= 9;");
+    counting("at O3 again, then edited");
+    queue_again();
+    assert!(u.fns[id as usize].rir.is_some(), "hot's patch left its RIR for the counted build");
+    assert!(unsafe { counted_build(up, id, false) }, "hot gets its counted build");
+    assert!(COUNTING.lock().unwrap().iter().any(|e| e.id == id), "hot's counted window is open");
+    assert_eq!(crate::inspect::codever::kind_at(&u, u.fns[id as usize].code).tier_name(), "counted", "its counted code says so (a profile's tier, versions), not O1");
+    edit("= 9;", "= 10;");
+    assert!(!COUNTING.lock().unwrap().iter().any(|e| e.id == id), "the counted window of hot's old body is closed");
+    counting("in its counted window, then edited");
+    assert_eq!(run(), 10);
+    // a patch lands while its O3 take runs: the take is dropped, the slot counts again
+    queue_again();
+    TAKE_MEETS_PATCH.store(id, Ordering::Relaxed);
+    assert!(!unsafe { compile_tier1(up, id) }, "a take a patch landed under is dropped");
+    TAKE_MEETS_PATCH.store(u32::MAX, Ordering::Relaxed);
+    counting("its take dropped by a patch");
+    queue_again();
+    assert!(unsafe { compile_tier1(up, id) }, "hot gets O3 code after its dropped take");
+    assert_eq!(run(), 10);
+    // final by the verdict an earlier run stored (a warm launch linking its code: never hot): the
+    // settled state's periodic look counts it again at STORED_RISE x the threshold, and its sweep
+    // makes it final again, the marks kept; edited while final, the settle's re-arm for the patch
+    // counts it again, in front of the patch's code. A warm session re-decided its stored tiers at
+    // the periodic look's second every launch, and built a few dozen O3s then
+    edit("= 10;", "= 11;");
+    counting("at O3, then edited before its stored verdict");
+    let w5 = || unsafe { (*rec.add(5)).load(Ordering::Relaxed) };
+    let final_now = |what: &str| crate::owner::call(crate::owner::Class::Program, || unsafe {
+        let u = &*up;
+        assert_eq!((*rec.add(3)).load(Ordering::Acquire), T_FINAL, "{what}: hot is final");
+        assert_eq!(SlotWord::of(&u.slots, id).load(Ordering::SeqCst), (*rec.add(1)).load(Ordering::Relaxed), "{what}: hot's slot calls its code, no count stub");
+    });
+    let rearm = |periodic: bool| crate::owner::call(crate::owner::Class::Program, || unsafe { settle_rearm_all(up, periodic) });
+    let stored = |v: crate::cache::TierVerdict| crate::owner::call(crate::owner::Class::Program, || unsafe { stored_tier_verdict(&*up, id, v, false) });
+    stored(crate::cache::TierVerdict::None);
+    final_now("its stored verdict: never hot");
+    assert_eq!(w5() & (STORED_FINAL | STORED_PARKED), STORED_FINAL, "a never-hot verdict marks hot final by a stored verdict, not parked");
+    let (_, recounted, _) = rearm(true);
+    assert!(recounted >= 1, "the periodic look counts hot among the stored decisions it recounts");
+    counting("the periodic look over a stored verdict");
+    assert_eq!(w5() & (STORED_FINAL | STORED_PARKED | STORED_RECOUNT), STORED_FINAL | STORED_RECOUNT, "a recount keeps the stored marks");
+    // half a threshold over it: the check of its next call (rt_hot's) leaves it counting
+    unsafe { tier_charge(rec, threshold + threshold / 2) };
+    let (now, wall) = tier_clocks();
+    assert_eq!(unsafe { tier_check(rec, threshold, now, wall) }, None, "a recount half a threshold over it counts on");
+    let cost = counting("over the threshold, under a recount's bar");
+    assert!(cost >= threshold, "the recount's cost is over the threshold: {cost} of {threshold}");
+    assert_eq!(w5() & STORED_FINAL, STORED_FINAL, "a cost under the raised bar reopens nothing");
+    assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { settle_recount_end(&*up, id) }), "the sweep ends the recount");
+    final_now("a recount under its bar");
+    assert_eq!(w5() & (STORED_FINAL | STORED_PARKED | STORED_RECOUNT), STORED_FINAL, "final again by its stored verdict");
+    // risen to the raised bar: its check queues it (rt_hot), the decision is this run's again
+    rearm(true);
+    counting("recounted again");
+    unsafe { tier_charge(rec, STORED_RISE * threshold + threshold) };
+    let (now, wall) = tier_clocks();
+    assert!(unsafe { tier_check(rec, threshold, now, wall) }.is_some(), "a recount over its bar is for the queue (rt_hot queues it)");
+    assert_eq!(w5() & (STORED_FINAL | STORED_RECOUNT), 0, "a rise clears the stored marks");
+    stored(crate::cache::TierVerdict::None);
+    final_now("its stored verdict again");
+    assert_eq!(run(), 11);
+    edit("= 11;", "= 12;");
+    let (n, _, _) = rearm(false);
+    assert!(n >= 1, "the settle's re-arm for a patch counts the stored decisions again");
+    counting("final by a stored verdict, then edited");
+    assert_eq!(w5() & (STORED_FINAL | STORED_PARKED), 0, "counting again clears the stored marks");
+    assert_eq!(run(), 12);
+    // made final by this run's own counts: the periodic look counts it again
+    assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { settle_final(&*up, id) }), "hot gets final from counting");
+    assert_eq!(w5() & STORED_FINAL, 0, "this run's decision is no stored one");
+    rearm(true);
+    counting("final by this run's counts, then the periodic look");
+    // parked by a stored verdict: final, its loops included, until a phase change re-arms it
+    stored(crate::cache::TierVerdict::Parked);
+    assert_eq!(w5() & (STORED_FINAL | STORED_PARKED), STORED_FINAL | STORED_PARKED, "a parked verdict marks hot parked and final by a stored verdict");
+    let (_, _, kept) = rearm(true);
+    assert!(kept >= 1, "the periodic look keeps a parked decision");
+    final_now("the periodic look over a parked verdict");
+    rearm(false);
+    counting("parked by a stored verdict, then new code reached");
+    assert_eq!(w5() & (STORED_FINAL | STORED_PARKED), 0, "counting again clears the parked marks");
+    assert_eq!(run(), 12);
+    // keyed calls through the fn pointer of constant data: at O3 a direct call, inlined, of the
+    // function the pointer names (passes::simplify, RoReader::fn_slot)
+    let k = crate::owner::call(crate::owner::Class::Program, || {
+        let k = u.fn_id(FnKey::Inst(keyed, Vec::new()));
+        let c = unsafe { compile_fn(up, k) }.unwrap();
+        u.install(k, &c.0, &c.2, c.1, 0).unwrap();
+        let code = u.fns[k as usize].code;
+        u.arm_counter_as(k, code, true);
+        k
+    });
+    let krec = crate::owner::call(crate::owner::Class::Program, || tier_rec(&u.slots, k) as usize) as *const AtomicU64;
+    let run_keyed = || {
+        let entry = unsafe { (&*up).fns[k as usize].code };
+        let mut r = 0u32;
+        unsafe { call_jit(up, entry, &mut r as *mut u32 as u64) }.unwrap_or_else(|p| panic!("JIT call panicked: {}", p.message));
+        r
+    };
+    let keyed_o3 = |what: &str| unsafe {
+        let (code, stub) = ((*krec.add(1)).load(Ordering::Relaxed), (*krec.add(2)).load(Ordering::Relaxed));
+        let _ = crate::owner::call(crate::owner::Class::Program, || SlotWord::of(&(&*up).slots, k).compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst));
+        assert!((*krec.add(3)).compare_exchange(T_COUNTING, T_QUEUED, Ordering::SeqCst, Ordering::SeqCst).is_ok(), "{what}: keyed was counting");
+        assert!(compile_tier1(up, k), "{what}: keyed gets O3 code");
+    };
+    let inlined = |f: DefId| crate::owner::call(crate::owner::Class::Program, || {
+        let c = u.fn_id(FnKey::Inst(f, Vec::new()));
+        u.fns[c as usize].history().inlined_into.contains(&k)
+    });
+    assert_eq!(run_keyed(), 1);
+    keyed_o3("first");
+    assert!(inlined(one), "keyed's O3 build calls `one` through the constant's fn pointer directly, and inlines it");
+    assert_eq!(run_keyed(), 1);
+    // the constant points at `two` now: new data, which the next call and the next O3 build read
+    edit("Key { f: one }", "Key { f: two }");
+    assert_eq!(run_keyed(), 2, "the call follows the edited constant");
+    keyed_o3("edited");
+    assert!(inlined(two), "the edit's O3 build calls `two` directly, and inlines it");
+    assert_eq!(run_keyed(), 2, "the edit's O3 code calls `two`");
+    // (process exit owns the runtime's teardown)
+    std::mem::forget(u);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 const LEFT_SOURCE: &str = r#"
 const K1: u32 = 40 + 2;
 const K2: u32 = 6 * 7;
@@ -792,6 +1254,79 @@ fn a_left_out_build_is_built_again_once_per_thing_it_waited_on() {
     assert!(!o3_left_out(up, root, mid, &[leaf], &unmade, &[]), "a left-out needing a slot the owner built already waits again");
     crate::owner::call(crate::owner::Class::Program, || ());
     assert_eq!(retiers(root), 1, "queued again for a slot the owner built already: a loop");
+    // (process exit owns the runtime's teardown)
+    std::mem::forget(u);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+const ASSOC_SOURCE: &str = r#"
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Op(pub u8);
+impl Op {
+    pub const A: Op = Op(1);
+    pub const B: Op = Op(2);
+    pub const C: Op = Op(3);
+    pub const D: Op = Op(4);
+    pub const E: Op = Op(5);
+    pub const F: Op = Op(6);
+    pub const G: Op = Op(7);
+    pub const H: Op = Op(8);
+    pub const I: Op = Op(9);
+    pub const J: Op = Op(10);
+    pub const K: Op = Op(11);
+    pub const L: Op = Op(12);
+    pub const M: Op = Op(13);
+    pub const N: Op = Op(14);
+    pub const O: Op = Op(15);
+    pub const P: Op = Op(16);
+}
+pub fn pick(x: u8) -> Op {
+    match x { 0 => Op::A, 1 => Op::B, 2 => Op::C, 3 => Op::D, 4 => Op::E, 5 => Op::F, 6 => Op::G, 7 => Op::H, 8 => Op::I, 9 => Op::J, 10 => Op::K, 11 => Op::L, 12 => Op::M, 13 => Op::N, 14 => Op::O, _ => Op::P }
+}
+pub fn code(o: Op) -> u8 {
+    match o { Op::A => 1, Op::B => 2, Op::C => 3, Op::D => 4, Op::E => 5, Op::F => 6, Op::G => 7, Op::H => 8, Op::I => 9, Op::J => 10, Op::K => 11, Op::L => 12, Op::M => 13, Op::N => 14, Op::O => 15, _ => 0 }
+}
+fn main() {
+    let _ = code(pick(1));
+}
+"#;
+
+/// A front off the owner notes every associated constant its body names at once, as it notes free
+/// ones, in expressions and in patterns. The lowering stops at the first constant nobody evaluated
+/// yet, and a front makes WANT_ROUNDS lowerings around the owner's drain: a body naming more
+/// associated constants than that never got its front off the owner ("needs unit"), and its hot
+/// caller's O3 build left it out until the owner built it (a script VM's opcode dispatch on its
+/// `Opcode::*` constants, its parser's step and operator table, a shader compiler's opcode: the
+/// most common left-out of the test runs of 11-22..11-26).
+#[test]
+fn a_front_naming_many_associated_constants_is_made_off_the_owner() {
+    isolated_test!(a_front_naming_many_associated_constants_is_made_off_the_owner);
+    crate::borrowck::lazy::disable_gandalf();
+    if std::env::var_os("RELAX_STD").is_none() {
+        std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+    }
+    let dir = std::env::temp_dir().join(format!("relax-assoc-consts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("input.rs");
+    std::fs::write(&path, ASSOC_SOURCE).unwrap();
+    let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(crate::Session::default()), path.to_str().unwrap(), "assoc_consts", false).unwrap();
+    let def = |prog: &Program, n: &str| prog.defs.iter().enumerate().find_map(|(i, d)| {
+        let id = DefId(i as u32);
+        (d.krate == krate && d.kind == DefKind::Fn && prog.name(id) == n).then_some(id)
+    }).unwrap();
+    let (pick_d, code_d) = (def(&prog, "pick"), def(&prog, "code"));
+    let mut tcx = Tcx::new();
+    tcx.collect(&prog);
+    assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+    let mut u = Unit::new(prog, tcx, core);
+    let up = &mut *u as *mut Unit;
+    unsafe { UNIT = up };
+    let (pick, code) = crate::owner::call(crate::owner::Class::Program, || (u.fn_id(FnKey::Inst(pick_d, Vec::new())), u.fn_id(FnKey::Inst(code_d, Vec::new()))));
+    let front = crate::owner::call(crate::owner::Class::Program, || u.front.clone());
+    assert!(prefront_slot(&front, pick), "the front of a body that returns 16 associated constants was not made off the owner");
+    assert!(prefront_slot(&front, code), "the front of a body that matches on 15 associated constants was not made off the owner");
+    let taken = crate::owner::call(crate::owner::Class::Program, || unsafe { (take_lowered_ahead(&mut *up, pick).is_some(), take_lowered_ahead(&mut *up, code).is_some()) });
+    assert_eq!(taken, (true, true), "a front made off the owner was refused at its take (pick, code)");
     // (process exit owns the runtime's teardown)
     std::mem::forget(u);
     std::fs::remove_dir_all(dir).unwrap();

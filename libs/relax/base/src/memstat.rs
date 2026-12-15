@@ -89,14 +89,17 @@ pub enum Tag {
     Patterns,
     /// building and transforming a body's MIR for the borrow checker
     Mir,
+    /// `makepad run`'s background check of the crates' items (typeck_bg.rs ItemPass): its own
+    /// blocks; what the phases under it tag (sigs, typeck, ..) stays theirs
+    ItemPass,
 }
 
-pub const N_TAGS: usize = 39;
+pub const N_TAGS: usize = 40;
 pub const TAG_NAMES: [&str; N_TAGS] = [
     "other", "boot", "parse", "parse-body", "derive", "macro_rules", "fmt", "mac-other", "load", "resolve", "syms", "sigs", "types",
     "typeck", "gandalf", "lower", "opt", "codegen", "layout", "unit", "cache-load", "cache-store", "ctfe", "O3", "pmhost", "parse-lazy",
     "rx-sources", "rx-schema", "rx-lower", "rx-input", "source", "front-image", "front-record", "program-items", "macro-output", "planner",
-    "body-lints", "patterns", "mir",
+    "body-lints", "patterns", "mir", "item-pass",
 ];
 
 /// 0 undecided, 1 off, 2 on (decided at the first allocation, never changed)
@@ -169,7 +172,8 @@ pub fn tagged<R>(t: Tag, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-#[repr(align(64))]
+#[cfg_attr(target_arch = "aarch64", repr(align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
 struct Ctr {
     live: AtomicI64,
     peak: AtomicI64,
@@ -310,12 +314,7 @@ unsafe impl GlobalAlloc for Counting {
             return p;
         }
         #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
-        {
-            let p = crate::zone_alloc::domain::run_alloc(l, false);
-            if !p.is_null() {
-                return p;
-            }
-        }
+        if let Some(p) = crate::zone_alloc::domain::run_alloc(l, false) { return p; }
         let h = hdr(l.align());
         let b = outside_domains(|| System.alloc(Layout::from_size_align_unchecked(l.size() + h, l.align().max(HDR))));
         if b.is_null() {
@@ -342,12 +341,7 @@ unsafe impl GlobalAlloc for Counting {
             return p;
         }
         #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
-        {
-            let p = crate::zone_alloc::domain::run_alloc(l, true);
-            if !p.is_null() {
-                return p;
-            }
-        }
+        if let Some(p) = crate::zone_alloc::domain::run_alloc(l, true) { return p; }
         let h = hdr(l.align());
         let b = outside_domains(|| System.alloc_zeroed(Layout::from_size_align_unchecked(l.size() + h, l.align().max(HDR))));
         if b.is_null() {
@@ -425,13 +419,12 @@ impl Counting {
         // A counted block an op grows moves into the op's domain heap, headerless, as a new one
         // would be there.
         #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
-        {
-            let q = crate::zone_alloc::domain::run_alloc(Layout::from_size_align_unchecked(new, l.align()), false);
+        if let Some(q) = crate::zone_alloc::domain::run_alloc(Layout::from_size_align_unchecked(new, l.align()), false) {
             if !q.is_null() {
                 std::ptr::copy_nonoverlapping(p, q, l.size().min(new));
                 self.dealloc_counted(p, l);
-                return q;
             }
+            return q;
         }
         let h = hdr(l.align());
         let b = p.sub(h);
@@ -1077,7 +1070,11 @@ mod sites {
         let mut h: u64 = 0xcbf29ce484222325;
         for f in fr { h = (h ^ f as u64).wrapping_mul(0x100000001b3); }
         if h == 0 { h = 1; }
-        while LOCK.swap(true, Acquire) { std::hint::spin_loop(); }
+        // (in a plain fork's child the holder may be a thread it does not have: unattributed)
+        while LOCK.swap(true, Acquire) {
+            if crate::zone_alloc::arenas_closed() { return 0; }
+            std::hint::spin_loop();
+        }
         let mut i = (h as usize) & (N - 1);
         let mut id = 0u32;
         for _ in 0..64 {

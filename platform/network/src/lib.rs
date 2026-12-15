@@ -1,8 +1,23 @@
+// thread-locals take no pthread key each on Android (libs/thread_local)
+#[macro_use(thread_local)]
+extern crate makepad_thread_local;
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+pub mod at_rest;
 pub mod backend;
 // The blocking client is a native socket API; wasm uses the async web backend.
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub mod blocking_http;
 pub mod digest;
+pub mod sha3;
+pub mod mlkem;
+pub mod p256_verify;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm_random;
+#[cfg(target_arch = "wasm32")]
+pub use wasm_random::os_random;
+#[cfg(not(target_arch = "wasm32"))]
+pub use tls::os_random;
 // Fleet credentials, the TLS front and the LAN bind rule (tools/fleet-identity.md).
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub mod fleet;
@@ -36,14 +51,17 @@ pub mod ledger {
     }
     pub fn report() -> String { "net: not recorded on the web\n".to_string() }
 }
-// `recv_timeout` reads the std clock, as std's does (callers are linted).
-#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
-pub mod mpsc;
 // The blocking TCP websocket is native-only; wasm uses backend::web.
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub mod plain_web_socket;
+// Peer-to-peer reach: self-address discovery, router port mapping, hole punching, address words.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+pub mod p2p;
+#[cfg(any(makepad_os, feature = "pure-rust-tls"))]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+pub mod makepad_os_tls;
 pub mod runtime;
-pub mod runtime_handle;
 pub mod socket_stream;
 // TLS server and pinned identities on each OS's own TLS stack (native only).
 #[cfg(not(target_arch = "wasm32"))]
@@ -53,22 +71,30 @@ pub mod tls;
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub mod tunnel;
-pub mod types;
-pub mod ui_signal;
 // TCP parsing helpers expose native socket deadlines alongside pure parsers.
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub mod utils;
 pub mod web_socket_parser;
 
+// The types, channels, UI signals and runtime handle ABI that a crate built by
+// another compiler shares with this one live in makepad-network-api.
+pub use makepad_network_api::{mpsc, runtime_handle, types, ui_signal};
+
 pub const HTTP_BODY_LIMIT_ERROR: &str = "response body exceeds configured limit";
 
+pub use crate::at_rest::{at_rest_protection, exclude_from_backups, protect_at_rest, unprotect_at_rest, Protection};
 pub use crate::backend::{EventSink, NetworkBackend, UnsupportedBackend};
 pub use crate::http_server::{
-    start_http_server, HttpServer, HttpServerRequest, HttpServerResponse, HttpServerThread,
-    HttpServerResponseSender,
+    start_http_server, start_http_server_with, HttpListenerOptions, HttpServer, HttpServerRequest,
+    HttpServerResponse, HttpServerResponseSender, HttpServerThread, HttpStream,
 };
 pub use crate::runtime::{NetworkConfig, NetworkRuntime};
-pub use crate::runtime_handle::NetworkRuntimeHandle;
+pub use crate::runtime_handle::{
+    HttpServerHeadersView, HttpServerResponseBuffers, NetworkHttpReplyHandle, NetworkHttpServer,
+    NetworkHttpServerEvent, NetworkHttpServerHandle, NetworkHttpServerHeaders,
+    NetworkRuntimeHandle, NetworkRuntimeService, NetworkServerWsHandle, NetworkSocket,
+    NetworkSocketHandle, ServerWsSendKind,
+};
 pub use crate::socket_stream::SocketStream;
 pub use crate::types::{
     HttpError, HttpMethod, HttpProgress, HttpRequest, HttpResponse, NetworkError, NetworkResponse,

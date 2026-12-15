@@ -25,27 +25,49 @@ enum Ctx {
     Foreign,
 }
 
+/// The crate's items, from its root through its module files (`check_file` of each file).
 pub fn check_crate(prog: &Program, tcx: &crate::tcx::Tcx, krate: u32) -> Vec<String> {
+    check_crate_in(prog, tcx, krate, None).into_iter().map(|(_, e)| e).collect()
+}
+
+/// `check_crate` of the files `files` (None: every module file, reached from the root), its
+/// errors with the file each is in. Each file is walked on its own (an out-of-line module's
+/// file is a walk of its own in the crate's walk too): a resident check walks the files a body
+/// edit changed only and keeps the others' errors.
+fn check_crate_in(prog: &Program, tcx: &crate::tcx::Tcx, krate: u32, files: Option<&std::collections::HashSet<u32>>) -> Vec<(u32, String)> {
     let info = &prog.crates[krate as usize];
     let feats = info.features(prog);
     let root_file = prog.mods[info.root_mod as usize].file;
-    let mut w = Gates::new(prog, tcx, krate, root_file, feats);
-    w.crate_features();
-    w.cfg_scan();
-    w.root_attrs();
-    let pf = &prog.files[root_file as usize];
-    let items: Vec<ItemId> = pf.ast.root_items.iter().copied().collect();
-    w.items(&items, Ctx::Free);
+    let mut errors = Vec::new();
+    let walk = |file: u32, errors: &mut Vec<(u32, String)>| {
+        let mut w = Gates::new(prog, tcx, krate, file, feats);
+        // (the root's walk reaches each module file; a filtered one walks just its own)
+        w.recurse = files.is_none();
+        if file == root_file { w.crate_features(); }
+        w.cfg_scan();
+        w.root_attrs();
+        let items: Vec<ItemId> = w.ast.root_items.iter().copied().collect();
+        w.items(&items, Ctx::Free);
+        errors.append(&mut w.errors);
+    };
+    match files {
+        None => walk(root_file, &mut errors),
+        Some(fs) => {
+            let mut fs: Vec<u32> = fs.iter().copied().filter(|&f| prog.file_crate.get(f as usize).copied() == Some(krate)).collect();
+            fs.sort_unstable();
+            for f in fs { walk(f, &mut errors); }
+        }
+    }
     // the attributes written on macro calls the parser expanded (it records them under makepad check)
     let mut seen = std::collections::HashSet::new();
     for (path, pos, name) in crate::macros::uses::mac_call_attrs() {
-        let Some(file) = prog.file_paths.iter().position(|p| *p == path) else { continue };
-        if prog.file_crate.get(file).copied() != Some(krate) || !seen.insert((file, pos)) { continue; }
-        let mut g = w.in_file(file as u32);
+        let Some(file) = prog.current_file_by_path(&path, Some(krate)) else { continue };
+        if prog.file_crate.get(file).copied() != Some(krate) || !crate::lint::in_files(files, file as u32) || !seen.insert((file, pos)) { continue; }
+        let mut g = Gates::new(prog, tcx, krate, file as u32, feats);
         g.gate_attr_name(&name, pos);
-        w.errors.append(&mut g.errors);
+        errors.append(&mut g.errors);
     }
-    w.errors
+    errors
 }
 
 struct Gates<'a> {
@@ -62,15 +84,27 @@ struct Gates<'a> {
     feats: &'a Features,
     /// the innermost position recorded so far (types and patterns keep none of their own)
     cur_pos: u32,
-    /// names a body's lexical ribs bind: (name, is a type parameter) -- for `future_proof_import`
-    binders: Vec<(String, bool)>,
-    errors: Vec<String>,
+    /// what a body's lexical ribs bind, innermost last -- for `future_proof_import`
+    binders: Vec<Binder>,
+    /// whether an out-of-line module's file is walked where its `mod` item is (`check_crate_in`)
+    recurse: bool,
+    errors: Vec<(u32, String)>,
+}
+
+/// One thing a body's ribs bind. A pattern's names are read only when a `use` in the body asks
+/// for one: whether each is a binding or names a constant is a name lookup, too costly to make
+/// for every pattern of every body.
+enum Binder {
+    /// a generic parameter: (name, is a type parameter)
+    Generic(String, bool),
+    /// the value bindings of a pattern, as the scope it is written in resolves its names
+    Pattern(PatId, u32),
 }
 
 impl<'a> Gates<'a> {
     fn new(prog: &'a Program, tcx: &'a crate::tcx::Tcx, krate: u32, file: u32, feats: &'a Features) -> Gates<'a> {
         let pf = &*prog.files[file as usize];
-        Gates { prog, tcx, scope: prog.crates[krate as usize].root_mod, krate, file, pf, ast: &pf.ast, src: prog.src(file), cfg: &prog.crates[krate as usize].cfg, feats, cur_pos: 0, binders: Vec::new(), errors: Vec::new() }
+        Gates { prog, tcx, scope: prog.crates[krate as usize].root_mod, krate, file, pf, ast: &pf.ast, src: prog.src(file), cfg: &prog.crates[krate as usize].cfg, feats, cur_pos: 0, binders: Vec::new(), recurse: true, errors: Vec::new() }
     }
 
     /// A walker over another file of the crate (an out-of-line module), sharing nothing.
@@ -99,17 +133,17 @@ impl<'a> Gates<'a> {
         if self.feats.has(feature) || !self.is_source(pos) {
             return;
         }
-        self.errors.push(self.prog.record_error(self.file, pos, "typeck", format!("E0658: {}", msg)));
+        self.errors.push((self.file, self.prog.record_error(self.file, pos, "typeck", format!("E0658: {}", msg))));
     }
 
     fn uncoded(&mut self, pos: u32, msg: &str) {
         if !self.is_source(pos) { return; }
-        self.errors.push(self.prog.record_uncoded_error(self.file, pos, "typeck", msg.to_string()));
+        self.errors.push((self.file, self.prog.record_uncoded_error(self.file, pos, "typeck", msg.to_string())));
     }
 
     fn coded(&mut self, code: &str, pos: u32, msg: &str) {
         if !self.is_source(pos) { return; }
-        self.errors.push(self.prog.record_error(self.file, pos, "typeck", format!("{}: {}", code, msg)));
+        self.errors.push((self.file, self.prog.record_error(self.file, pos, "typeck", format!("{}: {}", code, msg))));
     }
 
     // ---------------------------------------------------------------- the crate
@@ -192,11 +226,62 @@ impl<'a> Gates<'a> {
     /// the ones it then strips, which the parser has already removed from the tree here.
     /// (A `cfg` nested in a stripped item is gated too, where rustc never evaluates it.)
     fn cfg_scan(&mut self) {
+        if self.pf.toks.is_sparse() && !self.pf.token_input {
+            let mut local = Vec::new();
+            if crate::lexer::lex(&self.pf.src[..self.pf.src_len as usize], self.pf.edition, &mut local).is_ok() {
+                let mut skip_bytes: Vec<(u32, u32)> = self.ast.items.iter().filter_map(|it| match it.kind {
+                    ItemKind::MacroRules(r) if r.hi > r.lo => {
+                        let lo = self.pf.tok(r.lo).lo;
+                        let hi = self.pf.tok(r.hi - 1).hi;
+                        (lo < self.pf.src_len && hi > lo).then_some((lo, hi))
+                    }
+                    _ => None,
+                }).collect();
+                skip_bytes.sort_unstable();
+                let n = local.len();
+                let mut i = 1;
+                while i + 2 < n {
+                    let t = local[i];
+                    if t.lo >= self.pf.src_len { break; }
+                    let name = if t.kind == T::Ident { self.pf.bytes(t.lo, t.hi) } else { &[][..] };
+                    let (is_cfg, is_attr) = (name == b"cfg", name == b"cfg_attr");
+                    if (is_cfg || is_attr) && !skip_bytes.iter().any(|&(lo, hi)| t.lo >= lo && t.lo < hi) {
+                        let after = local[i + 1].kind;
+                        let before = local[i - 1].kind;
+                        let attr = before == T::OpenBracket && after == T::OpenParen;
+                        let mac = is_cfg && after == T::Not && local[i + 2].kind == T::OpenParen;
+                        if attr || mac {
+                            let open = if attr { i + 1 } else { i + 2 };
+                            let mut depth = 0i32;
+                            let mut j = open;
+                            let mut end = n;
+                            while j < n {
+                                match local[j].kind {
+                                    T::OpenParen | T::OpenBracket | T::OpenBrace => depth += 1,
+                                    T::CloseParen | T::CloseBracket | T::CloseBrace => {
+                                        depth -= 1;
+                                        if depth == 0 { end = j; break; }
+                                    }
+                                    T::Comma if depth == 1 && is_attr => { end = j; break; }
+                                    _ => {}
+                                }
+                                j += 1;
+                            }
+                            self.cfg_gates_in_slice(&local, open + 1, end);
+                            i = end.max(i + 1);
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                return;
+            }
+        }
         let mut skip: Vec<(u32, u32)> = self.ast.items.iter().filter_map(|it| match it.kind {
             ItemKind::MacroRules(r) => Some((r.lo, r.hi)),
             _ => None,
         }).collect();
-        skip.sort();
+        skip.sort_unstable();
         let n = self.pf.toks.len();
         let mut i = 1;
         while i + 2 < n {
@@ -229,6 +314,26 @@ impl<'a> Gates<'a> {
                     self.cfg_gates_in(open + 1, end);
                     i = end.max(i + 1);
                     continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn cfg_gates_in_slice(&mut self, toks: &[crate::lexer::Tok], lo: usize, hi: usize) {
+        let mut i = lo;
+        while i < hi {
+            let t = toks[i];
+            if t.kind == T::Ident {
+                let name = String::from_utf8_lossy(self.pf.bytes(t.lo, t.hi)).into_owned();
+                let call = i + 1 < hi && toks[i + 1].kind == T::OpenParen;
+                let pos = t.lo;
+                if call && name == "target" {
+                    self.gate("cfg_target_compact", pos, "compact `cfg(target(..))` is experimental and subject to change");
+                } else if !call || name == "version" {
+                    if let Some(&(cfg_name, feature)) = GATED_CFGS.iter().find(|(n, _)| *n == name) {
+                        self.gate(feature, pos, &format!("`cfg({})` is experimental and subject to change", cfg_name));
+                    }
                 }
             }
             i += 1;
@@ -525,6 +630,7 @@ impl<'a> Gates<'a> {
                 self.items(&items, Ctx::Free);
             }
             ItemKind::Mod(crate::ast::Opt::None) => {
+                if !self.recurse { return; }
                 let Some(&d) = self.prog.item_defs.get(&(self.file, id.0)) else { return };
                 let def = self.prog.def(d);
                 if def.kind != DefKind::Mod { return; }
@@ -624,10 +730,11 @@ impl<'a> Gates<'a> {
             Ty::Tuple(l) => for &t in ast.list(l) { self.impl_traits(t, out) },
             Ty::Path(p) => {
                 for seg in ast.segs(p.segs) {
-                    if let Some(GenericArgs::Angle(l)) = ast.gargs(seg.args()) {
-                        for ga in ast.list(*l) {
-                            match *ga {
-                                GenericArg::Type(t) | GenericArg::Binding(_, _, t) => self.impl_traits(t, out),
+                    if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(ast.seg_args(*seg)) {
+                        for ga in ast.list(l) {
+                            match ga.kind() {
+                                GenericArgKind::Type(t) => self.impl_traits(t, out),
+                                GenericArgKind::Binding(row) => self.impl_traits(ast.row(row).ty, out),
                                 _ => {}
                             }
                         }
@@ -719,9 +826,9 @@ impl<'a> Gates<'a> {
     fn trait_path_sugar(&mut self, path: &Path) {
         let ast = self.ast;
         let Some(last) = ast.segs(path.segs).last().copied() else { return };
-        let paren = match ast.gargs(last.args()) {
-            Some(GenericArgs::Paren(..)) => true,
-            Some(GenericArgs::Angle(_)) => false,
+        let paren = match ast.gargs_kind(ast.seg_args(last)) {
+            Some(GenericArgsKind::Paren(..)) => true,
+            Some(GenericArgsKind::Angle(_)) => false,
             None => return,
         };
         let Some(td) = self.tcx.resolve_type_path_def(self.prog, self.file, self.scope, path) else { return };
@@ -756,7 +863,7 @@ impl<'a> Gates<'a> {
     fn path_stability(&mut self, p: &Path) {
         if p.has_qself() || !matches!(self.pf.expansion_kind(p.lo), crate::parser::ExpnKind::Root | crate::parser::ExpnKind::LocalRules) { return; }
         let segs = self.ast.segs(p.segs);
-        let names: Vec<&str> = segs.iter().map(|sg| self.pf.text(sg.name)).collect();
+        let names: Vec<&str> = segs.iter().map(|sg| self.pf.seg_text(*sg)).collect();
         if !matches!(names.first(), Some(&"std" | &"core" | &"alloc")) { return; }
         // (a local item or crate of that name shadows the library's)
         if !p.global() {
@@ -766,10 +873,18 @@ impl<'a> Gates<'a> {
                 }
             }
         }
+        if let Some(root) = relax_internal(&names) {
+            // (no module of rustc's library: its resolve error for the path)
+            // (at the segment that does not resolve, rustc's span)
+            if !self.feats.has(RELAX_INTERNALS) {
+                self.errors.push((self.file, self.prog.record_error(self.file, self.ast.seg_name(segs[1]).lo, "typeck", format!("E0433: cannot find `intrinsics_mem` in `{root}`"))));
+            }
+            return;
+        }
         if let Some((feature, reason)) = table_entry(&names) {
             if self.feats.has(&feature) { return; }
             let msg = match reason { Some(r) => format!("E0658: use of unstable library feature `{}`: {}", feature, r), None => format!("E0658: use of unstable library feature `{}`", feature) };
-            self.errors.push(self.prog.record_error(self.file, p.lo, "typeck", msg));
+            self.errors.push((self.file, self.prog.record_error(self.file, p.lo, "typeck", msg)));
         }
     }
 
@@ -783,28 +898,31 @@ impl<'a> Gates<'a> {
             }
         }
         for seg in self.ast.segs(p.segs).to_vec() {
-            self.generic_args(seg.args());
+            self.generic_args(self.ast.seg_args(seg));
         }
     }
 
     fn generic_args(&mut self, id: GenericArgsId) {
-        let Some(ga) = self.ast.gargs(id).copied() else { return };
+        let ast = self.ast;
+        let Some(ga) = ast.gargs_kind(id) else { return };
         match ga {
-            GenericArgs::Angle(l) => {
+            GenericArgsKind::Angle(l) => {
                 for a in self.ast.list(l).to_vec() {
-                    match a {
-                        GenericArg::Lifetime(_) => {}
-                        GenericArg::Type(t) => self.ty(t),
-                        GenericArg::Const(e) => self.expr(e),
-                        GenericArg::Binding(_, ga, t) => {
+                    match a.kind() {
+                        GenericArgKind::Lifetime(_) => {}
+                        GenericArgKind::Type(t) => self.ty(t),
+                        GenericArgKind::Const(e) => self.expr(e),
+                        GenericArgKind::Binding(row) => {
+                            let crate::ast::GenericBindingRow { args: ga, ty: t, .. } = *ast.row(row);
                             self.generic_args(ga);
                             self.ty(t);
                         }
-                        GenericArg::Constraint(_, _, b) => self.bounds(b),
+                        GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds),
                     }
                 }
             }
-            GenericArgs::Paren(tys, ret) => {
+            GenericArgsKind::Paren(row) => {
+                let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
                 for &t in self.ast.list(tys).to_vec().iter() { self.ty(t); }
                 // `Fn() -> !`: the one return position that gates the never type
                 if let Some(r) = ret.get() { self.ty(r); }
@@ -848,14 +966,16 @@ impl<'a> Gates<'a> {
                 if let Some(e) = b.get() { self.expr(e) }
             }
             Pat::Path(path) => self.path(&path),
-            Pat::TupleStruct(path, l) => {
-                self.path(&path);
-                for &x in ast.list(l) { self.pat(x) }
+            Pat::TupleStruct(r) => {
+                let row = ast.row(r);
+                self.path(&row.path);
+                for &x in ast.list(row.fields) { self.pat(x) }
             }
-            Pat::Struct(_, path, l) => {
-                self.path(&path);
-                for f in ast.list(l).to_vec() {
-                    if self.attrs(f.attrs).is_none() { continue; }
+            Pat::Struct(r) => {
+                let row = ast.row(r);
+                self.path(&row.path);
+                for f in ast.list(row.fields()).to_vec() {
+                    if self.attrs(f.attrs()).is_none() { continue; }
                     self.pat(f.pat);
                 }
             }
@@ -893,7 +1013,14 @@ impl<'a> Gates<'a> {
         self.binders.clear();
         if self.pf.edition >= 2018 { self.body_binders(owner); }
         match item.kind {
-            ItemKind::Fn(_, body, _) if let Some(b) = body.get() => self.block(b),
+            ItemKind::Fn(_, body, _) => {
+                // a deferred body (a lazy load: `makepad test`, `makepad run`) as typeck takes it, from
+                // the file's part: the check parsed every body of its crates before the gates. Only a
+                // file of this crate is asked, so nothing outside the checked crates is parsed here.
+                let ours = self.prog.file_crate.get(def.file as usize) == Some(&self.krate);
+                let b = body.get().or_else(|| if ours { self.prog.fn_body(def.file, def.item).ok().flatten() } else { None });
+                if let Some(b) = b { self.block(b) }
+            }
             ItemKind::Const(_, e) | ItemKind::Static(_, _, e) => if let Some(e) = e.get() { self.expr(e) },
             _ => {}
         }
@@ -912,8 +1039,8 @@ impl<'a> Gates<'a> {
             if let Some(g) = ast.kind_generics(&it.kind) {
                 for p in ast.list(g.params) {
                     match p.kind {
-                        GenericParamKind::Type(..) => self.binders.push((self.pf.text(p.name).to_string(), true)),
-                        GenericParamKind::Const(..) => self.binders.push((self.pf.text(p.name).to_string(), false)),
+                        GenericParamKind::Type(..) => self.binders.push(Binder::Generic(self.pf.text(p.name).to_string(), true)),
+                        GenericParamKind::Const(..) => self.binders.push(Binder::Generic(self.pf.text(p.name).to_string(), false)),
                         GenericParamKind::Lifetime(_) => {}
                     }
                 }
@@ -926,22 +1053,25 @@ impl<'a> Gates<'a> {
         }
     }
 
-    /// Names a pattern binds (an identifier that names a constant or unit struct in scope is
-    /// not a binding).
-    fn pat_binders(&mut self, p: PatId) {
+    /// A pattern's bindings enter the innermost rib.
+    fn pat_binders(&mut self, p: PatId) { self.binders.push(Binder::Pattern(p, self.scope)); }
+
+    /// Whether pattern `p`, written in `scope`, binds `name` (an identifier that names a
+    /// constant or unit struct in scope is not a binding).
+    fn pat_binds(&self, p: PatId, scope: u32, name: &str) -> bool {
         let ast = self.ast;
+        let any = |l: List<PatId>| ast.list(l).iter().any(|&x| self.pat_binds(x, scope, name));
         match *ast.pat(p) {
-            Pat::Ident { name, sub, .. } => {
-                let n = self.pf.text(name).to_string();
-                let is_const = self.prog.syms.get(&n).and_then(|s| self.prog.lookup_in_scope(self.scope, s, false))
+            Pat::Ident { name: n, sub, .. } => {
+                let is_const = || self.prog.syms.get(name).and_then(|s| self.prog.lookup_in_scope(scope, s, false))
                     .is_some_and(|d| matches!(self.prog.def(d).kind, DefKind::Const | DefKind::Static | DefKind::Struct | DefKind::Variant | DefKind::AssocConst));
-                if !is_const { self.binders.push((n, false)); }
-                if let Some(s) = sub.get() { self.pat_binders(s); }
+                (self.pf.text(n) == name && !is_const()) || sub.get().is_some_and(|s| self.pat_binds(s, scope, name))
             }
-            Pat::TupleStruct(_, l) | Pat::Tuple(l) | Pat::Slice(l) | Pat::Or(l) => for &x in ast.list(l).to_vec().iter() { self.pat_binders(x) },
-            Pat::Struct(_, _, l) => for f in ast.list(l).to_vec() { self.pat_binders(f.pat) },
-            Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.pat_binders(x),
-            _ => {}
+            Pat::TupleStruct(r) => any(ast.row(r).fields),
+            Pat::Tuple(l) | Pat::Slice(l) | Pat::Or(l) => any(l),
+            Pat::Struct(r) => ast.list(ast.row(r).fields()).iter().any(|f| self.pat_binds(f.pat, scope, name)),
+            Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.pat_binds(x, scope, name),
+            _ => false,
         }
     }
 
@@ -958,8 +1088,8 @@ impl<'a> Gates<'a> {
                 return;
             }
         };
-        if seg.kind() != SegKind::Ident { return; }
-        let name = self.pf.text(seg.name).to_string();
+        if ast.seg_kind(seg) != SegKind::Ident { return; }
+        let name = self.pf.seg_text(seg).to_string();
         // (an item of the enclosing blocks with that name wins over an outer rib)
         let declared = |ns_type: bool| items.iter().any(|&i| {
             let it = ast.item(i);
@@ -972,11 +1102,14 @@ impl<'a> Gates<'a> {
         for &ns_type in nss {
             if declared(ns_type) { continue; }
             // the innermost rib binding the name in that namespace
-            let hit = self.binders.iter().rev().find(|(n, tp)| *n == name && (*tp == ns_type || (!ns_type && !*tp)));
-            if let Some(&(_, tp)) = hit {
+            let hit = self.binders.iter().rev().find_map(|b| match *b {
+                Binder::Generic(ref n, tp) => (*n == name && (tp == ns_type || (!ns_type && !tp))).then_some(tp),
+                Binder::Pattern(p, scope) => (!ns_type && self.pat_binds(p, scope, &name)).then_some(false),
+            });
+            if let Some(tp) = hit {
                 if tp != ns_type { continue; }
                 let what = if ns_type { "type parameters" } else { "local variables" };
-                self.uncoded(seg.name.lo, &format!("imports cannot refer to {}", what));
+                self.uncoded(ast.seg_name(seg).lo, &format!("imports cannot refer to {}", what));
             }
         }
     }
@@ -984,16 +1117,17 @@ impl<'a> Gates<'a> {
     fn block(&mut self, b: BlockId) {
         let ast = self.ast;
         if !ast.has_block(b) { return; }
+        let attrs = ast.block_attrs(b);
         let blk = *ast.block(b);
-        let _ = self.attrs(blk.attrs);
+        let _ = self.attrs(attrs);
         let mark = self.binders.len();
-        let stmts = ast.list(blk.stmts).to_vec();
+        let stmts = ast.list(blk.stmts()).to_vec();
         let block_items: Vec<ItemId> = stmts.iter().filter_map(|s| if let Stmt::Item(i) = s { Some(*i) } else { None }).collect();
         for s in stmts {
             match s {
                 Stmt::Let(r) => {
                     let l = *ast.row(r);
-                    if self.attrs(l.attrs).is_none() { continue; }
+                    if self.attrs(l.attrs()).is_none() { continue; }
                     self.pat(l.pat);
                     if let Some(t) = l.ty.get() { self.ty(t); }
                     if let Some(e) = l.init.get() { self.expr(e); }
@@ -1012,7 +1146,7 @@ impl<'a> Gates<'a> {
                 Stmt::Expr(_, e) => self.expr(e),
                 Stmt::Attrs(r) => {
                     let a = *ast.row(r);
-                    if self.attrs(a.attrs).is_none() { continue; }
+                    if self.attrs(a.attrs()).is_none() { continue; }
                     self.expr(a.expr);
                 }
                 Stmt::Empty => {}
@@ -1026,10 +1160,10 @@ impl<'a> Gates<'a> {
         if !ast.has_expr(e) { return; }
         let ex = *ast.expr(e);
         let outer = std::mem::replace(&mut self.cur_pos, ex.lo);
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Lit(k) => {
                 if matches!(k, LitKind::Int | LitKind::Float) {
-                    let text = self.pf.bytes(ex.lo, ex.hi);
+                    let text = self.pf.bytes(ex.lo, ast.expr_hi(e));
                     // (`0x1f16` is hex digits: a hex literal has no float suffix)
                     if !(text.starts_with(b"0x") || text.starts_with(b"0X")) {
                         if text.ends_with(b"f16") { self.gate("f16", ex.lo, "the type `f16` is unstable"); }
@@ -1040,7 +1174,7 @@ impl<'a> Gates<'a> {
             ExprKind::Path(p) => self.path(&p),
             ExprKind::Unary(_, a) | ExprKind::Field(a, _) | ExprKind::TupleField(a, _) | ExprKind::AddrOf(_, _, a)
             | ExprKind::Try(a) | ExprKind::Await(a) | ExprKind::Paren(a) | ExprKind::Box(a) | ExprKind::Let(_, a) => {
-                if let ExprKind::Let(p, _) = ex.kind { self.pat(p); }
+                if let ExprKind::Let(p, _) = ex.kind() { self.pat(p); }
                 self.expr(a);
             }
             ExprKind::Cast(a, t) => {
@@ -1058,7 +1192,7 @@ impl<'a> Gates<'a> {
             ExprKind::MethodCall(recv, r) => {
                 self.expr(recv);
                 let m = *ast.row(r);
-                self.generic_args(m.turbofish);
+                self.generic_args(ast.seg_args(m.seg));
                 for &a in ast.list(m.args).to_vec().iter() { self.expr(a) }
             }
             ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::Async(_, b) | ExprKind::ConstBlock(b) | ExprKind::Loop(b, _) => self.block(b),
@@ -1100,7 +1234,7 @@ impl<'a> Gates<'a> {
                 let m = *ast.row(r);
                 // `cfg!(pred)`: the predicate's cfg gates
                 let segs = ast.segs(m.path.segs);
-                if segs.len() == 1 && self.pf.text(segs[0].name) == "cfg" {
+                if segs.len() == 1 && self.pf.seg_text(segs[0]) == "cfg" {
                     self.cfg_gates(m.toks.lo as usize, m.toks.hi as usize);
                 }
                 // rustc_ast_lowering asm.rs lower_inline_asm: `options(may_unwind)` needs asm_unwind
@@ -1129,8 +1263,8 @@ impl<'a> Gates<'a> {
             ExprKind::Struct(r) => {
                 let s = *ast.row(r);
                 self.path(&s.path);
-                for f in ast.list(s.fields).to_vec() {
-                    if self.attrs(f.attrs).is_none() { continue; }
+                for f in ast.list(s.fields()).to_vec() {
+                    if self.attrs(f.attrs()).is_none() { continue; }
                     self.expr(f.expr);
                 }
                 if let Some(b) = s.base.get() { self.expr(b) }
@@ -1144,9 +1278,25 @@ impl<'a> Gates<'a> {
     }
 }
 
+/// The definitions of one pool task of a crate's bodies.
+const BODIES_PER_TASK: usize = 256;
+
+/// A pool task of one crate's gates.
+enum Part<'a> {
+    Items,
+    Bodies(&'a [crate::program::DefId]),
+    Imports,
+}
+
 /// The feature gates of each of `crates` once their bodies are loaded (`check_crate`, then
 /// `check_bodies` and `check_imports`), the crates on the pool: by crate, its errors in that order.
 pub fn check_crates(prog: &Program, tcx: &crate::tcx::Tcx, crates: &[u32]) -> Vec<Vec<String>> {
+    check_crates_in(prog, tcx, crates, None).into_iter().map(|v| v.into_iter().map(|(_, e)| e).collect()).collect()
+}
+
+/// `check_crates` of what the files `files` hold (None: all): by crate, its errors in that order,
+/// each with the file it is in (a resident check keeps the errors of the files an edit left).
+pub fn check_crates_in(prog: &Program, tcx: &crate::tcx::Tcx, crates: &[u32], files: Option<&std::collections::HashSet<u32>>) -> Vec<Vec<(u32, String)>> {
     // each crate's definitions and imports, in their order
     let mut slot = vec![usize::MAX; prog.crates.len()];
     let mut uniq: Vec<u32> = Vec::new();
@@ -1156,29 +1306,39 @@ pub fn check_crates(prog: &Program, tcx: &crate::tcx::Tcx, crates: &[u32]) -> Ve
     let mut defs: Vec<Vec<crate::program::DefId>> = vec![Vec::new(); uniq.len()];
     for i in 0..prog.defs.len() {
         let d = crate::program::DefId(i as u32);
+        if !prog.is_live_def(d) || !crate::lint::in_files(files, prog.def(d).file) { continue; }
         if let Some(&s) = slot.get(prog.def(d).krate as usize).filter(|&&s| s != usize::MAX) { defs[s].push(d); }
     }
     let mut imports: Vec<Vec<usize>> = vec![Vec::new(); uniq.len()];
     for (i, imp) in prog.imports.iter().enumerate() {
         let Some(&k) = prog.file_crate.get(imp.file as usize) else { continue };
+        if !crate::lint::in_files(files, imp.file) { continue; }
         if let Some(&s) = slot.get(k as usize).filter(|&&s| s != usize::MAX) { imports[s].push(i); }
     }
     let mut order: Vec<usize> = (0..uniq.len()).collect();
-    order.sort_by_key(|&s| (std::cmp::Reverse(defs[s].len()), s));
-    let mut by: Vec<Vec<String>> = vec![Vec::new(); uniq.len()];
-    for (s, v) in order.iter().zip(crate::lint::par_each(&order, |&s| {
-        let k = uniq[s];
-        let mut v = check_crate(prog, tcx, k);
-        v.extend(check_bodies(prog, tcx, k, &defs[s]));
-        v.extend(check_imports(prog, k, &imports[s]));
-        v
-    })) { by[*s] = v; }
+    order.sort_unstable_by_key(|&s| (std::cmp::Reverse(defs[s].len()), s));
+    // each crate's parts in the order their errors take, its bodies in slices (one big crate's
+    // bodies are most of a check of it)
+    let tasks: Vec<(usize, Part)> = order.iter().flat_map(|&s| {
+        std::iter::once((s, Part::Items))
+            .chain(defs[s].chunks(BODIES_PER_TASK).map(move |c| (s, Part::Bodies(c))))
+            .chain(std::iter::once((s, Part::Imports)))
+    }).collect();
+    let mut by: Vec<Vec<(u32, String)>> = vec![Vec::new(); uniq.len()];
+    for ((s, _), v) in tasks.iter().zip(crate::lint::par_each(&tasks, |(s, part)| {
+        let k = uniq[*s];
+        match part {
+            Part::Items => check_crate_in(prog, tcx, k, files),
+            Part::Bodies(c) => check_bodies(prog, tcx, k, c),
+            Part::Imports => check_imports(prog, k, &imports[*s]),
+        }
+    })) { by[*s].extend(v); }
     crates.iter().map(|&k| by[slot[k as usize]].clone()).collect()
 }
 
 /// The bodies of a checked crate's owners (fn bodies and const / static initializers) and the
 /// items nested in them, once the bodies are loaded.
-fn check_bodies(prog: &Program, tcx: &crate::tcx::Tcx, krate: u32, defs: &[crate::program::DefId]) -> Vec<String> {
+fn check_bodies(prog: &Program, tcx: &crate::tcx::Tcx, krate: u32, defs: &[crate::program::DefId]) -> Vec<(u32, String)> {
     let info = &prog.crates[krate as usize];
     let feats = info.features(prog);
     let mut out = Vec::new();
@@ -1227,11 +1387,20 @@ pub(crate) fn unstable_of(prog: &Program, d: crate::program::DefId) -> Option<(S
     unstable_in_attrs(prog, d)
 }
 
+/// The feature of Relax's own std items (`core::intrinsics_mem`), which its library crates enable.
+const RELAX_INTERNALS: &str = "relax_internals";
+
+/// A path into Relax's own intrinsics module (`core::intrinsics_mem::..`): its root, `core` or
+/// `std`. rustc's library has no such module, so a crate outside Relax's std gets rustc's resolve
+/// error for it.
+fn relax_internal<'a>(names: &[&'a str]) -> Option<&'a str> {
+    match names { [root, "intrinsics_mem", ..] if matches!(*root, "core" | "std") => Some(*root), _ => None }
+}
+
 /// The library's table entry for a path as written (`std::intrinsics::copy`): a re-export has
 /// its own stability, so the key is the written path, not the defining one.
 fn table_entry(names: &[&str]) -> Option<(String, Option<String>)> {
-    // (Relax's own intrinsics: no path of rustc's library, whose E0432 this rejection stands for)
-    if matches!(names, ["core" | "std", "intrinsics_mem", ..]) { return Some(("relax_internals".to_string(), None)); }
+    if relax_internal(names).is_some() { return Some((RELAX_INTERNALS.to_string(), None)); }
     // a stable re-export of a module or item is the definition it names (rustc checks the
     // stability of the path's final definition): rewrite the longest re-exported prefix
     let mut key: Vec<String> = names.iter().map(|s| s.to_string()).collect();
@@ -1271,7 +1440,7 @@ fn stability_table() -> &'static std::collections::HashMap<&'static str, (&'stat
 
 /// rustc_passes stability.rs `check_path` on `use` declarations: every module and item a checked
 /// crate's import names must be stable or have its feature enabled.
-fn check_imports(prog: &Program, krate: u32, imports: &[usize]) -> Vec<String> {
+fn check_imports(prog: &Program, krate: u32, imports: &[usize]) -> Vec<(u32, String)> {
     let feats = prog.crates[krate as usize].features(prog);
     let mut out = Vec::new();
     for &i in imports {
@@ -1281,13 +1450,33 @@ fn check_imports(prog: &Program, krate: u32, imports: &[usize]) -> Vec<String> {
         if !matches!(pf.expansion_kind(imp.pos), crate::parser::ExpnKind::Root | crate::parser::ExpnKind::LocalRules) { continue; }
         let names: Vec<&str> = imp.segs.iter().map(|sg| prog.syms.str(sg.1)).collect();
         if !imp.global && !matches!(names.first(), Some(&"std" | &"core" | &"alloc")) { continue; }
+        if let Some(root) = relax_internal(&names) {
+            // (no module of rustc's library: rustc's unresolved import)
+            if !feats.has(RELAX_INTERNALS) {
+                out.push((imp.file, prog.record_error(imp.file, import_segment_pos(prog, imp, "intrinsics_mem"), "typeck", format!("E0432: unresolved import `{root}::intrinsics_mem`"))));
+            }
+            continue;
+        }
         if let Some((feature, reason)) = table_entry(&names) {
             if feats.has(&feature) { continue; }
             let msg = match reason { Some(r) => format!("E0658: use of unstable library feature `{}`: {}", feature, r), None => format!("E0658: use of unstable library feature `{}`", feature) };
-            out.push(prog.record_error(imp.file, imp.pos, "typeck", msg));
+            out.push((imp.file, prog.record_error(imp.file, imp.pos, "typeck", msg)));
         }
     }
     out
+}
+
+/// rustc's span for segment `name` of import `imp`, the one that does not resolve: where that word
+/// first stands in the import's text up to its `;` (as resolve places an unresolved import's name;
+/// the import keeps no segment positions), else the import's start.
+fn import_segment_pos(prog: &Program, imp: &crate::program::Import, name: &str) -> u32 {
+    let pf = &*prog.files[imp.file as usize];
+    let src = &pf.src[..(pf.src_len as usize).min(pf.src.len())];
+    let lo = pf.diagnostic_pos(imp.pos) as usize;
+    if lo >= src.len() { return imp.pos; }
+    let text = &src[lo..];
+    let end = text.iter().position(|&c| c == b';').unwrap_or(text.len());
+    text[..end].windows(name.len()).position(|w| w == name.as_bytes()).map_or(imp.pos, |n| (lo + n) as u32)
 }
 
 fn unstable_in_attrs(prog: &Program, d: crate::program::DefId) -> Option<(String, Option<String>)> {

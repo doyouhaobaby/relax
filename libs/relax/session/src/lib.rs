@@ -1,9 +1,17 @@
 //! Compilation inputs shared by every compiler layer.
+
+// memo_local! declares its thread-locals through this path: on Android they take no pthread key
+// each (libs/thread_local)
+#[doc(hidden)]
+pub use ::makepad_thread_local as __thread_local;
+
 pub mod clock;
 pub mod options;
 pub mod phase;
 pub mod sip;
 pub mod memo_local;
+pub mod store_floor;
+pub mod store_file;
 pub use relax_api_phase::sync;
 /// The one Win32 declaration module of makepad run; every relax crate depends on relax-session.
 #[cfg(windows)]

@@ -38,8 +38,9 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
     let mut by_crate: Vec<u64> = vec![0; p.crates.len()];
     for (fi, f) in p.files.iter().enumerate() {
         let a = &f.ast;
-        let ab = vbytes(&a.exprs) + vbytes(&a.pats) + vbytes(&a.tys) + vbytes(&a.items) + vbytes(&a.blocks) + vbytes(&a.mac_args);
-        let sb = (f.exp_map.heap_bytes() as u64) + (f.tok_origin.heap_bytes() as u64) + (f.token_origins.heap_bytes() as u64) + (f.rules_exp.heap_bytes() as u64) + (f.body_origin.heap_bytes() as u64) + (f.pm_editions.heap_bytes() as u64) + f.line_starts.get().map_or(0, |l| vbytes(l));
+        let (hot, cold) = a.heap_bytes();
+        let ab = hot + cold;
+        let sb = (f.exp_map.heap_bytes() as u64) + (f.tok_origin.heap_bytes() as u64) + (f.token_origins.heap_bytes() as u64) + (f.rules_exp.heap_bytes() as u64) + (f.body_origin.heap_bytes() as u64) + (f.meta_origin.heap_bytes() as u64) + (f.pm_editions.heap_bytes() as u64) + f.line_starts.get().map_or(0, |l| vbytes(l));
         src += f.src.heap_bytes() as u64;
         toks += f.toks.heap_bytes() as u64;
         ast += ab;
@@ -78,7 +79,7 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
     out.push((format!("defs ({})", p.defs.len()), vbytes(&p.defs)));
     let mut mods = vbytes(&p.mods);
     for m in &p.mods {
-        mods += ((m.types.capacity() + m.values.capacity() + m.macros.capacity()) * 9 + m.import_pub.capacity() * 10) as u64 + vbytes(&m.globs) + vbytes(&m.anon_traits);
+        mods += m.heap_bytes();
     }
     out.push((format!("modules ({})", p.mods.len()), mods));
     out.push((format!("imports ({})", p.imports.len()), vbytes(&p.imports)));
@@ -86,15 +87,24 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
     out.push((format!("fn sigs ({})", u.tcx.signature_count()), u.tcx.signature_bytes() as u64));
     let (mut n_rir, mut rir, mut spec, mut pcm, mut names) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut history = 0u64;
+    let (mut copies, mut copy_hosts) = (0u64, 0u64);
     let mut n_fns = 0u64;
     let (mut rir_by, mut rir_n) = ([0u64; 3], [0u64; 3]);
     let mut parts = [0u64; 4];
+    let (mut n_extra, mut extra) = (0u64, 0u64);
     for f in u.fns.iter() {
         n_fns += 1;
+        // the bodies a slot keeps beside its RIR (an O2 build's normal body, a baseline lowering)
+        for r in [&f.normal_rir, &f.lowering].into_iter().flatten() {
+            n_extra += 1;
+            extra += rir_bytes(r);
+        }
         names += f.name.len() as u64;
         pcm += f.pc_map.bytes() as u64;
         if let Some(h) = &f.history {
-            history += std::mem::size_of::<crate::jit::SlotHistory>() as u64 + vbytes(&h.prev) + vbytes(&h.retired) + vbytes(&h.inlined_into);
+            history += std::mem::size_of::<crate::jit::SlotHistory>() as u64 + vbytes(&h.prev) + vbytes(&h.retired) + vbytes(&h.inlined_into) + vbytes(&h.copy_hosts);
+            copies += vbytes(&h.inlined_into);
+            copy_hosts += vbytes(&h.copy_hosts);
             pcm += h.prev.iter().map(|p| p.2.bytes() as u64).sum::<u64>() + h.retired.iter().map(|p| p.2.bytes() as u64).sum::<u64>();
         }
         if let Some(r) = &f.rir {
@@ -130,7 +140,7 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
             if let Some(h) = &f.history {
                 put(2, (&**h as *const crate::jit::SlotHistory).cast(), std::mem::size_of::<crate::jit::SlotHistory>());
                 put(2, h.prev.as_ptr().cast(), h.prev.capacity() * std::mem::size_of::<(u64, u32, crate::jit::PcMap, u32)>());
-                put(2, h.retired.as_ptr().cast(), h.retired.capacity() * std::mem::size_of::<(u64, u32, crate::jit::PcMap)>());
+                put(2, h.retired.as_ptr().cast(), h.retired.capacity() * std::mem::size_of::<(u64, u32, crate::jit::PcMap, u32)>());
                 put(2, h.inlined_into.as_ptr().cast(), h.inlined_into.capacity() * 4);
                 for x in h.prev.iter() {
                     if let Some(p) = x.2.own_ptr() { put(1, p, x.2.bytes()); }
@@ -175,6 +185,8 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
     out.push((format!("slots ({}; FnEntry)", n_fns), n_fns * std::mem::size_of::<crate::jit::FnEntry>() as u64));
     out.push(("slot names".to_string(), names));
     out.push(("slot histories".to_string(), history));
+    out.push(("slot histories: of which copy records (inlined_into)".to_string(), copies));
+    out.push(("slot histories: of which copy hosts (copy_hosts)".to_string(), copy_hosts));
     out.push(("slot pc maps".to_string(), pcm));
     // the variable tables in the installed bodies' pc maps (makepad inspect `locals`) and the
     // debug tables the retained RIR carries
@@ -201,6 +213,9 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
         out.push(("compiled: the code entries' pc-map bytes".to_string(), g(4)));
     }
     out.push((format!("slot RIR kept ({} fns; inst {} B, block {} B, func {} B)", n_rir, std::mem::size_of::<relax_backend::rir::Inst>(), std::mem::size_of::<relax_backend::rir::Block>(), std::mem::size_of::<relax_backend::rir::Func>()), rir));
+    out.push((format!("slot RIR kept beside it ({} normal bodies and baseline lowerings)", n_extra), extra));
+    let (entries, bodies, body_bytes, key_bytes) = crate::jit::prep_shared_mem();
+    out.push((format!("O3 shared preparations ({entries} entries, {bodies} bodies)"), body_bytes + key_bytes));
     out.push((format!("  RIR insts used (of {:.1} MB capacity)", parts[1] as f64 / 1048576.0), parts[0]));
     out.push((format!("  RIR positions used (of {:.1} MB capacity)", parts[3] as f64 / 1048576.0), parts[2]));
     out.push((format!("  RIR of fns <= 120 insts ({})", rir_n[0]), rir_by[0]));
@@ -219,6 +234,16 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
     {
         let t = u.code.read().unwrap_or_else(|e| e.into_inner());
         out.push((format!("code index ({})", t.index.len()), vbytes(&t.index)));
+        out.extend(t.mem_lines());
+    }
+    {
+        let lists = |m: &crate::fxhash::HashMap<u32, Vec<u32>>| (m.capacity() * (std::mem::size_of::<(u32, Vec<u32>)>() + 1)) as u64 + m.values().map(vbytes).sum::<u64>();
+        out.push((format!("unit body_deps ({} slots)", u.body_deps.len()), lists(&u.body_deps)));
+        let (inlined, nounwind, nocapture, files) = u.fact_deps.mem_bytes();
+        out.push((format!("unit fact_deps.inlined ({} slots)", u.fact_deps.inlined.len()), inlined as u64));
+        out.push((format!("unit fact_deps.nounwind ({} slots)", u.fact_deps.nounwind.len()), nounwind as u64));
+        out.push((format!("unit fact_deps.nocapture ({} slots)", u.fact_deps.nocapture.len()), nocapture as u64));
+        out.push((format!("unit fact_deps.summary_file_hosts ({} files)", u.fact_deps.summary_file_hosts.len()), files as u64));
     }
     if std::env::var_os("RELAX_AST_STATS").is_some() {
         out.extend(ast_nested(&u.prog));
@@ -234,6 +259,11 @@ fn file_arrays(p: &crate::program::Program) -> Vec<(String, u64)> {
         let n = totals.entry(name).or_default();
         n.0 += a.heap_bytes() as u64;
         n.1 += std::mem::size_of_val(&**a) as u64;
+    }
+    fn add_src(totals: &mut std::collections::BTreeMap<String, (u64, u64)>, name: String, a: &crate::parser::FileSrc) {
+        let n = totals.entry(name).or_default();
+        n.0 += a.heap_bytes() as u64;
+        n.1 += a.len() as u64;
     }
     fn add_toks(totals: &mut std::collections::BTreeMap<String, (u64, u64)>, name: String, a: &crate::packed::PackedToks) {
         let n = totals.entry(name).or_default();
@@ -256,9 +286,9 @@ fn file_arrays(p: &crate::program::Program) -> Vec<(String, u64)> {
                 $(add(&mut totals, format!("{}{}", $prefix, stringify!($field)), &$value.$field);)*
             };
         }
-        arrays!("main.", f, src);
+        add_src(&mut totals, "main.src".into(), &f.src);
         add_toks(&mut totals, "main.toks".into(), &f.toks);
-        tables!("main.", f, exp_map, tok_origin, token_origins, rules_exp, body_origin, pm_editions);
+        tables!("main.", f, exp_map, tok_origin, token_origins, rules_exp, body_origin, meta_origin, pm_editions);
         for part in f.parts() {
             arrays!("part.", part, ext);
             add_toks(&mut totals, "part.toks".into(), &part.toks);
@@ -267,12 +297,18 @@ fn file_arrays(p: &crate::program::Program) -> Vec<(String, u64)> {
         let mut a = Some(&f.ast);
         let mut prefix = "main.ast.";
         while let Some(ast) = a {
-            arrays!(prefix, ast, exprs, pats, tys, blocks, root_attrs, root_items,
-                mac_args, path_segs, stmts, expr_lists, pat_lists, ty_lists, field_exprs,
-                arms, closure_params, field_pats, qselfs, generic_args, fn_ptrs,
-                generic_arg_lists, bounds, generic_params, ident_lists, attrs,
-                asm_ops, items, fn_sigs, params, field_defs, variants, use_trees,
-                item_lists, where_preds, method_calls, for_exprs, closure_exprs, struct_exprs, mac_calls, while_exprs, let_stmts, attrs_stmts, use_items, struct_items, union_items, enum_items, alias_items, trait_items, trait_alias_items, impl_items, foreign_mods, vis_paths);
+            arrays!(prefix, ast, exprs, pats, tys, blocks, root_attrs, root_items, path_segs, stmts,
+                expr_lists, pat_lists, ty_lists, attrs, items, fn_sigs);
+            if let Some(c) = ast.cold() {
+                arrays!(prefix, c, mac_args, field_exprs, arms, closure_params, field_pats, qselfs,
+                    generic_args, fn_ptrs, generic_arg_lists, bounds, generic_params, ident_lists,
+                    asm_ops, params, field_defs, variants, use_trees, item_lists, where_preds,
+                    method_calls, for_exprs, closure_exprs, struct_exprs, mac_calls, while_exprs,
+                    let_stmts, attrs_stmts, stmt_attrs, use_items, struct_items, union_items, enum_items,
+                    alias_items, trait_items, trait_alias_items, impl_items, foreign_mods, vis_paths,
+                    generic_bindings, generic_constraints, paren_args, block_attrs, tuple_struct_pats,
+                    struct_pats, path_seg_overflow, expr_hi_overflow);
+            }
             a = ast.part.get().map(|a| &**a);
             prefix = "part.ast.";
         }
@@ -296,9 +332,51 @@ pub fn rir_parts(f: &relax_backend::rir::Func) -> [u64; 4] {
 }
 
 pub fn rir_bytes(f: &relax_backend::rir::Func) -> u64 {
-    let mut b = vbytes(&f.blocks) + vbytes(&f.vregs) + vbytes(&f.slots) + vbytes(&f.params) + f.name.capacity() as u64;
+    use relax_backend::rir::{Callee, DbgLoc, Inst, Term};
+    // a callee's own boxes (a foreign signature, an assembly block)
+    fn callee(c: &Callee) -> u64 {
+        match c {
+            Callee::CHost(_, s) | Callee::CIndirect(_, s) | Callee::CFn(_, s) => std::mem::size_of_val(&**s) as u64 + vbytes(&s.args),
+            Callee::Asm(a) => std::mem::size_of_val(&**a) as u64 + vbytes(&a.code) + vbytes(&a.fixups) + vbytes(&a.ins) + vbytes(&a.outs),
+            _ => 0,
+        }
+    }
+    // the struct itself (the Arc's payload) and every array it owns
+    let mut b = std::mem::size_of::<relax_backend::rir::Func>() as u64 + f.name.capacity() as u64;
+    b += vbytes(&f.blocks) + vbytes(&f.vregs) + vbytes(&f.slots) + vbytes(&f.params) + vbytes(&f.rets);
+    b += vbytes(&f.noalias) + vbytes(&f.withheld_noalias) + vbytes(&f.deref) + vbytes(&f.sret_callees) + vbytes(&f.notes);
+    b += vbytes(&f.nocapture) + vbytes(&f.nounwind_inputs) + vbytes(&f.pending) + vbytes(&f.owned) + vbytes(&f.nonnull);
+    b += vbytes(&f.param_ints) + vbytes(&f.ranged) + vbytes(&f.inl) + vbytes(&f.inl_slots) + vbytes(&f.dbg) + vbytes(&f.halves);
+    b += vbytes(&f.guard_calls) + vbytes(&f.unguarded_flags) + vbytes(&f.inl_digest) + vbytes(&f.inl_waits);
+    if let Some(s) = &f.cabi {
+        b += std::mem::size_of_val(&**s) as u64 + vbytes(&s.args);
+    }
+    for (c, ..) in &f.nocapture {
+        b += callee(c);
+    }
+    for d in &f.dbg {
+        b += vbytes(&d.k);
+        if let DbgLoc::Regs(v) = &d.loc {
+            b += vbytes(v);
+        }
+    }
+    // a digest is shared by every body that took its body in: counted where only one holds it
+    if let Some(d) = f.digest.as_ref().filter(|d| std::sync::Arc::strong_count(d) == 1) {
+        b += std::mem::size_of_val(&**d) as u64 + vbytes(&d.slots) + vbytes(&d.syms);
+    }
     for blk in &f.blocks {
         b += vbytes(&blk.insts) + vbytes(&blk.pos);
+        for i in &blk.insts {
+            if let Inst::Call(c, args, rets) = i {
+                b += vbytes(args) + vbytes(rets) + callee(c);
+            }
+        }
+        if let Term::Ret(v) = &blk.term {
+            b += vbytes(v);
+        }
+    }
+    if let Some(l) = &f.lowering {
+        b += rir_bytes(l);
     }
     b
 }
@@ -322,7 +400,7 @@ pub fn ast_nested(p: &crate::program::Program) -> Vec<(String, u64)> {
     };
     let visit = |a: &Ast, add: &mut dyn FnMut(&'static str, u64)| {
         for e in &a.exprs {
-            match &e.kind {
+            match &e.kind() {
                 ExprKind::Path(p) => add("expr Path/Struct qself", path(p)),
                 ExprKind::Struct(r) => add("expr Path/Struct qself", path(&a.row(*r).path)),
                 ExprKind::Mac(m) => add("expr Mac qself", path(&a.row(*m).path)),
@@ -331,7 +409,9 @@ pub fn ast_nested(p: &crate::program::Program) -> Vec<(String, u64)> {
         }
         for p in &a.pats {
             match p {
-                Pat::Path(x) | Pat::TupleStruct(x, _) | Pat::Struct(_, x, ..) => add("pat Path qself", path(x)),
+                Pat::Path(x) => add("pat Path qself", path(x)),
+                Pat::TupleStruct(r) => add("pat Path qself", path(&a.row(*r).path)),
+                Pat::Struct(r) => add("pat Path qself", path(&a.row(*r).path)),
                 _ => add("pat (no nested)", 0),
             }
         }
@@ -341,13 +421,9 @@ pub fn ast_nested(p: &crate::program::Program) -> Vec<(String, u64)> {
                 _ => add("ty (no nested)", 0),
             }
         }
-        fn cap<V: HeapBytes>(v: &V) -> usize {
-            v.heap_bytes_u64() as usize
-        }
-        add(
-            "flat arrays (segments, statements, lists, generic args, bounds, params, attrs, ..)",
-            (cap(&a.path_segs) + cap(&a.stmts) + cap(&a.expr_lists) + cap(&a.pat_lists) + cap(&a.ty_lists) + cap(&a.field_exprs) + cap(&a.arms) + cap(&a.closure_params) + cap(&a.field_pats) + cap(&a.qselfs) + cap(&a.generic_args) + cap(&a.fn_ptrs) + cap(&a.generic_arg_lists) + cap(&a.bounds) + cap(&a.generic_params) + cap(&a.ident_lists) + cap(&a.attrs) + cap(&a.asm_ops) + cap(&a.mac_args) + cap(&a.fn_sigs) + cap(&a.params) + cap(&a.field_defs) + cap(&a.variants) + cap(&a.use_trees) + cap(&a.item_lists) + cap(&a.where_preds)) as u64,
-        );
+        let (hot, cold) = a.heap_bytes();
+        add("hot AST arenas", hot);
+        add("cold AST storage and part bases", cold);
     };
     for f in &p.files {
         visit(&f.ast, &mut add);
@@ -356,4 +432,35 @@ pub fn ast_nested(p: &crate::program::Program) -> Vec<(String, u64)> {
         }
     }
     k.into_iter().map(|(n, (b, c))| (format!("nested {} ({} nodes)", n, c), b)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relax_backend::rir::{Callee, Cls, Func, Inst, Term};
+
+    #[test]
+    fn a_bodys_bytes_count_its_struct_and_nested_arrays() {
+        let mut f = Func::new(String::new(), 0);
+        let empty = rir_bytes(&f);
+        assert!(empty >= std::mem::size_of::<Func>() as u64, "the struct itself");
+        let b = f.block() as usize;
+        let v = f.vreg(Cls::I);
+        f.blocks[b].insts = vec![Inst::Call(Callee::Fn(1), Vec::new(), Vec::new())];
+        f.blocks[b].pos = vec![0];
+        f.blocks[b].term = Term::Ret(Vec::new());
+        let bare = rir_bytes(&f);
+        f.blocks[b].insts[0] = Inst::Call(Callee::Fn(1), vec![v; 8], vec![v; 4]);
+        f.blocks[b].term = Term::Ret(vec![v; 2]);
+        let operands = 14 * std::mem::size_of_val(&v) as u64;
+        assert_eq!(rir_bytes(&f) - bare, operands, "call and return operands");
+        let before = rir_bytes(&f);
+        f.inl = vec![(0, 0); 3];
+        f.nonnull = vec![v; 5];
+        f.param_ints = vec![(v, 4, false); 2];
+        assert!(rir_bytes(&f) >= before + 3 * 16 + 5 * 4 + 2 * 8, "the side arrays");
+        let before = rir_bytes(&f);
+        f.lowering = Some(std::sync::Arc::new(Func::new(String::new(), 0)));
+        assert_eq!(rir_bytes(&f) - before, empty, "a carried lowering");
+    }
 }

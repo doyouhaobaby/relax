@@ -1,5 +1,6 @@
-//! TLS server side on each OS's own TLS stack, with a self-signed P-256
-//! identity that clients pin by SHA-256 fingerprint.
+//! TLS servers use the OS TLS stack with a self-signed P-256 [`TlsIdentity`]
+//! or a certificate and matching PEM key loaded through [`CertifiedKey`].
+//! Every target can parse RSA certified keys. Serving them requires Linux.
 //!
 //! - macOS: SecureTransport in server mode with an in-memory SecIdentity
 //!   (no keychain).
@@ -18,7 +19,7 @@
 //! the OS client stack without CA validation and returns the server
 //! certificate (DER). Fleet clients check it against the fleet root
 //! (`crate::fleet::id`); the remote tunnel pins it ssh-style with
-//! [`KnownHosts`] (first contact, warns loudly on a change). TLS 1.2 is the
+//! [`KnownHosts`] (first contact; a change is refused). TLS 1.2 is the
 //! floor everywhere;
 //! TLS 1.3 is used where both stacks have it (OpenSSL, Schannel on recent
 //! Windows). SecureTransport stops at TLS 1.2, with ECDHE AEAD suites only
@@ -32,11 +33,25 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::digest::sha256_hash;
+
+#[cfg(any(
+    all(target_os = "linux", not(makepad_os)),
+    target_os = "macos", target_os = "ios", target_os = "tvos",
+    target_os = "windows",
+))]
+#[path = "tls_engine.rs"]
+pub(crate) mod engine;
+#[cfg(any(
+    all(target_os = "linux", not(makepad_os)),
+    target_os = "macos", target_os = "ios", target_os = "tvos",
+    target_os = "windows",
+))]
+pub use engine::TlsEngine;
 
 pub const KEY_FILE: &str = "tls-key.x963";
 pub const CERT_FILE: &str = "tls-cert.der";
@@ -44,6 +59,94 @@ pub const FINGERPRINT_FILE: &str = "tls-fingerprint.txt";
 
 /// A P-256 private key in X9.63 form: 0x04 || X || Y || d.
 pub const X963_KEY_LEN: usize = 97;
+
+fn invalid_data(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+fn wipe(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: the byte is exclusively borrowed. A volatile store keeps the erase.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+}
+
+/// PEM text and decoded DER can hold private keys, including on a parse error.
+struct SecretBytes(Vec<u8>);
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+pub mod pem {
+    use super::{invalid_data, SecretBytes};
+    use makepad_base64::{base64_decode, base64_encode, BASE64_STANDARD};
+    use std::io;
+
+    fn unbase64(body: &[u8]) -> io::Result<Vec<u8>> {
+        // The workspace decoder also accepts URL-safe characters and embedded '='.
+        // PEM uses the standard alphabet, terminal padding and zero unused bits.
+        let data = body.strip_suffix(b"==").or_else(|| body.strip_suffix(b"=")).unwrap_or(body);
+        let mask = match body.len() - data.len() { 2 => 15, 1 => 3, _ => 0 };
+        let last = data.last().and_then(|b| BASE64_STANDARD.iter().position(|x| x == b));
+        if body.len() % 4 != 0
+            || !data.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+            || (mask != 0 && !last.is_some_and(|n| n & mask == 0))
+        {
+            return Err(invalid_data("invalid PEM base64"));
+        }
+        base64_decode(body).map_err(|_| invalid_data("invalid PEM base64"))
+    }
+
+    pub(super) fn blocks(
+        text: &[u8], mut visit: impl FnMut(&str, &mut Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut lines = text.split(|b| *b == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+        while let Some(line) = lines.next() {
+            let Some(label) = line.strip_prefix(b"-----BEGIN ").and_then(|s| s.strip_suffix(b"-----")) else { continue };
+            if label.is_empty() || !label.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+                return Err(invalid_data("invalid PEM label"));
+            }
+            let label = std::str::from_utf8(label).map_err(|_| invalid_data("invalid PEM label"))?;
+            let end = format!("-----END {label}-----");
+            let mut body = SecretBytes(Vec::new());
+            loop {
+                let line = lines.next().ok_or_else(|| invalid_data("missing PEM END"))?;
+                if line == end.as_bytes() { break; }
+                if line.starts_with(b"-----END ") { return Err(invalid_data("mismatched PEM END label")); }
+                body.0.extend(line.iter().copied().filter(|b| !b.is_ascii_whitespace()));
+            }
+            let mut der = SecretBytes(unbase64(&body.0)?);
+            visit(label, &mut der.0)?;
+        }
+        Ok(())
+    }
+
+    pub fn decode(text: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
+        let mut result = Vec::new();
+        blocks(text, |label, der| {
+            result.push((label.to_owned(), std::mem::take(der)));
+            Ok(())
+        }).inspect_err(|_| {
+            for (_, der) in &mut result { super::wipe(der); }
+        })?;
+        Ok(result)
+    }
+
+    pub fn encode(label: &str, der: &[u8]) -> String {
+        use std::fmt::Write;
+        let mut pem = format!("-----BEGIN {label}-----\n");
+        let body = SecretBytes(base64_encode(der, &BASE64_STANDARD));
+        for line in body.0.chunks(64) {
+            pem.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+            pem.push('\n');
+        }
+        writeln!(pem, "-----END {label}-----").unwrap();
+        pem
+    }
+}
 
 pub fn fingerprint(cert_der: &[u8]) -> [u8; 32] {
     sha256_hash(cert_der)
@@ -111,10 +214,10 @@ pub fn os_random(buf: &mut [u8]) -> io::Result<()> {
 
 /// Known hosts, ssh-style: the certificate fingerprint seen for each
 /// `host:port` is recorded on first contact. A later different fingerprint
-/// is not refused (servers regenerate certificates; the client credential,
-/// bound to the fingerprint actually seen, is what protects use): it is
-/// reported loudly, appended to `<file>.log`, kept in
-/// [`fingerprint_changes`] for status displays, and replaces the record.
+/// is refused until the old pin is removed or replaced: it is reported
+/// loudly, appended to `<file>.log` and kept in [`fingerprint_changes`] for
+/// status displays. A file that cannot be read or holds a malformed line
+/// refuses every host: it never counts as first contact.
 pub struct KnownHosts {
     path: PathBuf,
 }
@@ -132,7 +235,7 @@ fn changes() -> &'static std::sync::Mutex<Vec<FingerprintChange>> {
     CHANGES.get_or_init(Default::default)
 }
 
-/// Every certificate change this process has seen (newest last).
+/// Every certificate change this process has refused (newest last).
 pub fn fingerprint_changes() -> Vec<FingerprintChange> {
     changes().lock().unwrap().clone()
 }
@@ -146,35 +249,63 @@ impl KnownHosts {
         &self.path
     }
 
-    pub fn get(&self, host_port: &str) -> Option<[u8; 32]> {
-        let key = host_port.to_ascii_lowercase();
-        let text = fs::read_to_string(&self.path).ok()?;
-        text.lines().find_map(|line| {
-            let mut parts = line.split_whitespace();
-            (parts.next()? == key).then(|| parts.next().and_then(from_hex::<32>)).flatten()
-        })
+    /// The pin recorded for `host_port`; `None` when the file or the host's
+    /// line does not exist.
+    pub fn get(&self, host_port: &str) -> io::Result<Option<[u8; 32]>> {
+        let (_, pin) = self.read(&host_port.to_ascii_lowercase())?;
+        Ok(pin)
     }
 
-    /// Records `fingerprint` for `host_port`; returns the previous one when
-    /// it changed (after warning about it).
-    pub fn observe(&self, host_port: &str, fingerprint: &[u8; 32]) -> Option<[u8; 32]> {
+    /// The file's text and the pin it holds for `key`. Every line must be
+    /// blank, a `#` comment or `<host> <64-hex fingerprint>`.
+    fn read(&self, key: &str) -> io::Result<(String, Option<[u8; 32]>)> {
+        let at = |kind, why: String| io::Error::new(kind, format!("known hosts {}: {why}", self.path.display()));
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(at(e.kind(), e.to_string())),
+        };
+        let mut pin = None;
+        for (number, line) in text.lines().enumerate() {
+            let mut parts = line.split_whitespace();
+            let Some(host) = parts.next().filter(|host| !host.starts_with('#')) else { continue };
+            let (Some(fingerprint), None) = (parts.next().and_then(from_hex::<32>), parts.next()) else {
+                return Err(at(io::ErrorKind::InvalidData, format!("line {} is not `<host> <64-hex fingerprint>`", number + 1)));
+            };
+            if host == key {
+                pin = pin.or(Some(fingerprint));
+            }
+        }
+        Ok((text, pin))
+    }
+
+    /// Checks `fingerprint` against the pin for `host_port`, recording it on
+    /// first contact. A changed one is `PermissionDenied` (after warning) and
+    /// leaves the pin as it is; a pin that cannot be read or saved is an error.
+    pub fn observe(&self, host_port: &str, fingerprint: &[u8; 32]) -> io::Result<()> {
+        // Connections of one process share the file and its temporary.
+        static FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = FILE.lock().unwrap_or_else(|p| p.into_inner());
         let key = host_port.to_ascii_lowercase();
-        let old = self.get(&key);
-        if old.as_ref() == Some(fingerprint) {
-            return None;
+        let (mut text, pin) = self.read(&key)?;
+        let Some(old) = pin else {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!("{key} {}\n", to_hex(fingerprint)));
+            let saved = || {
+                if let Some(parent) = self.path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let tmp = self.path.with_extension(format!("tmp{}", std::process::id()));
+                fs::write(&tmp, &text)?;
+                fs::rename(&tmp, &self.path)
+            };
+            return saved().map_err(|e: io::Error| io::Error::new(e.kind(), format!("known hosts {}: cannot record {key}: {e}", self.path.display())));
+        };
+        if old == *fingerprint {
+            return Ok(());
         }
-        let text = fs::read_to_string(&self.path).unwrap_or_default();
-        let mut out: String = text
-            .lines()
-            .filter(|l| l.split_whitespace().next() != Some(key.as_str()))
-            .map(|l| format!("{l}\n"))
-            .collect();
-        out.push_str(&format!("{key} {}\n", to_hex(fingerprint)));
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = write_atomic(&self.path, out.as_bytes());
-        let old = old?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -185,17 +316,18 @@ impl KnownHosts {
              @  was {}\n\
              @  now {}\n\
              @  Expected after a reinstall; otherwise something on the network\n\
-             @  may be impersonating it. Recorded in {}.log; continuing.\n\
+             @  may be impersonating it. Refused; the pin is in {}.\n\
              @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@",
             to_hex(&old),
             to_hex(fingerprint),
             self.path.display()
         );
         let log = self.path.with_extension("log");
-        let line = format!("{now} {key} changed {} -> {}\n", to_hex(&old), to_hex(fingerprint));
+        let line = format!("{now} {key} refused {} -> {}\n", to_hex(&old), to_hex(fingerprint));
         let _ = fs::OpenOptions::new().create(true).append(true).open(log).and_then(|mut f| f.write_all(line.as_bytes()));
+        let why = format!("server certificate fingerprint changed; remove old pin to re-trust ({key} in {})", self.path.display());
         changes().lock().unwrap().push(FingerprintChange { host_port: key, old, new: *fingerprint, unix_time: now });
-        Some(old)
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, why))
     }
 }
 
@@ -218,8 +350,14 @@ pub fn is_fleet_endpoint(host_port: &str) -> bool {
 
 /// The process's one OpenSSL setup (no exit handler): what code outside this crate that calls
 /// OpenSSL itself calls first.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub use crate::backend::linux::socket_stream::init_openssl;
+
+/// MakepadOS links no OpenSSL: there is none to set up, and a caller's TLS stops here.
+#[cfg(all(target_os = "linux", makepad_os))]
+pub fn init_openssl() -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "MakepadOS links no OpenSSL"))
+}
 
 /// A fresh P-256 key (X9.63) from the OS.
 pub fn generate_p256() -> io::Result<[u8; X963_KEY_LEN]> {
@@ -235,6 +373,34 @@ pub fn ecdh_p256(key: &[u8; X963_KEY_LEN], peer_point: &[u8]) -> io::Result<[u8;
     }
     platform::ecdh_p256(key, peer_point)
 }
+
+macro_rules! aes_ecb {
+    ($name:ident, $native:ident, $key_bytes:literal) => {
+        /// The operating system's keyed AES block cipher in ECB mode.
+        pub struct $name(platform::$native);
+
+        impl $name {
+            pub fn new(key: &[u8; $key_bytes]) -> io::Result<Self> {
+                platform::$native::new(key).map(Self)
+            }
+
+            /// Encrypts whole blocks in place. A partial block returns `InvalidInput`.
+            pub fn encrypt_blocks(&mut self, blocks: &mut [u8]) -> io::Result<()> {
+                if blocks.len() % 16 != 0 {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                // All backends can represent this length, including EVP's signed int.
+                for chunk in blocks.chunks_mut(i32::MAX as usize / 16 * 16) {
+                    self.0.encrypt_blocks(chunk)?;
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+aes_ecb!(Aes128Ecb, NativeAes128Ecb, 16);
+aes_ecb!(Aes256Ecb, NativeAes256Ecb, 32);
 
 /// DER ECDSA-SHA256 signature by an X9.63 P-256 key, made by the OS.
 pub fn sign_p256_sha256(key: &[u8; X963_KEY_LEN], msg: &[u8]) -> io::Result<Vec<u8>> {
@@ -292,8 +458,9 @@ pub fn ecdsa_raw_from_der(der: &[u8]) -> Option<[u8; 64]> {
 
 /// Minimal DER writer for one self-signed ECDSA P-256 certificate.
 pub mod x509 {
-    const OID_EC_PUBLIC_KEY: &[u8] = &[0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
-    const OID_PRIME256V1: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    pub(super) const OID_EC_PUBLIC_KEY: &[u8] = &[0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+    pub(super) const OID_PRIME256V1: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    pub(super) const OID_RSA: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1];
     const OID_ECDSA_SHA256: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
     const OID_COMMON_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x04, 0x03];
     const OID_BASIC_CONSTRAINTS: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x13];
@@ -527,6 +694,291 @@ pub mod x509 {
             &tlv(0xA1, &bit_string(point)),
         ])
     }
+
+    #[cfg(test)]
+    pub(crate) fn pkcs8(rsa: bool, inner: &[u8]) -> Vec<u8> {
+        let alg = if rsa { seq(&[OID_RSA, &[5, 0]]) } else { seq(&[OID_EC_PUBLIC_KEY, OID_PRIME256V1]) };
+        seq(&[&uint(&[0]), &alg, &tlv(4, inner)])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rsa_spki(n: &[u8], e: &[u8]) -> Vec<u8> {
+        seq(&[&seq(&[OID_RSA, &[5, 0]]), &bit_string(&seq(&[&uint(n), &uint(e)]))])
+    }
+
+    /// Only the public components are compared during pairing. These
+    /// placeholder private integers never enter an RSA implementation.
+    #[cfg(test)]
+    pub(crate) fn placeholder_pkcs1(n: &[u8], e: &[u8]) -> Vec<u8> {
+        let placeholder = uint(e);
+        seq(&[&uint(&[0]), &uint(n), &uint(e), &placeholder, &placeholder, &placeholder,
+            &placeholder, &placeholder, &placeholder])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn issued_tbs(issuer: &str, dns: &str, spki: &[u8]) -> Vec<u8> {
+        let san = subject_alt_names(&[super::SubjectName::Dns(dns.into())]);
+        test_tbs(issuer, dns, spki, &san)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn ca_tbs(issuer: &str, point: &[u8]) -> Vec<u8> {
+        let yes = [1, 1, 0xff];
+        let ca = seq(&[OID_BASIC_CONSTRAINTS, &yes, &tlv(4, &seq(&[&yes]))]);
+        test_tbs(issuer, issuer, &p256_spki(point), &ca)
+    }
+
+    #[cfg(test)]
+    fn test_tbs(issuer: &str, subject: &str, spki: &[u8], extension: &[u8]) -> Vec<u8> {
+        seq(&[
+            &tlv(0xa0, &uint(&[2])), &uint(&[1]), &seq(&[OID_ECDSA_SHA256]), &name(issuer),
+            &seq(&[&tlv(0x17, b"250101000000Z"), &tlv(0x18, b"20991231235959Z")]),
+            &name(subject), spki, &tlv(0xa3, &seq(&[extension])),
+        ])
+    }
+}
+
+pub(crate) enum ServerKey {
+    P256([u8; X963_KEY_LEN]),
+    Rsa(Vec<u8>), // PKCS#1 RSAPrivateKey
+}
+
+impl Drop for ServerKey {
+    fn drop(&mut self) {
+        match self {
+            Self::P256(key) => wipe(key),
+            Self::Rsa(key) => wipe(key),
+        }
+    }
+}
+
+/// A single PEM leaf and its matching private key, ready for a TLS server.
+pub struct CertifiedKey {
+    cert_der: Vec<u8>,
+    key: ServerKey,
+    fingerprint: [u8; 32],
+}
+
+/// Consume by position so a matching OID or point elsewhere in the certificate
+/// (for example, in the issuer or an extension) cannot select the key.
+fn der_field<'a>(der: &mut &'a [u8], tag: u8) -> io::Result<&'a [u8]> {
+    let Some((actual, value, rest)) = x509::read_tlv(der) else { return Err(invalid_data("invalid DER field")); };
+    if actual != tag { return Err(invalid_data("unexpected DER field")); }
+    *der = rest;
+    Ok(value)
+}
+
+fn der_only(mut der: &[u8], tag: u8) -> io::Result<&[u8]> {
+    let value = der_field(&mut der, tag)?;
+    if !der.is_empty() { return Err(invalid_data("trailing DER data")); }
+    Ok(value)
+}
+
+fn unsupported_oid(oid: &[u8]) -> io::Error {
+    // Subidentifiers are base-128, including the first (two combined arcs).
+    let mut dotted = String::new();
+    for arc in oid.split_inclusive(|b| b & 0x80 == 0) {
+        if arc[0] == 0x80 || arc[arc.len() - 1] & 0x80 != 0 { return invalid_data("invalid OID"); }
+        let offset = if dotted.is_empty() {
+            let first = if arc.len() > 1 { 2 } else { (arc[0] / 40).min(2) };
+            dotted.push(char::from(b'0' + first));
+            i16::from(first) * 40
+        } else { 0 };
+        let mut digits = vec![0i16];
+        for (i, b) in arc.iter().enumerate() {
+            let mut carry = i16::from(b & 0x7f);
+            if i + 1 == arc.len() { carry -= offset; }
+            for digit in &mut digits {
+                let value = *digit * 128 + carry;
+                *digit = value.rem_euclid(10);
+                carry = value.div_euclid(10);
+            }
+            while carry > 0 { digits.push(carry % 10); carry /= 10; }
+        }
+        while digits.len() > 1 && digits.last() == Some(&0) { digits.pop(); }
+        dotted.push('.');
+        dotted.extend(digits.iter().rev().map(|&d| char::from(b'0' + d as u8)));
+    }
+    if dotted.is_empty() { return invalid_data("empty OID"); }
+    io::Error::new(io::ErrorKind::Unsupported, format!("unsupported key OID {dotted}"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyType { P256, Rsa }
+
+impl KeyType {
+    fn name(self) -> &'static str {
+        match self { Self::P256 => "P-256", Self::Rsa => "RSA" }
+    }
+
+    fn algorithm(mut alg: &[u8]) -> io::Result<Self> {
+        let oid = der_field(&mut alg, 6)?;
+        if oid == &x509::OID_RSA[2..] {
+            if alg != [5, 0] { return Err(invalid_data("rsaEncryption needs NULL parameters")); }
+            Ok(Self::Rsa)
+        } else if oid == &x509::OID_EC_PUBLIC_KEY[2..] {
+            Self::p256_curve(alg)?;
+            Ok(Self::P256)
+        } else {
+            Err(unsupported_oid(oid))
+        }
+    }
+
+    fn p256_curve(der: &[u8]) -> io::Result<()> {
+        let curve = der_only(der, 6)?;
+        if curve != &x509::OID_PRIME256V1[2..] { return Err(unsupported_oid(curve)); }
+        Ok(())
+    }
+}
+
+fn leaf_public_key(der: &[u8]) -> io::Result<(KeyType, &[u8])> {
+    let mut cert = der_only(der, 0x30)?;
+    let mut tbs = der_field(&mut cert, 0x30)?;
+    der_field(&mut cert, 0x30)?; // signature algorithm and signature
+    der_only(cert, 3)?;
+    if tbs.first() == Some(&0xa0) { der_field(&mut tbs, 0xa0)?; }
+    for tag in [2, 0x30, 0x30, 0x30, 0x30] { der_field(&mut tbs, tag)?; }
+    let mut spki = der_field(&mut tbs, 0x30)?;
+    let kind = KeyType::algorithm(der_field(&mut spki, 0x30)?)?;
+    let bits = der_only(spki, 3)?.strip_prefix(&[0]).ok_or_else(|| invalid_data("invalid public key bit string"))?;
+    Ok((kind, bits))
+}
+
+fn not_a_pair() -> io::Error { invalid_data("the key does not belong to this certificate") }
+
+fn rsa_integer<'a>(der: &mut &'a [u8]) -> io::Result<&'a [u8]> {
+    let value = der_field(der, 2)?;
+    if value.first().is_none_or(|b| b & 0x80 != 0) { return Err(invalid_data("invalid RSA integer")); }
+    let start = value.iter().position(|&b| b != 0).ok_or_else(|| invalid_data("zero RSA integer"))?;
+    Ok(&value[start..])
+}
+
+fn paired_rsa(inner: &[u8], leaf: &[u8]) -> io::Result<ServerKey> {
+    let mut key = der_only(inner, 0x30)?;
+    let version = der_field(&mut key, 2)?;
+    if version != [0] && version != [1] { return Err(invalid_data("invalid RSAPrivateKey version")); }
+    let mut public = der_only(leaf, 0x30)?;
+    let n = rsa_integer(&mut key)?;
+    let e = rsa_integer(&mut key)?;
+    if n != rsa_integer(&mut public)? || e != rsa_integer(&mut public)? { return Err(not_a_pair()); }
+    if !public.is_empty() { return Err(invalid_data("trailing RSA public key fields")); }
+    for _ in 0..6 { rsa_integer(&mut key)?; } // d, p, q, dP, dQ, qInv
+    if version == [1] {
+        let mut primes = der_field(&mut key, 0x30)?;
+        if primes.is_empty() { return Err(invalid_data("missing additional RSA primes")); }
+        while !primes.is_empty() {
+            let mut prime = der_field(&mut primes, 0x30)?;
+            for _ in 0..3 { rsa_integer(&mut prime)?; }
+            if !prime.is_empty() { return Err(invalid_data("trailing RSA prime fields")); }
+        }
+    }
+    if !key.is_empty() { return Err(invalid_data("trailing RSA private key fields")); }
+    Ok(ServerKey::Rsa(inner.to_vec()))
+}
+
+fn paired_p256(inner: &[u8], leaf: &[u8]) -> io::Result<ServerKey> {
+    let mut sec1 = der_only(inner, 0x30)?;
+    if der_field(&mut sec1, 2)? != [1] { return Err(invalid_data("invalid ECPrivateKey version")); }
+    let scalar = der_field(&mut sec1, 4)?;
+    if scalar.len() != 32 || leaf.len() != 65 || leaf[0] != 4 { return Err(invalid_data("invalid P-256 key")); }
+    if sec1.first() == Some(&0xa0) { KeyType::p256_curve(der_field(&mut sec1, 0xa0)?)?; }
+    let mut key = ServerKey::P256([0; X963_KEY_LEN]);
+    let ServerKey::P256(bytes) = &mut key else { unreachable!() };
+    bytes[..65].copy_from_slice(leaf);
+    bytes[65..].copy_from_slice(scalar);
+    if sec1.is_empty() {
+        const PROBE: &[u8] = b"TLS certificate key pair check";
+        let signature = sign_p256_sha256(bytes, PROBE).map_err(|_| not_a_pair())?;
+        if !verify_p256_sha256(leaf, PROBE, &signature) { return Err(not_a_pair()); }
+    } else {
+        let bits = der_only(der_only(sec1, 0xa1)?, 3)?;
+        if bits.strip_prefix(&[0]) != Some(leaf) { return Err(not_a_pair()); }
+    }
+    Ok(key)
+}
+
+fn pkcs8_inner(der: &[u8]) -> io::Result<(KeyType, &[u8])> {
+    let mut fields = der_only(der, 0x30)?;
+    let version = der_field(&mut fields, 2)?;
+    if version != [0] && version != [1] { return Err(invalid_data("invalid PKCS#8 version")); }
+    let kind = KeyType::algorithm(der_field(&mut fields, 0x30)?)?;
+    let inner = der_field(&mut fields, 4)?;
+    if fields.first() == Some(&0xa0) { der_field(&mut fields, 0xa0)?; } // optional attributes
+    if version == [1] && fields.first() == Some(&0x81) { der_field(&mut fields, 0x81)?; } // public key
+    if !fields.is_empty() { return Err(invalid_data("trailing PKCS#8 fields")); }
+    Ok((kind, inner))
+}
+
+impl CertifiedKey {
+    fn certificate(pem: &[u8]) -> io::Result<Vec<u8>> {
+        let mut leaf = None;
+        pem::blocks(pem, |label, der| {
+            if label == "CERTIFICATE" {
+                if leaf.is_some() { return Err(invalid_data("certificate chains are not supported; give the leaf alone")); }
+                leaf = Some(std::mem::take(der));
+            }
+            Ok(())
+        })?;
+        leaf.ok_or_else(|| invalid_data("no certificate"))
+    }
+
+    fn private_key(pem: &[u8], (leaf_type, public): (KeyType, &[u8])) -> io::Result<ServerKey> {
+        let mut key = None;
+        pem::blocks(pem, |label, der| {
+            let (kind, inner) = match label {
+                "PRIVATE KEY" => pkcs8_inner(der)?,
+                "RSA PRIVATE KEY" => (KeyType::Rsa, der.as_slice()),
+                "EC PRIVATE KEY" => (KeyType::P256, der.as_slice()),
+                "ENCRYPTED PRIVATE KEY" => return Err(invalid_data("encrypted keys are not supported")),
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unsupported key label {label}"))),
+            };
+            if key.is_some() { return Err(invalid_data("multiple private keys")); }
+            if kind != leaf_type {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("the key is {}, the certificate names {}", kind.name(), leaf_type.name())));
+            }
+            key = Some(match kind {
+                KeyType::P256 => paired_p256(inner, public)?,
+                KeyType::Rsa => paired_rsa(inner, public)?,
+            });
+            Ok(())
+        })?;
+        key.ok_or_else(|| invalid_data("no private key"))
+    }
+
+    pub fn from_pem(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<Self> {
+        let cert_der = Self::certificate(cert_pem)?;
+        let key = Self::private_key(key_pem, leaf_public_key(&cert_der)?)?;
+        Ok(Self { fingerprint: fingerprint(&cert_der), cert_der, key })
+    }
+
+    /// Read the key through the same handle whose permissions we checked.
+    pub fn load(cert_path: &Path, key_path: &Path) -> io::Result<Self> {
+        let at = |path: &Path, e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+        let cert_der = fs::read(cert_path).and_then(|pem| Self::certificate(&pem)).map_err(|e| at(cert_path, e))?;
+        let public = leaf_public_key(&cert_der).map_err(|e| at(cert_path, e))?;
+        let read_key = || {
+            let mut file = fs::File::open(key_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let service_credential = std::env::var_os("CREDENTIALS_DIRECTORY")
+                    .is_some_and(|dir| is_service_credential(key_path, Path::new(&dir)));
+                check_key_mode(file.metadata()?.permissions().mode(), service_credential)?;
+            }
+            let mut pem = SecretBytes(Vec::new());
+            file.read_to_end(&mut pem.0)?;
+            Self::private_key(&pem.0, public)
+        };
+        let key = read_key().map_err(|e| at(key_path, e))?;
+        Ok(Self { fingerprint: fingerprint(&cert_der), cert_der, key })
+    }
+
+    pub fn leaf_der(&self) -> &[u8] { &self.cert_der }
+    pub fn fingerprint(&self) -> [u8; 32] { self.fingerprint }
+
+    pub(crate) fn from_identity(id: &TlsIdentity) -> Self {
+        Self { cert_der: id.cert_der.clone(), fingerprint: id.fingerprint, key: ServerKey::P256(id.key) }
+    }
 }
 
 /// A server identity: the key, its self-signed certificate and the pin.
@@ -723,19 +1175,36 @@ pub fn check_private_file(path: &Path) -> io::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(path)?.permissions().mode();
-        if mode & 0o077 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "{} is readable by others (mode {:o}); chmod 600 it",
-                    path.display(),
-                    mode & 0o777
-                ),
-            ));
-        }
+        check_private_mode(mode).map_err(|e| io::Error::new(e.kind(), format!("{} {e}", path.display())))?;
     }
     let _ = path;
     Ok(())
+}
+
+#[cfg(unix)]
+fn check_private_mode(mode: u32) -> io::Result<()> {
+    if mode & 0o077 != 0 {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("is readable by others (mode {:o}); chmod 600 it", mode & 0o777)))
+    } else {
+        Ok(())
+    }
+}
+
+/// The key is one the service manager handed this unit: a file directly in
+/// its credentials directory. Access there is the manager's, by ACL, so the
+/// group bits show the ACL's mask and not a group that can read the key.
+#[cfg(unix)]
+fn is_service_credential(key_path: &Path, credentials_dir: &Path) -> bool {
+    credentials_dir.is_absolute() && key_path.parent() == Some(credentials_dir)
+}
+
+#[cfg(unix)]
+fn check_key_mode(mode: u32, service_credential: bool) -> io::Result<()> {
+    if service_credential && mode & 0o007 == 0 {
+        Ok(())
+    } else {
+        check_private_mode(mode)
+    }
 }
 
 fn restrict_dir(dir: &Path) -> io::Result<()> {
@@ -753,25 +1222,41 @@ fn restrict_dir(dir: &Path) -> io::Result<()> {
 
 /// A listening identity, ready to accept TLS connections.
 pub struct TlsServer {
-    identity: TlsIdentity,
+    cert_der: Vec<u8>,
+    fingerprint: [u8; 32],
     config: platform::ServerConfig,
 }
 
 impl TlsServer {
-    pub fn new(identity: TlsIdentity) -> io::Result<Self> {
-        let config = platform::ServerConfig::new(&identity.cert_der, &identity.key)?;
-        Ok(Self { identity, config })
+    pub fn new(mut identity: TlsIdentity) -> io::Result<Self> {
+        let certified = CertifiedKey::from_identity(&identity);
+        wipe(&mut identity.key);
+        Self::from_certified_key(certified)
     }
 
-    pub fn identity(&self) -> &TlsIdentity {
-        &self.identity
+    pub fn from_certified_key(certified: CertifiedKey) -> io::Result<Self> {
+        let CertifiedKey { cert_der, key, fingerprint } = certified;
+        let config = platform::ServerConfig::new(&cert_der, &key)?;
+        Ok(Self { cert_der, fingerprint, config })
     }
+
+    pub fn leaf_der(&self) -> &[u8] { &self.cert_der }
+    pub fn fingerprint(&self) -> [u8; 32] { self.fingerprint }
 
     /// Runs the server handshake on an accepted connection. Set a read
     /// timeout on `tcp` first so a silent peer cannot hold it open.
     pub fn accept(&self, tcp: TcpStream) -> io::Result<TlsStream> {
+        self.accept_with_deadline(tcp, None)
+    }
+
+    /// Share the request's existing deadline with the TLS handshake.
+    pub fn accept_until(&self, tcp: TcpStream, deadline: Instant) -> io::Result<TlsStream> {
+        self.accept_with_deadline(tcp, Some(deadline))
+    }
+
+    fn accept_with_deadline(&self, tcp: TcpStream, deadline: Option<Instant>) -> io::Result<TlsStream> {
         let _ = tcp.set_nodelay(true);
-        Ok(TlsStream { inner: self.config.accept(tcp)? })
+        Ok(TlsStream { inner: self.config.accept(tcp, deadline)? })
     }
 }
 
@@ -781,6 +1266,10 @@ pub struct TlsStream {
 }
 
 impl TlsStream {
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.tcp().peer_addr()
+    }
+
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.inner.tcp().set_read_timeout(timeout)
     }
@@ -790,9 +1279,24 @@ impl TlsStream {
     }
 
     /// A handle on the underlying socket, to shut it down from another
-    /// thread.
+    /// thread or to wait for input on it.
     pub fn try_clone_tcp(&self) -> io::Result<TcpStream> {
         crate::clone_tcp(self.inner.tcp())
+    }
+
+    /// Plaintext the TLS layer holds already: a read returns it without
+    /// waiting on the socket. A reader that waits for input on the socket
+    /// (`try_clone_tcp`, `peek`) reads first while this is above zero.
+    pub fn buffered(&self) -> usize {
+        self.inner.buffered()
+    }
+
+    pub fn finish_write(&mut self) {
+        self.inner.finish_write();
+    }
+
+    pub fn discard(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.tcp().read(buf)
     }
 
     pub fn shutdown(&mut self) {
@@ -818,20 +1322,44 @@ impl Write for TlsStream {
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 #[path = "backend/apple/tls_server.rs"]
-mod platform;
+pub(crate) mod platform;
 
-#[cfg(target_os = "linux")]
+// MakepadOS links no OpenSSL: its TLS is the unsupported platform below.
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 #[path = "backend/linux/tls_server.rs"]
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
-mod platform;
+pub(crate) mod platform;
 
 #[cfg(target_os = "windows")]
 #[path = "backend/windows/tls_server.rs"]
 pub(crate) mod platform;
 
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", target_os = "linux")))]
+mod unsupported_aes {
+    use std::{cell::Cell, io};
+
+    pub(super) type NativeAes128Ecb = NativeAesEcb<16>;
+    pub(super) type NativeAes256Ecb = NativeAesEcb<32>;
+
+    pub(super) struct NativeAesEcb<const KEY_LEN: usize> {
+        _not_sync: Cell<()>,
+    }
+
+    impl<const KEY_LEN: usize> NativeAesEcb<KEY_LEN> {
+        pub(super) fn new(_: &[u8; KEY_LEN]) -> io::Result<Self> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        pub(super) fn encrypt_blocks(&mut self, _: &mut [u8]) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 mod platform {
     //! The JIT host's registered provider (Java security on the device: backend/android.rs).
+    pub(super) use super::unsupported_aes::{NativeAes128Ecb, NativeAes256Ecb};
     use crate::backend::{platform_crypto, PlatformTlsServer, PlatformTlsSession};
     use std::io::{self, Read, Write};
     use std::net::TcpStream;
@@ -850,12 +1378,26 @@ mod platform {
     }
     pub struct ServerConfig(Box<dyn PlatformTlsServer>);
     impl ServerConfig {
-        pub fn new(cert: &[u8], key: &[u8; 97]) -> io::Result<Self> {
+        pub fn new(cert: &[u8], key: &super::ServerKey) -> io::Result<Self> {
+            let super::ServerKey::P256(key) = key else {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "RSA server keys are served on Linux only"));
+            };
             Ok(Self(platform_crypto()?.tls_server(cert, key)?))
         }
-        pub fn accept(&self, tcp: TcpStream) -> io::Result<ServerStream> {
+        /// Here `deadline` only becomes the socket's read timeout: it bounds
+        /// each read of the platform's handshake, not their sum (a trickling
+        /// client is held to the handshake's byte limit, not to the deadline).
+        pub fn accept(&self, tcp: TcpStream, deadline: Option<std::time::Instant>) -> io::Result<ServerStream> {
+            let previous = if let Some(end) = deadline {
+                let remaining = end.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() { return Err(io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out")); }
+                let previous = tcp.read_timeout()?;
+                tcp.set_read_timeout(Some(remaining))?;
+                Some(previous)
+            } else { None };
             let session = self.0.accept(&tcp)?;
-            Ok(ServerStream { tcp, session, plain: Vec::new(), at: 0, eof: false })
+            if let Some(timeout) = previous { tcp.set_read_timeout(timeout)?; }
+            Ok(ServerStream { tcp, session, plain: Vec::new(), at: 0, eof: false, write_finished: false })
         }
     }
     pub struct ServerStream {
@@ -865,14 +1407,29 @@ mod platform {
         plain: Vec<u8>,
         at: usize,
         eof: bool,
+        write_finished: bool,
     }
     impl ServerStream {
         pub fn tcp(&self) -> &TcpStream {
             &self.tcp
         }
-        pub fn shutdown(&mut self) {
+        /// Decrypted bytes not read yet: a read returns them without the socket.
+        pub fn buffered(&self) -> usize {
+            self.plain.len().saturating_sub(self.at)
+        }
+        pub fn finish_write(&mut self) {
+            if self.write_finished { return; }
             let bye = self.session.close();
             let _ = self.tcp.write_all(&bye);
+            let _ = self.tcp.shutdown(std::net::Shutdown::Write);
+            self.write_finished = true;
+        }
+        pub fn shutdown(&mut self) {
+            if !self.write_finished {
+                let bye = self.session.close();
+                let _ = self.tcp.write_all(&bye);
+                self.write_finished = true;
+            }
             let _ = self.tcp.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -914,6 +1471,137 @@ mod platform {
     }
 }
 
+#[cfg(all(target_os = "linux", makepad_os))]
+mod platform {
+    use makepad_os_net::aead_ext::Aes256;
+    use makepad_os_net::crypto::{self, Aes128};
+    use makepad_os_net::tls13::{TlsServerConfig, TlsStream as NetTlsStream};
+    use std::io::{self, Read, Write};
+    use std::net::{Shutdown, TcpStream};
+    use std::time::Instant;
+
+    pub(super) struct NativeAes128Ecb(Aes128);
+    impl NativeAes128Ecb {
+        pub(super) fn new(key: &[u8; 16]) -> io::Result<Self> { Ok(Self(Aes128::new(key))) }
+        pub(super) fn encrypt_blocks(&mut self, blocks: &mut [u8]) -> io::Result<()> {
+            for blk in blocks.chunks_exact_mut(16) {
+                let arr: [u8; 16] = blk.try_into().unwrap();
+                blk.copy_from_slice(&self.0.encrypt_block(&arr));
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) struct NativeAes256Ecb(Aes256);
+    impl NativeAes256Ecb {
+        pub(super) fn new(key: &[u8; 32]) -> io::Result<Self> { Ok(Self(Aes256::new(key))) }
+        pub(super) fn encrypt_blocks(&mut self, blocks: &mut [u8]) -> io::Result<()> {
+            for blk in blocks.chunks_exact_mut(16) {
+                let arr: [u8; 16] = blk.try_into().unwrap();
+                blk.copy_from_slice(&self.0.encrypt_block(&arr));
+            }
+            Ok(())
+        }
+    }
+
+    pub fn generate_p256() -> io::Result<[u8; 97]> {
+        let mut seed = [0u8; 32];
+        super::os_random(&mut seed)?;
+        let secret = crypto::p256_secret_from(|d| {
+            *d = seed;
+            seed = crypto::sha256(&seed);
+        });
+        crypto::p256_key_from_secret(&secret)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "P-256 key generation failed"))
+    }
+
+    pub fn ecdh_p256(key: &[u8; 97], peer_point: &[u8]) -> io::Result<[u8; 32]> {
+        let d: &[u8; 32] = key[65..].try_into().unwrap();
+        let pt: &[u8; 65] = peer_point.try_into().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad point"))?;
+        crypto::p256_ecdh(d, pt).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid P-256 peer point"))
+    }
+
+    pub fn sign_p256_sha256(key: &[u8; 97], msg: &[u8]) -> io::Result<Vec<u8>> {
+        let d: &[u8; 32] = key[65..].try_into().unwrap();
+        let raw = crypto::p256_sign_rfc6979(d, msg)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid P-256 private key"))?;
+        Ok(crypto::ecdsa_der_from_raw(&raw))
+    }
+
+    pub fn verify_p256_sha256(point: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        let Ok(pt): Result<&[u8; 65], _> = point.try_into() else { return false };
+        let Some(raw) = crypto::ecdsa_raw_from_der(sig) else { return false };
+        crypto::p256_verify(pt, msg, &raw)
+    }
+
+    pub struct ServerConfig {
+        cfg: TlsServerConfig,
+    }
+
+    impl ServerConfig {
+        pub fn new(cert: &[u8], key: &super::ServerKey) -> io::Result<Self> {
+            let super::ServerKey::P256(key_x963) = key else {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "RSA server keys require Linux OpenSSL"));
+            };
+            Ok(Self { cfg: TlsServerConfig { key_x963: *key_x963, cert_der: cert.to_vec() } })
+        }
+
+        pub fn accept(&self, tcp: TcpStream, deadline: Option<Instant>) -> io::Result<ServerStream> {
+            let prev = if let Some(end) = deadline {
+                let rem = end.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"));
+                }
+                let prev = tcp.read_timeout()?;
+                tcp.set_read_timeout(Some(rem))?;
+                Some(prev)
+            } else {
+                None
+            };
+            let mut rnd = [0u8; 96];
+            super::os_random(&mut rnd)?;
+            let stream = NetTlsStream::accept(tcp, self.cfg.clone(), &rnd)?;
+            if let Some(t) = prev {
+                let _ = stream.get_ref().set_read_timeout(t);
+            }
+            Ok(ServerStream { inner: stream, write_finished: false })
+        }
+    }
+
+    pub struct ServerStream {
+        inner: NetTlsStream<TcpStream>,
+        write_finished: bool,
+    }
+
+    impl ServerStream {
+        pub fn tcp(&self) -> &TcpStream { self.inner.get_ref() }
+        pub fn buffered(&self) -> usize { self.inner.buffered() }
+        pub fn finish_write(&mut self) {
+            if !self.write_finished {
+                let _ = self.inner.close();
+                let _ = self.inner.get_ref().shutdown(Shutdown::Write);
+                self.write_finished = true;
+            }
+        }
+        pub fn shutdown(&mut self) {
+            if !self.write_finished {
+                let _ = self.inner.close();
+                self.write_finished = true;
+            }
+            let _ = self.inner.get_ref().shutdown(Shutdown::Both);
+        }
+    }
+
+    impl Read for ServerStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.inner.read(buf) }
+    }
+
+    impl Write for ServerStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.inner.write(buf) }
+        fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
+    }
+}
+
 #[cfg(not(any(
     target_os = "macos",
     target_os = "ios",
@@ -923,6 +1611,7 @@ mod platform {
     target_os = "android"
 )))]
 mod platform {
+    pub(super) use super::unsupported_aes::{NativeAes128Ecb, NativeAes256Ecb};
     use std::io;
     use std::net::TcpStream;
 
@@ -943,10 +1632,10 @@ mod platform {
     }
     pub struct ServerConfig;
     impl ServerConfig {
-        pub fn new(_cert: &[u8], _key: &[u8; 97]) -> io::Result<Self> {
+        pub fn new(_cert: &[u8], _key: &super::ServerKey) -> io::Result<Self> {
             Err(unsupported())
         }
-        pub fn accept(&self, _tcp: TcpStream) -> io::Result<ServerStream> {
+        pub fn accept(&self, _tcp: TcpStream, _deadline: Option<std::time::Instant>) -> io::Result<ServerStream> {
             Err(unsupported())
         }
     }
@@ -955,6 +1644,10 @@ mod platform {
         pub fn tcp(&self) -> &TcpStream {
             &self.0
         }
+        pub fn buffered(&self) -> usize {
+            0
+        }
+        pub fn finish_write(&mut self) {}
         pub fn shutdown(&mut self) {}
     }
     impl io::Read for ServerStream {
@@ -975,6 +1668,46 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_strict_server_and_client_handshake() {
+        let identity = engine::tests::identity();
+        let server = TlsServer::new(identity).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let timeout = Duration::from_secs(5);
+        let peer = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut peer = server.accept_until(tcp, Instant::now() + timeout).unwrap();
+            assert_eq!(peer.inner.engine.native.negotiated_cipher_suite(), 0x1302);
+            peer.write_all(b"ok").unwrap();
+            peer.flush().unwrap();
+        });
+        let mut client = crate::SocketStream::connect_timeout("127.0.0.1", &port, true, true, timeout).unwrap();
+        client.set_read_timeout(Some(timeout)).unwrap();
+        let mut response = [0; 2];
+        client.read_exact(&mut response).unwrap();
+        assert_eq!(&response, b"ok");
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn pem_blocks_decode_and_refuse() {
+        let two = b"outside\n-----BEGIN ONE-----\n YW Jj\t\n-----END ONE-----\n\
+                    outside\r\n-----BEGIN TWO-----\r\nZA==\r\n-----END TWO-----\r\noutside";
+        assert_eq!(pem::decode(two).unwrap(), [("ONE".into(), b"abc".to_vec()), ("TWO".into(), b"d".to_vec())], "labels and contents in order");
+        let data: Vec<u8> = (0..=128).collect();
+        let text = pem::encode("DATA", &data);
+        assert_eq!(text.lines().skip(1).take(2).map(str::len).collect::<Vec<_>>(), [64, 64], "full PEM lines have 64 columns");
+        assert_eq!(pem::decode(text.as_bytes()).unwrap(), [("DATA".into(), data)], "wrapped PEM round trip");
+        assert!(pem::decode(b"-----BEGIN ONE-----\nYQ==").is_err(), "missing END");
+        assert!(pem::decode(b"-----BEGIN ONE-----\nYQ==\n-----END TWO-----").is_err(), "mismatched END");
+        for bad in ["ab!d", "-_==", "Y=AA", "YQ", "YR=="] {
+            let text = format!("-----BEGIN ONE-----\n{bad}\n-----END ONE-----");
+            assert!(pem::decode(text.as_bytes()).is_err(), "invalid base64 syntax {bad}");
+        }
+    }
 
     #[test]
     fn hex_round_trip_and_rejects() {
@@ -1024,6 +1757,88 @@ mod server_tests {
         let dir = std::env::temp_dir().join(format!("makepad-tls-{name}-{}", to_hex(&nonce)));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn certified_key_p256_forms_and_pairs() {
+        let key = generate_p256().unwrap();
+        let id = TlsIdentity::in_memory(key, "leaf", None).unwrap();
+        let cert = pem::encode("CERTIFICATE", &id.cert_der);
+        let sec1 = x509::sec1_private_key(&key[65..], &key[..65]);
+        let without_point = |scalar: &[u8]| x509::tlv(0x30, &[x509::uint(&[1]), x509::tlv(4, scalar)].concat());
+        let bare = without_point(&key[65..]);
+        let pkcs8 = pem::encode("PRIVATE KEY", &x509::pkcs8(false, &sec1));
+        for text in [&pkcs8, &pem::encode("EC PRIVATE KEY", &sec1), &pem::encode("EC PRIVATE KEY", &bare)] {
+            let loaded = CertifiedKey::from_pem(cert.as_bytes(), text.as_bytes()).unwrap();
+            assert_eq!(loaded.leaf_der(), &id.cert_der, "loaded the leaf unchanged");
+            assert_eq!(loaded.fingerprint(), id.fingerprint, "all key forms give the leaf's fingerprint");
+        }
+        let refused = |cert: &str, key: &str| {
+            CertifiedKey::from_pem(cert.as_bytes(), key.as_bytes()).err().expect("expected refusal")
+        };
+        let other = generate_p256().unwrap();
+        let other_sec1 = x509::sec1_private_key(&other[65..], &other[..65]);
+        for wrong in [pem::encode("PRIVATE KEY", &x509::pkcs8(false, &other_sec1)), pem::encode("EC PRIVATE KEY", &without_point(&other[65..]))] {
+            assert_eq!(refused(&cert, &wrong).to_string(), "the key does not belong to this certificate", "reject a different pair with or without its public point");
+        }
+        assert_eq!(refused(&format!("{cert}{cert}"), &pkcs8).to_string(), "certificate chains are not supported; give the leaf alone", "refuse chains");
+        assert_eq!(refused("", &pkcs8).to_string(), "no certificate", "require a leaf");
+        assert_eq!(refused(&cert, &pem::encode("ENCRYPTED PRIVATE KEY", &[])).to_string(), "encrypted keys are not supported", "diagnose an encrypted key");
+        assert!(refused(&cert, &pem::encode("OTHER", &[])).to_string().contains("OTHER"), "name unknown labels");
+        let n = &key[1..33];
+        let e = 65537u32.to_be_bytes();
+        let tbs = x509::issued_tbs("issuer", "leaf.example", &x509::rsa_spki(n, &e));
+        let rsa_leaf = x509::certificate(&tbs, &sign_p256_sha256(&key, &tbs).unwrap());
+        let rsa_cert = pem::encode("CERTIFICATE", &rsa_leaf);
+        assert_eq!(refused(&rsa_cert, &pkcs8).to_string(), "the key is P-256, the certificate names RSA", "the subject key type comes from SPKI");
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let rsa = pem::encode("RSA PRIVATE KEY", &x509::placeholder_pkcs1(n, &e));
+            let parsed = CertifiedKey::from_pem(rsa_cert.as_bytes(), rsa.as_bytes()).expect("RSA pairs on every OS");
+            let err = TlsServer::from_certified_key(parsed).err().expect("RSA serving requires Linux");
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported, "RSA parsed and was refused at server creation");
+            assert_eq!(err.to_string(), "RSA server keys are served on Linux only", "diagnose the backend limitation");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = temp_dir("pem");
+            let (cert_path, key_path) = (dir.join("leaf.pem"), dir.join("key.pem"));
+            fs::write(&cert_path, &cert).unwrap();
+            write_private(&key_path, pkcs8.as_bytes()).unwrap();
+            assert_eq!(CertifiedKey::load(&cert_path, &key_path).unwrap().fingerprint(), id.fingerprint, "load owner-only key");
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let error = CertifiedKey::load(&cert_path, &key_path).err().expect("refuse exposed key");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "reject mode 0644");
+            assert_eq!(fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o644, "load never changes permissions");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_credentials_pass_the_key_check() {
+        for mode in [0o600, 0o400] {
+            assert!(check_key_mode(mode, false).is_ok(), "accept owner-only key mode {mode:04o}");
+        }
+        for mode in [0o440, 0o640, 0o604] {
+            assert!(check_key_mode(mode, false).is_err(), "refuse ordinary key mode {mode:04o} with group or other access");
+        }
+        for mode in [0o440, 0o400] {
+            assert!(check_key_mode(mode, true).is_ok(), "accept service credential mode {mode:04o}");
+        }
+        for mode in [0o444, 0o644] {
+            assert!(check_key_mode(mode, true).is_err(), "refuse world-readable service credential mode {mode:04o}");
+        }
+
+        let dir = Path::new("/run/credentials/u.service");
+        let key = dir.join("key");
+        assert!(is_service_credential(&key, dir), "recognize a key directly in the credentials directory");
+        assert!(is_service_credential(&key, Path::new("/run/credentials/u.service/")), "allow a trailing slash on the directory");
+        assert!(!is_service_credential(&dir.join("sub/key"), dir), "exclude nested keys");
+        assert!(!is_service_credential(Path::new("/srv/site/tls/key"), dir), "exclude keys outside the credentials directory");
+        assert!(!is_service_credential(dir, dir), "exclude the credentials directory itself");
+        assert!(!is_service_credential(Path::new("creds/key"), Path::new("creds")), "require an absolute credentials directory");
     }
 
     #[test]
@@ -1086,19 +1901,38 @@ mod server_tests {
     }
 
     #[test]
-    fn known_hosts_record_then_warn_and_replace() {
+    fn known_hosts_record_then_refuse_a_change() {
         let dir = temp_dir("known");
-        let known = KnownHosts::new(dir.join("known_nodes"));
-        assert_eq!(known.observe("10.77.0.5:8123", &[1; 32]), None);
-        assert_eq!(known.get("10.77.0.5:8123"), Some([1; 32]));
-        assert_eq!(known.observe("10.77.0.5:8123", &[1; 32]), None);
-        assert_eq!(known.observe("10.77.0.6:8123", &[2; 32]), None);
-        // A change is reported, logged and replaces the record.
-        assert_eq!(known.observe("10.77.0.5:8123", &[3; 32]), Some([1; 32]));
-        assert_eq!(known.get("10.77.0.5:8123"), Some([3; 32]));
-        assert_eq!(known.get("10.77.0.6:8123"), Some([2; 32]));
-        assert!(fs::read_to_string(dir.join("known_nodes.log")).unwrap().contains("changed"));
+        let path = dir.join("known_nodes");
+        let known = KnownHosts::new(path.clone());
+        let kind = |r: io::Result<()>| r.map_err(|e| e.kind());
+        assert_eq!(kind(known.observe("10.77.0.5:8123", &[1; 32])), Ok(()), "first contact");
+        assert_eq!(known.get("10.77.0.5:8123").unwrap(), Some([1; 32]));
+        assert_eq!(kind(known.observe("10.77.0.5:8123", &[1; 32])), Ok(()), "the same again");
+        assert_eq!(kind(known.observe("10.77.0.6:8123", &[2; 32])), Ok(()), "another host");
+        // A change is refused, reported and logged; the record stays.
+        assert_eq!(kind(known.observe("10.77.0.5:8123", &[3; 32])), Err(io::ErrorKind::PermissionDenied));
+        assert_eq!(known.get("10.77.0.5:8123").unwrap(), Some([1; 32]));
+        assert_eq!(known.get("10.77.0.6:8123").unwrap(), Some([2; 32]));
+        assert!(fs::read_to_string(dir.join("known_nodes.log")).unwrap().contains("refused"));
         assert!(fingerprint_changes().iter().any(|c| c.host_port == "10.77.0.5:8123" && c.new == [3; 32]));
+        // A damaged file is not first contact, for any host, and is left alone.
+        for damaged in [&b"10.77.0.5:8123 0101\n"[..], b"10.77.0.5:8123\n", b"\xff\xfe\n"] {
+            fs::write(&path, damaged).unwrap();
+            for host in ["10.77.0.5:8123", "10.77.0.7:8123"] {
+                assert_eq!(kind(known.observe(host, &[3; 32])), Err(io::ErrorKind::InvalidData), "{damaged:?}");
+            }
+            assert_eq!(fs::read(&path).unwrap(), damaged);
+        }
+        // Nor is one that cannot be read.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(known.observe("10.77.0.7:8123", &[3; 32]).is_err(), "unreadable");
+        fs::remove_dir(&path).unwrap();
+        // A first contact that cannot be saved is an error.
+        fs::create_dir(path.with_extension(format!("tmp{}", std::process::id()))).unwrap();
+        assert!(known.observe("10.77.0.7:8123", &[3; 32]).is_err(), "unwritable");
+        assert_eq!(known.get("10.77.0.7:8123").unwrap(), None);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1161,7 +1995,7 @@ mod server_tests {
     }
 
     /// A server that writes with a short send timeout to a client that reads slowly, retrying
-    /// each `WouldBlock`/`TimedOut` as Desk Link's `write_all` does: every byte arrives once, in
+    /// each `WouldBlock`/`TimedOut` as the remote desktop link's `write_all` does: every byte arrives once, in
     /// order (Windows: a send that ran into SO_SNDTIMEO had sent part of a record that was then
     /// sent again, and the client's next record failed to decrypt).
     #[test]

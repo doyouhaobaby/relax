@@ -48,7 +48,6 @@ static SITES: Mutex<Vec<std::sync::Arc<Site>>> = Mutex::new(Vec::new());
 static GROUPS: Mutex<Vec<(u32, u32, Vec<u32>, String)>> = Mutex::new(Vec::new());
 static NEXT_GROUP: AtomicU64 = AtomicU64::new(1);
 
-
 /// Are any counters installed (count groups or injected probes)? Cheap: a frame log asks it
 /// at each frame's start.
 pub fn any_counters() -> bool {
@@ -206,7 +205,7 @@ enum Shape {
 /// A slot's fn key, through a SPEC-V or constant-evaluation twin to the slot it
 /// twins: the twin is the same fn body, so its item, scope and signature are the base's. (Probes
 /// and line hooks of unverified code -- most of a relaxed app -- refused "not a fn instance".)
-pub(super) fn base_key(u: &crate::jit::Unit, id: u32) -> &crate::jit::FnKey {
+pub fn base_key(u: &crate::jit::Unit, id: u32) -> &crate::jit::FnKey {
     match &u.fns[id as usize].key {
         crate::jit::FnKey::Plain(b) | crate::jit::FnKey::Ctfe(b) => &u.fns[*b as usize].key,
         k => k,
@@ -223,7 +222,7 @@ fn arg_plan(u: &crate::jit::Unit, id: u32, f: &relax_backend::rir::Func) -> ArgP
         let def = u.prog.def(*d);
         let file = &u.prog.files[def.file as usize];
         if let crate::ast::ItemKind::Fn(fsig, _, _) = &file.ast.item(def.item).kind {
-            if sig.self_kind != 0 {
+            if sig.self_kind() != 0 {
                 names.push("self".into());
             }
             for p in file.ast.list(file.ast.fn_sig(*fsig).params) {
@@ -236,7 +235,7 @@ fn arg_plan(u: &crate::jit::Unit, id: u32, f: &relax_backend::rir::Func) -> ArgP
     }
     let mut params = Vec::new();
     let mut words = 0usize;
-    for (k, t) in sig.params.iter().enumerate() {
+    for (k, t) in sig.params(&u.tcx.tys).iter().enumerate() {
         let t = u.tcx.tys.erase_regions(u.tcx.tys.subst(*t, gargs));
         let text = crate::typeck::ty_to_string(false, &u.prog, &u.tcx, t);
         let (n, shape) = match u.tcx.tys.kind(t) {
@@ -382,7 +381,7 @@ fn targetable(f: &crate::jit::FnEntry, inlined_too: bool) -> bool {
 /// Does slot `id`'s fn span `line` of its file? A fn instance by its item, a closure by its
 /// own expression, a twin (SPEC-V `[unverified]`, sandbox) by its base's fn: a twin is often the
 /// only slot with code (unverified callers run it), so it is the one a line probe must reach.
-pub(super) fn fn_spans_line(u: &crate::jit::Unit, id: u32, line: u32) -> bool {
+pub fn fn_spans_line(u: &crate::jit::Unit, id: u32, line: u32) -> bool {
     let mut id = id;
     for _ in 0..8 {
         if id as usize >= u.fns.len() {
@@ -394,7 +393,7 @@ pub(super) fn fn_spans_line(u: &crate::jit::Unit, id: u32, line: u32) -> bool {
             crate::jit::FnKey::Closure(file, e, _) => {
                 let Some(pf) = u.prog.files.get(*file as usize) else { return false };
                 let x = pf.ast.expr(crate::ast::ExprId(*e));
-                let (lo, hi) = (pf.line_col(x.lo).0 as u32, pf.line_col(x.hi).0 as u32);
+                let (lo, hi) = (pf.line_col(x.lo).0 as u32, pf.line_col(pf.ast.expr_hi(crate::ast::ExprId(*e))).0 as u32);
                 return lo <= line && line <= hi;
             }
             crate::jit::FnKey::Inst(..) => return matches!(super::codever::fn_lines(u, id), Some((_, lo, hi)) if lo <= line && line <= hi),
@@ -404,7 +403,7 @@ pub(super) fn fn_spans_line(u: &crate::jit::Unit, id: u32, line: u32) -> bool {
     false
 }
 
-pub(super) fn find_all(u: &crate::jit::Unit, query: &str, max: usize) -> Vec<(u32, Option<u32>, String)> {
+pub fn find_all(u: &crate::jit::Unit, query: &str, max: usize) -> Vec<(u32, Option<u32>, String)> {
     find_in(u, query, max, true)
 }
 
@@ -466,12 +465,12 @@ fn find_in(u: &crate::jit::Unit, query: &str, max: usize, inlined_too: bool) -> 
 /// distance <= 2), then by the segment before it (the type), so `ActorSystem::follower_travel`
 /// finds `ActorKit::follower_travel`; a `file:line` query lists the files of that name. Run on
 /// the owner.
-pub(super) fn closest(u: &crate::jit::Unit, query: &str) -> String {
+pub fn closest(u: &crate::jit::Unit, query: &str) -> String {
     let q = query.trim();
     if let Some((file, _)) = q.rsplit_once(':').filter(|(f, l)| !f.ends_with(':') && l.parse::<u32>().is_ok()) {
         let base = file.rsplit('/').next().unwrap_or(file);
         let mut files: Vec<String> = u.prog.file_paths.iter().filter(|p| p.ends_with(base)).map(|p| p.to_string()).collect();
-        files.sort();
+        files.sort_unstable();
         files.dedup();
         if files.iter().any(|p| p.ends_with(file)) {
             return "; the file is loaded but no fn with code spans that line (a fn not called yet has none)".into();
@@ -524,7 +523,7 @@ pub(super) fn closest(u: &crate::jit::Unit, query: &str) -> String {
             break;
         }
     }
-    best.sort_by(|a, b| (a.0, a.1, !a.3).cmp(&(b.0, b.1, !b.3)).then(a.2.len().cmp(&b.2.len())));
+    best.sort_unstable_by(|a, b| (a.0, a.1, !a.3).cmp(&(b.0, b.1, !b.3)).then(a.2.len().cmp(&b.2.len())).then_with(|| a.2.cmp(&b.2)));
     let n = best.len();
     let shown: Vec<String> = best.iter().take(6).map(|(_, _, name, live)| if *live { name.clone() } else { format!("{} (not called yet: no code)", name) }).collect();
     if shown.is_empty() {
@@ -549,7 +548,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 #[derive(PartialEq, Debug)]
-pub(super) enum Match {
+pub enum Match {
     None,
     /// a substring of the name
     Loose,
@@ -598,7 +597,7 @@ fn collapse_qself(n: &str) -> String {
 /// How a fn query names slot `name`: the whole path (`ttf_parser::Face::parse`), its last
 /// segments (`Face::parse`; `crate::Face::parse` is the same), `<Face as Trait>::method` or
 /// `Face::method` for a trait impl's method, else any substring.
-pub(super) fn name_match(name: &str, query: &str) -> Match {
+pub fn name_match(name: &str, query: &str) -> Match {
     let q = query.trim();
     let q = q.strip_prefix("crate::").or_else(|| q.strip_prefix("::")).unwrap_or(q);
     let crate_rel = query.trim().starts_with("crate::");
@@ -629,7 +628,7 @@ pub(super) fn name_match(name: &str, query: &str) -> Match {
 
 /// Whether RIR position `p` is on `line` of `file` (any loaded version of the file's path: an
 /// inlined callee of another file has its own line numbers).
-pub(super) fn on_line(u: &crate::jit::Unit, p: u64, (file, line): (u32, u32)) -> bool {
+pub fn on_line(u: &crate::jit::Unit, p: u64, (file, line): (u32, u32)) -> bool {
     matches!(super::codever::pos_line(u, p), Some((f, l)) if l == line && super::codever::same_file(u, f, file))
 }
 
@@ -928,14 +927,14 @@ fn edit_restart(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u6
 }
 
 /// `count`'s edit: entry (and with `time`, exit) calls.
-pub(super) fn edit_count(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u64, time: bool) -> bool {
+pub fn edit_count(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u64, time: bool) -> bool {
     let mut hit = false;
     edit(f, u, site, ("inspect_enter", rt_inspect_enter as *const () as u64), time.then_some(rt_inspect_exit as *const () as u64), None, false, &mut hit);
     hit
 }
 
 /// `break`'s edit: the parking call with the fn's argument words at the entry or a line.
-pub(super) fn edit_break(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, slot: u32, site: u64, line: Option<(u32, u32)>) -> bool {
+pub fn edit_break(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, slot: u32, site: u64, line: Option<(u32, u32)>) -> bool {
     if let Some(s) = self::site(site) {
         // kept state (the site outlives the compiler arena); this edit runs inside a compile
         let _ = s.args.set(crate::zone_alloc::kept_with(|| arg_plan(u, slot, f)));
@@ -951,7 +950,7 @@ pub(super) fn edit_break(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit,
 }
 
 /// `restartable`'s edit.
-pub(super) fn edit_restart_site(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u64) -> bool {
+pub fn edit_restart_site(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u64) -> bool {
     let n = edit_restart(f, u, site);
     if let Some(s) = self::site(site) {
         let _ = s.returns.set(n);
@@ -1108,32 +1107,32 @@ fn remove_rows(group: Option<u32>) -> Result<(usize, Vec<String>), String> {
 
 /// `ab per=call`: a timed count group on slot `id` (its code rebuilt with entry/exit probes at
 /// the tier of the code it replaces): (group, site ids).
-pub(crate) fn count_slot(id: u32) -> Result<(u32, Vec<u64>), String> {
+pub fn count_slot(id: u32) -> Result<(u32, Vec<u64>), String> {
     add_to(Kind::Count, Target::Slot(id), true, false).map(|(g, rows, _)| (g, rows.iter().map(|r| r.0).collect()))
 }
 
 /// (hits, inclusive ns) of count sites `sites` together.
-pub(crate) fn site_totals(sites: &[u64]) -> (u64, u64) {
+pub fn site_totals(sites: &[u64]) -> (u64, u64) {
     sites.iter().filter_map(|&si| site(si)).fold((0, 0), |a, s| (a.0 + s.hits.load(Relaxed), a.1 + s.ns.load(Relaxed)))
 }
 
 /// Removes count group `group` (the code it replaced comes back).
-pub(crate) fn remove_group(group: u32) -> Result<usize, String> {
+pub fn remove_group(group: u32) -> Result<usize, String> {
     remove_rows(Some(group)).map(|r| r.0)
 }
 
 #[cfg(test)]
-pub(crate) fn count_for_test(query: &str) -> Result<(u32, Vec<(u64, String, u32, String)>, Vec<String>), String> {
+pub fn count_for_test(query: &str) -> Result<(u32, Vec<(u64, String, u32, String)>, Vec<String>), String> {
     add(Kind::Count, query, false, false)
 }
 
 #[cfg(test)]
-pub(crate) fn site_hits_for_test(si: u64) -> u64 {
+pub fn site_hits_for_test(si: u64) -> u64 {
     site(si).map_or(0, |s| s.hits.load(Relaxed))
 }
 
 #[cfg(test)]
-pub(crate) fn remove_for_test(group: u32) -> Result<usize, String> {
+pub fn remove_for_test(group: u32) -> Result<usize, String> {
     remove_rows(Some(group)).map(|r| r.0)
 }
 
@@ -1151,7 +1150,7 @@ pub fn pause_program() -> usize {
     n
 }
 
-/// A layout-changing patch's pause (reload.rs step 6, invalid.rs `hold_old_frames`): the program
+/// A layout-changing patch's pause (reload.rs step 6, invalid.rs `report_old_frames`): the program
 /// threads are held while the patch installs and their stacks are read. True: this call paused
 /// them (`resume_program` ends it); false: they were paused already (by `pause` or a stale
 /// access), and stay so.
@@ -1174,10 +1173,10 @@ static PATCH_PAUSE: AtomicBool = AtomicBool::new(false);
 /// Such a thread runs on and is held once it has left the front end (the pause's sweep). A
 /// patch's pause holds every thread, as it reads their stacks before its install. Async-signal-
 /// safe (the Linux hold handler asks): two atomic loads. Where a pause holds threads: the Apple
-/// pause, the Linux and Android aarch64 hold handler (inspect/threads.rs); elsewhere a pause
-/// holds no thread.
-#[cfg(any(target_vendor = "apple", target_os = "linux", all(target_os = "android", target_arch = "aarch64")))]
-pub(crate) fn pause_lets_front_readers_go() -> bool {
+/// and Windows x64 pause, the Linux and Android aarch64 hold handler (inspect/threads.rs);
+/// elsewhere a pause holds no thread.
+#[cfg(any(target_vendor = "apple", all(windows, target_arch = "x86_64"), target_os = "linux", all(target_os = "android", target_arch = "aarch64")))]
+pub fn pause_lets_front_readers_go() -> bool {
     PAUSED.load(Relaxed) && !PATCH_PAUSE.load(Relaxed)
 }
 
@@ -1188,32 +1187,16 @@ pub fn paused() -> bool {
 
 /// A quit was asked for (inspect::events::quit_releases): a program paused for a report or an
 /// inspection goes on, so its quit runs to the end. A patch's pause ends with its install.
-pub(crate) fn quit_resumes() {
+pub fn quit_resumes() {
     if paused() {
         eprintln!("relax: a quit: the paused program goes on so that it can quit");
         resume_program();
     }
 }
 
-/// Thread `t` (a program thread) stays held for good, past any `resume`, until the run's end
-/// (`release_held_for_good`): it has a frame in code that never runs again (stale.rs `park_held`).
-/// A thread the pause did not hold (blocked in a system call) is held now. False: it could not be
-/// held (it ended, or this platform cannot).
-pub fn hold_for_good(t: &super::threads::Thread) -> bool {
-    pause_imp::keep(t)
-}
-
-/// A run's end, once its code is gone (domain::end_run): the threads held for good go on. Their
-/// frames in code that never runs again are as gone as every other frame of the run's code, so they
-/// leave as every thread of the run does (kicked out of a wait, ended at their next instruction of
-/// that code), and the run's memory goes with them. Returns how many went on.
-pub(crate) fn release_held_for_good() -> usize {
-    pause_imp::release_kept()
-}
-
 /// A run's end began: the program's threads go on so they can be ended, and a parked hit stops
 /// waiting.
-pub(crate) fn run_ends() {
+pub fn run_ends() {
     GO.notify_all();
     resume_program();
 }
@@ -1237,7 +1220,7 @@ pub fn stopped(t: &super::threads::Thread) -> bool {
 }
 
 /// Program threads (main and the threads the program started; not Relax's own, not inspect's).
-pub(crate) fn program_thread(t: &super::threads::Thread) -> bool {
+pub fn program_thread(t: &super::threads::Thread) -> bool {
     let main = crate::jit::MAIN_TID.load(Relaxed);
     if (t.handle != 0 && t.handle == main) || t.os_id == std::process::id() as u64 {
         return true;
@@ -1374,28 +1357,28 @@ fn host_ui_thread(t: &super::threads::Thread) -> bool {
 /// the host's own main loop, not the program's code, and held it is a window that stops drawing and
 /// taking input: macOS suspended it (AppKit's main thread) for a stale access's report, and the
 /// app's window froze with its decision nowhere on screen (11-08); Linux held it only when a sweep
-/// found it running or in a futex. A stack read (`frame_in`, `hold_old_frames`) still reads it.
+/// found it running or in a futex. A stack read (`frame_in`, `report_old_frames`) still reads it.
 fn pause_holds(t: &super::threads::Thread) -> bool {
     program_thread(t) && !host_ui_thread(t)
 }
 
-/// Whether the pause holds thread `os_id` now (held for good included): `makepad inspect threads`.
-pub(crate) fn held_now(os_id: u64) -> bool {
+/// Whether the pause holds thread `os_id` now: `makepad inspect threads`.
+pub fn held_now(os_id: u64) -> bool {
     pause_imp::holds(os_id)
 }
 
-#[cfg(target_vendor = "apple")]
+/// The pause by suspension (macOS: Mach; Windows x64: SuspendThread), in a window in which the
+/// allocator's locks are this thread's (`lock_allocator`).
+#[cfg(any(target_vendor = "apple", all(windows, target_arch = "x86_64")))]
 mod pause_imp {
     static HELD: relax_session::sync::Mutex<Vec<crate::inspect::threads::Thread>> = relax_session::sync::Mutex::new(Vec::new());
-    /// The threads held for good (`keep`): suspended until the run's end lets them go (`release_kept`).
-    static KEPT: relax_session::sync::Mutex<Vec<crate::inspect::threads::Thread>> = relax_session::sync::Mutex::new(Vec::new());
 
     /// What this module holds of a run, as a fresh process has it (`run_end`).
     pub(crate) unsafe fn reset_statics() {
         relax_session::reset_static(&HELD, relax_session::sync::Mutex::new(Vec::new()));
-        relax_session::reset_static(&KEPT, relax_session::sync::Mutex::new(Vec::new()));
         relax_session::reset_static(&DECLINED, relax_session::sync::Mutex::new(Vec::new()));
     }
+    #[cfg(target_vendor = "apple")]
     extern "C" {
         static mach_task_self_: u32;
         fn malloc_get_all_zones(task: u32, reader: *const u8, out: *mut *const usize, count: *mut u32) -> i32;
@@ -1404,7 +1387,8 @@ mod pause_imp {
     /// Every malloc zone's lock taken (zone->introspect->force_lock, as fork() does) while the
     /// threads are suspended: no thread stops holding an allocator lock, so inspect's commands
     /// (which allocate) keep working while the program is paused. Nothing may allocate between
-    /// `lock_zones` and `unlock_zones` (this thread would wait for itself).
+    /// `lock_allocator` and `unlock_allocator` (this thread would wait for itself).
+    #[cfg(target_vendor = "apple")]
     unsafe fn zones() -> &'static [usize] {
         let mut addrs: *const usize = std::ptr::null();
         let mut n = 0u32;
@@ -1415,6 +1399,7 @@ mod pause_imp {
     }
     /// malloc_zone_t: introspect is its 13th word; malloc_introspection_t: force_lock, force_unlock
     /// are its 6th and 7th
+    #[cfg(target_vendor = "apple")]
     unsafe fn zone_fn(zone: usize, k: usize) -> Option<unsafe extern "C" fn(usize)> {
         let intro = *((zone as *const usize).add(12));
         if intro == 0 {
@@ -1430,22 +1415,9 @@ mod pause_imp {
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
         held.reserve(list.len());
         let picked: Vec<bool> = list.iter().map(|t| !(crate::inspect::is_inspect_thread(t, &skip) || !want(t))).collect();
-        let _ = crate::inspect::threads::self_os_id();
         let mut rest: Vec<crate::inspect::threads::Thread> = Vec::with_capacity(list.len());
-        unsafe {
-            lock_zones();
-            // no allocation or free from here to the unlock: `held` has room, the threads move
-            // out of `list` by drain (its buffer is freed after the unlock)
-            for (k, t) in list.drain(..).enumerate() {
-                if picked[k] && crate::inspect::threads::suspend(&t) {
-                    held.push(t);
-                } else {
-                    // dropping a thread frees its name: after the unlock
-                    rest.push(t);
-                }
-            }
-            unlock_zones();
-        }
+        build_windows();
+        unsafe { hold_picked(&mut list, &picked, &mut held, &mut rest) };
         drop((list, picked, rest));
         // a thread inside the compiler's front end goes on (super::pause_lets_front_readers_go)
         if super::pause_lets_front_readers_go() {
@@ -1478,24 +1450,100 @@ mod pause_imp {
     }
     /// The threads the pause let go inside the compiler's front end (pause), until it holds them.
     static DECLINED: relax_session::sync::Mutex<Vec<crate::inspect::threads::Thread>> = relax_session::sync::Mutex::new(Vec::new());
-    /// The pthread handles of the threads with a front read now (jit::front_holders: a thread
-    /// stopped between taking its read and listing it, a few instructions, is not seen).
+    /// The pthread handles of the threads with a front read now (jit::front_holders: listed from
+    /// before a thread takes its read until after it gave it back).
     fn front_readers() -> Vec<u64> {
-        crate::jit::front_holders::snapshot().iter().map(|r| r.0).collect()
+        crate::jit::front_holders::threads()
     }
-    unsafe fn lock_zones() {
+    /// The pause's windows (the zones locked, the threads suspended): the picked threads of `list`
+    /// (all moved out) suspended into `held`, the others into `rest`. No allocation or free in
+    /// there: `held` and `rest` have room, the threads move out of `list` by drain (its buffer is
+    /// freed after the unlock, as a thread's name is when it drops).
+    unsafe fn hold_picked(list: &mut Vec<crate::inspect::threads::Thread>, picked: &[bool], held: &mut Vec<crate::inspect::threads::Thread>, rest: &mut Vec<crate::inspect::threads::Thread>) {
+        lock_allocator();
+        for (k, t) in list.drain(..).enumerate() {
+            if picked[k] && crate::inspect::threads::suspend(&t) {
+                held.push(t);
+            } else {
+                rest.push(t);
+            }
+        }
+        unlock_allocator();
+    }
+    /// `declined`'s threads suspended, whether each was into `stopped` (it has room).
+    unsafe fn hold_declined(declined: &[crate::inspect::threads::Thread], stopped: &mut Vec<bool>) {
+        lock_allocator();
+        for t in declined {
+            stopped.push(crate::inspect::threads::suspend(t));
+        }
+        unlock_allocator();
+    }
+    /// Under a JIT (this runtime run by another Relax, as its own tests are under `--live`) the
+    /// windows' code is built before an allocator lock is taken: a lazy compile in there asks that
+    /// JIT's compiler, whose allocations wait for the locks this thread holds (on Windows, those of
+    /// its other threads), and the process hangs (macOS hangs of the reload tests under the JIT,
+    /// 11-17). The JIT builds them with all
+    /// they reach through `__relax_precompile`, as Relax std's fork_exec asks before its fork
+    /// (which locks the zones too). Each pause asks: an edit of this code sends it back to its lazy
+    /// stubs, and an ask with nothing left to build is one walk. Native: no such symbol.
+    fn build_windows() {
+        let at = precompile_symbol();
+        if at != 0 {
+            let precompile = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const usize, usize, bool) -> u64>(at) };
+            let roots = [hold_picked as *const () as usize, hold_declined as *const () as usize];
+            unsafe { precompile(roots.as_ptr(), roots.len(), false) };
+        }
+    }
+    /// The JIT's `__relax_precompile` (its loader's symbol, found through dlsym); 0 natively.
+    #[cfg(target_vendor = "apple")]
+    fn precompile_symbol() -> usize {
+        extern "C" {
+            fn dlsym(handle: *mut u8, name: *const u8) -> *mut u8;
+        }
+        const RTLD_DEFAULT: *mut u8 = -2isize as *mut u8;
+        unsafe { dlsym(RTLD_DEFAULT, b"__relax_precompile\0".as_ptr()) as usize }
+    }
+    /// The JIT's `__relax_precompile` (its loader answers GetProcAddress for it, whatever the
+    /// module); 0 natively.
+    #[cfg(windows)]
+    fn precompile_symbol() -> usize {
+        use relax_session::win32::{GetModuleHandleExW, GetProcAddress};
+        // (GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: the executable's handle, nothing taken)
+        let mut exe = 0;
+        unsafe {
+            GetModuleHandleExW(2, std::ptr::null(), &mut exe);
+            GetProcAddress(exe, b"__relax_precompile\0".as_ptr()) as usize
+        }
+    }
+    #[cfg(target_vendor = "apple")]
+    unsafe fn lock_allocator() {
         for &z in zones() {
             if let Some(f) = zone_fn(z, 5) {
                 f(z);
             }
         }
     }
-    unsafe fn unlock_zones() {
+    #[cfg(target_vendor = "apple")]
+    unsafe fn unlock_allocator() {
         for &z in zones().iter().rev() {
             if let Some(f) = zone_fn(z, 6) {
                 f(z);
             }
         }
+    }
+    /// The process heap's lock taken (HeapLock) while the threads are suspended: the heap the
+    /// system allocator, the C runtime and the system's own calls allocate from, so no thread
+    /// stops holding it and inspect's commands keep working while the program is paused. (Only
+    /// that heap: a private heap made without serialization has no lock to take, HeapLock on it
+    /// is undefined, and inspect allocates from none.) A thread waiting for the lock stops there:
+    /// `threads::suspend` returns once its thread has stopped, so none takes it after the unlock.
+    #[cfg(windows)]
+    unsafe fn lock_allocator() {
+        relax_session::win32::HeapLock(relax_session::win32::GetProcessHeap());
+    }
+    #[cfg(windows)]
+    unsafe fn unlock_allocator() {
+        relax_session::win32::HeapUnlock(relax_session::win32::GetProcessHeap());
     }
     /// One sweep of the threads the pause let go: each is stopped, and held when it has left the
     /// front end (let go again when not). False: none is left to hold, or the pause ended.
@@ -1509,13 +1557,8 @@ mod pause_imp {
         }
         held.reserve(declined.len());
         let mut stopped = Vec::with_capacity(declined.len());
-        unsafe {
-            lock_zones();
-            for t in declined.iter() {
-                stopped.push(crate::inspect::threads::suspend(t));
-            }
-            unlock_zones();
-        }
+        build_windows();
+        unsafe { hold_declined(&declined, &mut stopped) };
         let readers = front_readers();
         let mut k = 0;
         for ok in stopped {
@@ -1541,33 +1584,8 @@ mod pause_imp {
         DECLINED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         n
     }
-    /// Out of the pause's set: no resume reaches it (its Mach suspension stays until the run's end,
-    /// `release_kept`); suspended now when the pause did not hold it.
-    pub fn keep(t: &crate::inspect::threads::Thread) -> bool {
-        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        let kept = match held.iter().position(|h| h.os_id == t.os_id) {
-            Some(k) => Some(held.remove(k)),
-            None => {
-                drop(held);
-                crate::inspect::threads::list().into_iter().find(|x| x.os_id == t.os_id).filter(|x| crate::inspect::threads::suspend(x))
-            }
-        };
-        let ok = kept.is_some();
-        if let Some(x) = kept {
-            crate::zone_alloc::kept_with(|| KEPT.lock().unwrap_or_else(|e| e.into_inner()).push(x));
-        }
-        ok
-    }
     pub fn holds(os_id: u64) -> bool {
-        HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().chain(KEPT.lock().unwrap_or_else(|e| e.into_inner()).iter()).any(|t| t.os_id == os_id)
-    }
-    pub fn release_kept() -> usize {
-        let kept = std::mem::take(&mut *KEPT.lock().unwrap_or_else(|e| e.into_inner()));
-        let n = kept.len();
-        for t in kept {
-            crate::inspect::threads::resume(&t);
-        }
-        n
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| t.os_id == os_id)
     }
 }
 
@@ -1621,8 +1639,14 @@ mod pause_imp {
     /// mostly sleeps between short bursts (a 5 ms sweep rarely sees it running): SAFE2's
     /// "0 threads held" under `makepad run`, the program ran on.
     fn holdable(t: &crate::inspect::threads::Thread) -> bool {
-        // x86_64: nanosleep 35, futex 202, clock_nanosleep 230
-        t.state == "running" || (t.state == "waiting" && t.syscall.is_some_and(|s| matches!(s.0, 35 | 202 | 230)))
+        // nanosleep, futex, clock_nanosleep (x86_64: 35/202/230; aarch64 asm-generic: 101/98/115)
+        #[cfg(target_arch = "x86_64")]
+        const RETRYABLE_WAITS: [i64; 3] = [35, 202, 230];
+        #[cfg(target_arch = "aarch64")]
+        const RETRYABLE_WAITS: [i64; 3] = [101, 98, 115];
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        const RETRYABLE_WAITS: [i64; 0] = [];
+        t.state == "running" || (t.state == "waiting" && t.syscall.is_some_and(|s| RETRYABLE_WAITS.contains(&s.0)))
     }
     pub fn resume() -> usize {
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
@@ -1632,26 +1656,12 @@ mod pause_imp {
         }
         n
     }
-    /// Out of the pause's set, held for good (signalled now when the pause did not hold it).
-    pub fn keep(t: &crate::inspect::threads::Thread) -> bool {
-        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(k) = held.iter().position(|h| h.0 == t.os_id) {
-            let (_, s) = held.remove(k);
-            crate::inspect::threads::keep_held(s);
-            return true;
-        }
-        drop(held);
-        crate::inspect::threads::hold_for_good(t.os_id).is_ok()
-    }
     pub fn holds(os_id: u64) -> bool {
         crate::inspect::threads::is_held(os_id)
     }
-    pub fn release_kept() -> usize {
-        crate::inspect::threads::release_held_for_good()
-    }
 }
 
-#[cfg(any(windows, target_os = "android"))]
+#[cfg(any(all(windows, not(target_arch = "x86_64")), target_os = "android"))]
 mod pause_imp {
     pub fn pause(_want: &'static (dyn Fn(&crate::inspect::threads::Thread) -> bool + Sync)) -> usize {
         0
@@ -1659,14 +1669,8 @@ mod pause_imp {
     pub fn resume() -> usize {
         0
     }
-    pub fn keep(_t: &crate::inspect::threads::Thread) -> bool {
-        false
-    }
     pub fn holds(_os_id: u64) -> bool {
         false
-    }
-    pub fn release_kept() -> usize {
-        0
     }
 
     pub(crate) unsafe fn reset_statics() {}
@@ -1679,8 +1683,6 @@ fn site_letter(k: Kind) -> &'static str {
         Kind::Restart => "R",
     }
 }
-
-// ------------------------------------------------------------------ commands
 
 /// `count <fn> [time=1]` | `break <fn>|<file>:<line>` | `probes` | `rm <group|all>` |
 /// `continue [K<n>|all]` | `pause` | `resume`
@@ -1810,7 +1812,6 @@ pub fn cmd(req: &Req, out: &mut Out) {
     }
 }
 
-
 #[cfg(test)]
 mod name_tests {
     use super::{name_match, Match};
@@ -1832,7 +1833,7 @@ mod name_tests {
     }
 }
 
-#[cfg(all(test, any(target_vendor = "apple", all(target_os = "linux", target_arch = "x86_64"))))]
+#[cfg(all(test, any(target_vendor = "apple", all(any(target_os = "linux", windows), target_arch = "x86_64"))))]
 mod pause_tests {
     use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
@@ -1840,49 +1841,136 @@ mod pause_tests {
     /// runs on while it reads, is held once it has left, and a front writer gets in while the
     /// program stays paused. (Held while it read, the main thread kept the front end for as long
     /// as a stale access stayed parked: the module fixtures' `inspect eval` failed after 30 s,
-    /// "the compiler's front end stayed busy (read by makepad at typeck_ahead)", 11-12.)
+    /// "the compiler's front end stayed busy (read by makepad at typeck_ahead)", 11-12.) The
+    /// reader stands still between the two steps of taking its read and of giving it back
+    /// (jit::FRONT_READ_BETWEEN), where it still counted as no reader while the lock was its own:
+    /// held there, it kept every front writer out (a test run under the JIT, once, 11-24). The
+    /// first pause of its process: a hang ends at the deadline (the next test's).
     #[test]
     fn a_pause_holds_no_thread_inside_the_compilers_front_end() {
-        isolated_test!(a_pause_holds_no_thread_inside_the_compilers_front_end);
-        static STEP: AtomicU32 = AtomicU32::new(0);
+        if !crate::test_child::run_alone_within(module_path!(), "a_pause_holds_no_thread_inside_the_compilers_front_end", 120) {
+            return;
+        }
+        use crate::jit::FRONT_RW;
+        // where the reader stands: 1 between taking its read's two steps, 2 holding the read, 3
+        // between giving it back's two steps, 4 out of the front end (its last stand: held there
+        // or on its way, it is seen held, not at 4)
+        static AT: AtomicU32 = AtomicU32::new(0);
+        // how far it may go: past position p once GO is p or more
+        static GO: AtomicU32 = AtomicU32::new(0);
+        fn stand(at: u32) {
+            AT.store(at, SeqCst);
+            while GO.load(SeqCst) < at {
+                std::hint::spin_loop();
+            }
+        }
+        fn between(step: u32) {
+            stand(if step == 1 { 1 } else { 3 });
+        }
+        fn reached(at: u32) {
+            while AT.load(SeqCst) != at {
+                std::thread::yield_now();
+            }
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = std::thread::Builder::new().name("pause-reader".into()).spawn(move || {
+            // a read taken and given back once first: under a JIT its code is built before the
+            // pause (a lazy compile while the pause holds the program's threads can wait for
+            // what one of them holds in the JIT running these tests, which this pause knows
+            // nothing of)
+            drop(crate::jit::front_read("pause test"));
+            crate::jit::FRONT_READ_BETWEEN.with(|h| h.set(Some(between)));
             tx.send(crate::inspect::threads::self_os_id()).unwrap();
             let read = crate::jit::front_read("pause test");
-            STEP.store(1, SeqCst);
-            while STEP.load(SeqCst) < 2 { std::hint::spin_loop(); }
+            stand(2);
             drop(read);
-            while STEP.load(SeqCst) < 3 { std::hint::spin_loop(); }
+            stand(4);
         }).unwrap();
         let os_id = rx.recv().unwrap();
-        while STEP.load(SeqCst) < 1 { std::thread::yield_now(); }
+        reached(1);
         // The pause is asked for, and its effect read, from a thread of the runtime's inspector
         // (as `inspect pause` and a stale access's report are): the pause holds every program
         // thread, this test's own among them (on Linux, held asleep, it waited out the hold's 10
-        // minutes).
+        // minutes). A reader held where it should run on cannot go on: the steps end there.
         let inspector = std::thread::Builder::new().name("run-inspect-t".into()).spawn(move || {
+            let mut seen: Vec<(&'static str, bool)> = Vec::new();
             super::pause_program();
-            // (several of the pause's sweeps, 5 ms apart)
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            let reading_held = super::held_now(os_id);
-            let writer_while_read = crate::jit::FRONT_RW.try_write().is_ok();
-            STEP.store(2, SeqCst);
-            let t0 = std::time::Instant::now();
-            while !super::held_now(os_id) && t0.elapsed().as_secs() < 5 {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+            'steps: {
+                let held = super::held_now(os_id);
+                seen.push(("a thread about to take its front read is not held by the pause", !held));
+                seen.push(("a front writer gets in before the reader has taken its lock", FRONT_RW.try_write().is_ok()));
+                if held {
+                    break 'steps;
+                }
+                GO.store(1, SeqCst);
+                reached(2);
+                let held = super::held_now(os_id);
+                seen.push(("a thread holding a front read is not held by the pause", !held));
+                seen.push(("(the reader still read: no writer got in)", FRONT_RW.try_write().is_err()));
+                if held {
+                    break 'steps;
+                }
+                GO.store(2, SeqCst);
+                reached(3);
+                let held = super::held_now(os_id);
+                seen.push(("a thread giving its front read back is not held by the pause before it has left", !held));
+                seen.push(("a front writer gets in once the reader has given its lock back", FRONT_RW.try_write().is_ok()));
+                if held {
+                    break 'steps;
+                }
+                GO.store(3, SeqCst);
+                // Once it has left, the pause's sweep (every 5 ms) holds it, wherever it is then:
+                // at 4, or on its way there (a JIT's lazy compile on that way is a wait the sweep
+                // holds it in), so this waits for the hold, not for 4.
+                let t0 = std::time::Instant::now();
+                while !super::held_now(os_id) && t0.elapsed().as_secs() < 5 {
+                    std::thread::yield_now();
+                }
+                seen.push(("the thread is held once it has left the front end", super::held_now(os_id)));
+                seen.push(("a front writer gets in while the program stays paused", FRONT_RW.try_write().is_ok()));
             }
-            let held_after = super::held_now(os_id);
-            let writer_while_paused = crate::jit::FRONT_RW.try_write().is_ok();
             super::resume_program();
-            STEP.store(3, SeqCst);
-            (reading_held, writer_while_read, held_after, writer_while_paused)
+            GO.store(4, SeqCst);
+            seen
         }).unwrap();
-        let (reading_held, writer_while_read, held_after, writer_while_paused) = inspector.join().unwrap();
+        let seen = inspector.join().unwrap();
         reader.join().unwrap();
-        assert!(!reading_held, "a thread holding a front read is not held by the pause");
-        assert!(!writer_while_read, "(the reader still read: no writer got in)");
-        assert!(held_after, "the thread is held once it has left the front end");
-        assert!(writer_while_paused, "a front writer gets in while the program stays paused");
+        for (what, ok) in &seen {
+            assert!(ok, "{what}");
+        }
+        assert_eq!(seen.len(), 8, "every step of the reader was seen: {seen:?}");
+    }
+
+    /// A patch's pause is the first a fresh process takes, a program thread running: it holds the
+    /// thread, and lets it go. Under a JIT (these tests' own runs) the code between the pause's
+    /// zone locks was then still to build, and its compile waited for an allocation that waited
+    /// for those locks: the process hung, its parent with it (macOS, 11-17). A hung child is ended
+    /// at the deadline, and the test fails.
+    #[test]
+    fn a_patch_pause_first_in_a_process_holds_its_threads_and_lets_them_go() {
+        if !crate::test_child::run_alone_within(module_path!(), "a_patch_pause_first_in_a_process_holds_its_threads_and_lets_them_go", 120) {
+            return;
+        }
+        static STEP: AtomicU32 = AtomicU32::new(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new().name("pause-worker".into()).spawn(move || {
+            tx.send(crate::inspect::threads::self_os_id()).unwrap();
+            while STEP.load(SeqCst) < 1 { std::hint::spin_loop(); }
+        }).unwrap();
+        let os_id = rx.recv().unwrap();
+        // (from a thread of the runtime, as a patch's install runs on its owner)
+        let patch = std::thread::Builder::new().name("run-patch-t".into()).spawn(move || {
+            let paused = super::pause_for_patch();
+            let held = super::held_now(os_id);
+            let resumed = super::resume_program();
+            (paused, held, resumed)
+        }).unwrap();
+        let (paused, held, resumed) = patch.join().unwrap();
+        STEP.store(1, SeqCst);
+        worker.join().unwrap();
+        assert!(paused, "the patch's pause pauses the program");
+        assert!(held, "it holds the running program thread");
+        assert!(resumed >= 1, "and lets it go ({resumed} threads)");
     }
 }
 

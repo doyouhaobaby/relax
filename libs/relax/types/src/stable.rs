@@ -305,7 +305,7 @@ fn type_into(prog: &Program, tcx: &Tcx, t: TyId, h: &mut Sip128, depth: u32) {
             }
             let mut auto_ids = Vec::new();
             for ad in tcx.tys.list(*autos) { let mut id = Sip128::new(); def_ident(prog, *ad, &mut id); auto_ids.push(id.finish128()); }
-            auto_ids.sort();
+            auto_ids.sort_unstable();
             h.u32(auto_ids.len() as u32);
             for id in auto_ids { h.u128(id); }
         }
@@ -501,6 +501,29 @@ mod tests {
             h.write(&data[cut..]);
             assert_eq!(h.finish128(), one, "cut {}", cut);
         }
+        // the Hasher's fixed-width writes (a derived Hash's) hash as their bytes would, from
+        // every tail position
+        use std::hash::Hasher;
+        for lead in 0..8usize {
+            let mut by_bytes = Sip128::new();
+            let mut fixed = Sip128::new();
+            by_bytes.write(&data[..lead]);
+            fixed.write(&data[..lead]);
+            for (k, x) in (0..40u64).map(|k| (k, k.wrapping_mul(0x9e37_79b9_7f4a_7c15))) {
+                match k % 6 {
+                    0 => { by_bytes.write(&(x as u8).to_le_bytes()); fixed.write_u8(x as u8); }
+                    1 => { by_bytes.write(&(x as u16).to_le_bytes()); fixed.write_u16(x as u16); }
+                    2 => { by_bytes.write(&(x as u32).to_le_bytes()); fixed.write_u32(x as u32); }
+                    3 => { by_bytes.write(&x.to_le_bytes()); fixed.write_u64(x); }
+                    4 => { by_bytes.write(&((x as u128) << 64 | k as u128).to_le_bytes()); fixed.write_u128((x as u128) << 64 | k as u128); }
+                    _ => { by_bytes.write(&(x as usize).to_le_bytes()); fixed.write_usize(x as usize); }
+                }
+                assert_eq!(fixed.finish128(), by_bytes.finish128(), "a fixed-width write {k} after {lead} leading bytes");
+                by_bytes.write(&x.to_le_bytes());
+                fixed.u64(x);
+                assert_eq!(fixed.finish128(), by_bytes.finish128(), "Sip128::u64 after write {k}, {lead} leading bytes");
+            }
+        }
     }
 }
 
@@ -536,7 +559,7 @@ pub fn report_fingerprints(prog: &Program, codegen_id: u128) {
             let ci = &prog.crates[c];
             if mode == "features" {
                 let mut f: Vec<&str> = ci.cfg.set.iter().map(|x| x.as_str()).collect();
-                f.sort();
+                f.sort_unstable();
                 let deps: Vec<String> = ci.deps.iter().map(|(n, d)| format!("{}={}", prog.syms.str(*n), prog.syms.str(prog.crates[*d as usize].name))).collect();
                 eprintln!("relax cache: crate {:032x} {} [{}] deps [{}]", fp, prog.syms.str(ci.name), f.join(" "), deps.join(" "));
             } else {
@@ -560,8 +583,8 @@ fn const_into(prog: &Program, tcx: &Tcx, ct: crate::consts::Const, h: &mut Sip12
             h.u8(match alias.kind { AliasConstKind::Projection { .. } => 0, AliasConstKind::InherentSelf { .. } => 1,
                 AliasConstKind::InherentImpl { .. } => 2, AliasConstKind::Free { .. } => 3, AliasConstKind::Anon { .. } => 4 });
             def_ident(prog, alias.kind.def_id(), h);
-            h.u32(alias.args.len() as u32);
-            for arg in &*alias.args {
+            h.u32(tcx.tys.list(alias.args).len() as u32);
+            for arg in tcx.tys.list(alias.args) {
                 match *arg {
                     GenericArg::Type(ty) => { h.u8(0); type_into(prog, tcx, ty, h, depth + 1); }
                     GenericArg::Const(ct) => { h.u8(1); const_into(prog, tcx, ct, h, depth + 1); }

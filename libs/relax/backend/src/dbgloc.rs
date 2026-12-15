@@ -320,67 +320,74 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
         }
         of_entry.push(k as u32);
     }
-    // a function without calls has no site: what follows only locates values at calls
-    if calls.is_empty() {
-        return finish(f, al, Table { vars, sites: Vec::new() });
+    // a function without calls has no site, and one without a leaf held in a value (variables
+    // in slots or optimised away only) locates nothing: what follows only locates values at calls
+    let tracks = |(e, d): (usize, &DbgVar)| of_entry[e] != u32::MAX && match &d.loc {
+        DbgLoc::Regs(r) => r.iter().any(|v| *v != DBG_NONE && (v.0 as usize) < nv),
+        DbgLoc::Mem(v, _) => *v != DBG_NONE && (v.0 as usize) < nv,
+        DbgLoc::Slot(..) => false,
+    };
+    if calls.is_empty() || !f.dbg.iter().enumerate().any(tracks) {
+        return finish(f, al, Built::new(vars));
     }
-    // copies between single-definition values hold the same value everywhere (O1 code is full
-    // of them: a local read through a copy into a temporary): a leaf is held by any value of its
-    // class
+    // one walk: definition counts, and the instructions copy classes and `Calc` read
     let mut ndef = vec![0u32; nv];
     for p in &f.params {
         ndef[p.0 as usize] += 1;
     }
+    let mut movs: Vec<(VReg, VReg)> = Vec::new();
+    let mut bins: Vec<(CalcOp, IntTy, VReg, VReg, i64)> = Vec::new();
     for b in &f.blocks {
         for i in &b.insts {
             for_defs(i, |d| ndef[d.0 as usize] = ndef[d.0 as usize].saturating_add(1));
+            match *i {
+                Inst::Mov(d, s) if d != s => movs.push((d, s)),
+                Inst::IBinI(op, ty, d, s, imm) => {
+                    if let Some(op) = CalcOp::of(op) {
+                        bins.push((op, ty, d, s, imm));
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    let mut rep: Vec<u32> = (0..nv as u32).collect();
+    // copies between single-definition values hold the same value everywhere (O1 code is full
+    // of them: a local read through a copy into a temporary): a leaf is held by any value of its
+    // class
+    movs.retain(|&(d, s)| ndef[d.0 as usize] == 1 && ndef[s.0 as usize] == 1 && f.vregs[d.0 as usize] == f.vregs[s.0 as usize]);
+    // (no such copy: every value is its own class, and no table of them is made)
+    let mut rep: Vec<u32> = if movs.is_empty() { Vec::new() } else { (0..nv as u32).collect() };
     fn find(rep: &mut [u32], mut v: u32) -> u32 {
+        if rep.is_empty() {
+            return v;
+        }
         while rep[v as usize] != v {
             rep[v as usize] = rep[rep[v as usize] as usize];
             v = rep[v as usize];
         }
         v
     }
-    for b in &f.blocks {
-        for i in &b.insts {
-            if let Inst::Mov(d, s) = i {
-                if d != s && ndef[d.0 as usize] == 1 && ndef[s.0 as usize] == 1 && f.vregs[d.0 as usize] == f.vregs[s.0 as usize] {
-                    let (a, c) = (find(&mut rep, d.0), find(&mut rep, s.0));
-                    if a != c {
-                        rep[a as usize] = c;
-                    }
-                }
-            }
+    let mut copied: Vec<u32> = Vec::with_capacity(2 * movs.len());
+    for &(d, s) in &movs {
+        let (a, c) = (find(&mut rep, d.0), find(&mut rep, s.0));
+        if a != c {
+            rep[a as usize] = c;
         }
+        copied.push(d.0);
+        copied.push(s.0);
     }
-    let mut named_reps: Vec<u32> = Vec::new();
-    for d in &f.dbg {
-        if let DbgLoc::Regs(r) = &d.loc {
-            for v in r {
-                if *v != DBG_NONE && (v.0 as usize) < nv {
-                    named_reps.push(find(&mut rep, v.0));
-                }
-            }
-        }
-    }
-    named_reps.sort_unstable();
-    named_reps.dedup();
-    let mut class: Vec<Vec<u32>> = vec![Vec::new(); named_reps.len()];
-    for v in 0..nv as u32 {
-        let r = find(&mut rep, v);
-        if let Ok(k) = named_reps.binary_search(&r) {
-            class[k].push(v);
-        }
-    }
+    // the classes of more than one value, as (representative, member) in order: only a copy's
+    // values can be in one
+    copied.sort_unstable();
+    copied.dedup();
+    let mut classes: Vec<(u32, u32)> = copied.iter().map(|&v| (find(&mut rep, v), v)).collect();
+    classes.sort_unstable();
     // the tracked values (Regs leaves and Mem addresses): dense numbers for the liveness sets,
     // and per number the (variable, leaf) pairs it holds
     const NONE: u32 = u32::MAX;
     let mut idx: Vec<u32> = vec![NONE; nv];
     let mut regs_of: Vec<u32> = Vec::new();
-    let mut holds: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut held_by: Vec<(u32, u32, u32)> = Vec::new();
     for (e, d) in f.dbg.iter().enumerate() {
         let var = of_entry[e];
         if var == u32::MAX {
@@ -395,45 +402,56 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
             if *v == DBG_NONE || v.0 as usize >= nv {
                 continue;
             }
-            let members: &[u32] = match &d.loc {
-                DbgLoc::Regs(_) => named_reps.binary_search(&find(&mut rep, v.0)).ok().map(|k| class[k].as_slice()).unwrap_or(std::slice::from_ref(&v.0)),
-                _ => std::slice::from_ref(&v.0),
+            let class = match &d.loc {
+                DbgLoc::Regs(_) => {
+                    let r = find(&mut rep, v.0);
+                    let at = classes.partition_point(|x| x.0 < r);
+                    &classes[at..at + classes[at..].iter().take_while(|x| x.0 == r).count()]
+                }
+                _ => &[],
             };
-            for &m in members {
+            let mut track = |m: u32| {
                 if idx[m as usize] == NONE {
                     idx[m as usize] = regs_of.len() as u32;
                     regs_of.push(m);
-                    holds.push(Vec::new());
                 }
-                let h = &mut holds[idx[m as usize] as usize];
-                if !h.contains(&(var, k as u32)) {
-                    h.push((var, k as u32));
-                }
+                held_by.push((idx[m as usize], var, k as u32));
+            };
+            if class.is_empty() {
+                track(v.0);
+            } else {
+                class.iter().for_each(|x| track(x.1));
             }
         }
     }
+    held_by.sort_unstable();
+    held_by.dedup();
     // tracked single-definition values made as op(s, imm) from a single-definition s: where
     // one is held nowhere at a call but s is, the site recomputes it from s (s tracked too,
     // holding no leaf of its own)
     let mut calc_of: Vec<Option<(u32, CalcOp, IntTy, i64)>> = vec![None; regs_of.len()];
-    for b in &f.blocks {
-        for i in &b.insts {
-            let &Inst::IBinI(op, ty, d, s, imm) = i else { continue };
-            let Some(op) = CalcOp::of(op) else { continue };
-            let Some(&n) = idx.get(d.0 as usize).filter(|n| **n != NONE && (**n as usize) < calc_of.len()) else { continue };
-            if ndef[d.0 as usize] != 1 || ndef[s.0 as usize] != 1 || f.vregs[s.0 as usize] != Cls::I {
-                continue;
-            }
-            if idx[s.0 as usize] == NONE {
-                idx[s.0 as usize] = regs_of.len() as u32;
-                regs_of.push(s.0);
-                holds.push(Vec::new());
-            }
-            calc_of[n as usize] = Some((idx[s.0 as usize], op, ty, imm));
+    for &(op, ty, d, s, imm) in &bins {
+        let Some(&n) = idx.get(d.0 as usize).filter(|n| **n != NONE && (**n as usize) < calc_of.len()) else { continue };
+        if ndef[d.0 as usize] != 1 || ndef[s.0 as usize] != 1 || f.vregs[s.0 as usize] != Cls::I {
+            continue;
         }
+        if idx[s.0 as usize] == NONE {
+            idx[s.0 as usize] = regs_of.len() as u32;
+            regs_of.push(s.0);
+        }
+        calc_of[n as usize] = Some((idx[s.0 as usize], op, ty, imm));
     }
-    let mut table = Table { vars, sites: Vec::new() };
-    if !regs_of.is_empty() && !calls.is_empty() {
+    // where each tracked value's pairs start in `held_by`
+    let mut holds_at: Vec<u32> = vec![0; regs_of.len() + 1];
+    for h in &held_by {
+        holds_at[h.0 as usize + 1] += 1;
+    }
+    for n in 0..regs_of.len() {
+        holds_at[n + 1] += holds_at[n];
+    }
+    let holds = |n: usize| &held_by[holds_at[n] as usize..holds_at[n + 1] as usize];
+    let mut table = Built::new(vars);
+    if !regs_of.is_empty() {
         // Stable sorting after reversing keeps the last return offset for a repeated position,
         // just as collecting the calls into a map did.
         let mut at = calls.to_vec();
@@ -449,10 +467,6 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
         windows.sort_unstable_by_key(|x| x.0);
         let words = (regs_of.len() + 63) / 64;
         let nb = f.blocks.len();
-        // per block: upward-exposed uses and definitions of the tracked values
-        let mut gen = vec![0u64; nb * words];
-        let mut kill = vec![0u64; nb * words];
-        let mut uses = Vec::new();
         let set = |s: &mut [u64], i: u32| s[(i / 64) as usize] |= 1 << (i % 64);
         let clr = |s: &mut [u64], i: u32| s[(i / 64) as usize] &= !(1 << (i % 64));
         // The targets use registers below 32, but Loc and Frame accept any u8. Cover the
@@ -461,58 +475,28 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
         for &r in fr.captured.iter().chain(fr.call_writes) {
             set(&mut call_hits, r as u32);
         }
-        for (b, blk) in f.blocks.iter().enumerate() {
-            let (g, k) = (&mut gen[b * words..(b + 1) * words], &mut kill[b * words..(b + 1) * words]);
-            term_uses(&blk.term, &mut uses);
-            for u in &uses {
-                if let Some(&i) = idx.get(u.0 as usize).filter(|i| **i != NONE) {
-                    set(g, i);
-                }
-            }
-            for inst in blk.insts.iter().rev() {
-                for_defs(inst, |d| {
-                    if let Some(&i) = idx.get(d.0 as usize).filter(|i| **i != NONE) {
-                        set(k, i);
-                        clr(g, i);
-                    }
-                });
-                for_uses(inst, |u| {
-                    if let Some(&i) = idx.get(u.0 as usize).filter(|i| **i != NONE) {
-                        set(g, i);
-                    }
-                });
-            }
-        }
-        let mut live_in = gen.clone();
-        let mut live_out = vec![0u64; nb * words];
-        let mut changed = true;
-        let mut tmp = vec![0u64; words];
-        while changed {
-            changed = false;
-            for b in (0..nb).rev() {
-                tmp.iter_mut().for_each(|w| *w = 0);
-                for s in f.blocks[b].term.succs() {
-                    let s = s as usize;
-                    for w in 0..words {
-                        tmp[w] |= live_in[s * words + w];
-                    }
-                }
-                live_out[b * words..(b + 1) * words].copy_from_slice(&tmp);
-                for w in 0..words {
-                    let n = gen[b * words + w] | (tmp[w] & !kill[b * words + w]);
-                    if n != live_in[b * words + w] {
-                        live_in[b * words + w] = n;
-                        changed = true;
-                    }
+        let tracked = |v: VReg| idx.get(v.0 as usize).copied().filter(|i| *i != NONE);
+        let live_out = tracked_live_out(f, words, tracked);
+        // predecessors (the values every predecessor leaves live: held on entry to a block):
+        // block b's are preds[preds_at[b]..preds_at[b + 1]]
+        let mut preds_at: Vec<u32> = vec![0; nb + 1];
+        for blk in &f.blocks {
+            for t in blk.term.succs() {
+                if (t as usize) < nb {
+                    preds_at[t as usize + 1] += 1;
                 }
             }
         }
-        // predecessors (the values every predecessor leaves live: held on entry to a block)
-        let mut preds: Vec<Vec<u32>> = vec![Vec::new(); nb];
+        for b in 0..nb {
+            preds_at[b + 1] += preds_at[b];
+        }
+        let mut preds: Vec<u32> = vec![0; preds_at[nb] as usize];
+        let mut fill: Vec<u32> = preds_at.clone();
         for (bi, blk) in f.blocks.iter().enumerate() {
             for t in blk.term.succs() {
-                if (t as usize) < nb && preds[t as usize].last() != Some(&(bi as u32)) {
-                    preds[t as usize].push(bi as u32);
+                if (t as usize) < nb {
+                    preds[fill[t as usize] as usize] = bi as u32;
+                    fill[t as usize] += 1;
                 }
             }
         }
@@ -520,12 +504,19 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
         let mut live = vec![0u64; words];
         let mut after: Vec<u64> = Vec::new();
         let mut held = vec![0u64; words];
-        let mut hit_mem: Vec<(i32, i32)> = Vec::new();
+        let mut tmp = vec![0u64; words];
+        let mut cand = vec![0u64; words];
+        // the frame displacements written, each 32 bytes long: sorted, each once
+        let mut hit_mem: Vec<i32> = Vec::new();
+        let hit = |m: &mut Vec<i32>, d: i32| {
+            if let Err(k) = m.binary_search(&d) {
+                m.insert(k, d);
+            }
+        };
+        let mut uses = Vec::new();
         let mut defs_here = Vec::new();
         let mut int_args: Vec<u32> = Vec::new();
-        let mut row: Vec<(u32, u32, Home)> = Vec::new();
         let mut calc_rows: Vec<(u32, u32, Home)> = Vec::new();
-        let mut cand: Vec<usize> = Vec::new();
         for (b, blk) in f.blocks.iter().enumerate() {
             if !blk.insts.iter().any(|i| matches!(i, Inst::Call(..))) {
                 continue;
@@ -535,7 +526,7 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
             live.copy_from_slice(&live_out[b * words..(b + 1) * words]);
             term_uses(&blk.term, &mut uses);
             for u in &uses {
-                if let Some(&i) = idx.get(u.0 as usize).filter(|i| **i != NONE) {
+                if let Some(i) = tracked(*u) {
                     set(&mut live, i);
                 }
             }
@@ -544,12 +535,12 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
                     after.extend_from_slice(&live);
                 }
                 for_defs(inst, |d| {
-                    if let Some(&i) = idx.get(d.0 as usize).filter(|i| **i != NONE) {
+                    if let Some(i) = tracked(d) {
                         clr(&mut live, i);
                     }
                 });
                 for_uses(inst, |u| {
-                    if let Some(&i) = idx.get(u.0 as usize).filter(|i| **i != NONE) {
+                    if let Some(i) = tracked(u) {
                         set(&mut live, i);
                     }
                 });
@@ -557,16 +548,17 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
             // held on entry: live at the end of every predecessor (dead here, but nothing has
             // overwritten its home yet -- checked below)
             held.fill(0);
-            if b != 0 && !preds[b].is_empty() {
+            let into = &preds[preds_at[b] as usize..preds_at[b + 1] as usize];
+            if b != 0 && !into.is_empty() {
                 held.iter_mut().for_each(|w| *w = !0);
-                for &pb in &preds[b] {
+                for &pb in into {
                     tmp.copy_from_slice(&live_out[pb as usize * words..(pb as usize + 1) * words]);
                     // reached by unwinding out of an invoked call: its results were never written
                     let pblk = &f.blocks[pb as usize];
                     if matches!(pblk.term, Term::Invoke(_, u) if u as usize == b) {
                         if let Some(last) = pblk.insts.last() {
                             for_defs(last, |d| {
-                                if let Some(&i) = idx.get(d.0 as usize).filter(|i| **i != NONE) {
+                                if let Some(i) = tracked(d) {
                                     clr(&mut tmp, i);
                                 }
                             });
@@ -602,7 +594,7 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
                     let saves = al.saves.get(&pos);
                     // a call's saves are stored before it runs
                     for &(_, off) in saves.map(|x| x.as_slice()).unwrap_or(&[]) {
-                        hit_mem.push(((fr.spill_fp)(off), 32));
+                        hit(&mut hit_mem, (fr.spill_fp)(off));
                     }
                     if let Ok(k) = at.binary_search_by_key(&pos, |x| x.0) {
                         let ret = at[k].1;
@@ -626,27 +618,19 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
                                 _ => None,
                             }
                         };
-                        row.clear();
                         // the candidates: live after the call, held on entry, or its operands
-                        cand.clear();
                         for w in 0..words {
-                            let mut m = held[w] | live_after.get(w).copied().unwrap_or(0);
-                            while m != 0 {
-                                cand.push(w * 64 + m.trailing_zeros() as usize);
-                                m &= m - 1;
-                            }
+                            cand[w] = held[w] | live_after[w];
                         }
                         for a in args.iter().chain(match callee { Callee::Indirect(x) => std::slice::from_ref(x), _ => &[] }) {
-                            if let Some(&i) = idx.get(a.0 as usize).filter(|i| **i != NONE) {
-                                cand.push(i as usize);
+                            if let Some(i) = tracked(*a) {
+                                set(&mut cand, i);
                             }
                         }
-                        cand.sort_unstable();
-                        cand.dedup();
                         // where tracked value n is while the call runs
                         let locate = |n: usize| -> Option<Home> {
                             let v = regs_of[n];
-                            let across = !live_after.is_empty() && has(live_after, n) && !defs_here.contains(&v);
+                            let across = has(live_after, n) && !defs_here.contains(&v);
                             let used = args.contains(&VReg(v)) || matches!(callee, Callee::Indirect(x) if x.0 == v);
                             let held_here = !across && !used && has(&held, n);
                             let h = if across || used {
@@ -657,7 +641,10 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
                                 held_home(f, al, fr, &skipped, v).filter(|h| match *h {
                                     Home::Reg(r) => !has(&hit_regs, r as usize),
                                     Home::Flt(x) => !has(&hit_flt, x as usize),
-                                    Home::Fp(d) => !hit_mem.iter().any(|&(m, n)| m < d + 32 && d < m + n),
+                                    Home::Fp(d) => {
+                                        let first = hit_mem.partition_point(|&m| m <= d - 32);
+                                        !hit_mem.get(first).is_some_and(|&m| m < d + 32)
+                                    }
                                     _ => true,
                                 })
                             } else {
@@ -668,36 +655,44 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
                                 if across || used || held_here { call_reg(v, still) } else { None }
                             })
                         };
+                        let first_row = table.rows.len();
                         calc_rows.clear();
-                        for &n in &cand {
-                            if let Some(h) = locate(n) {
-                                for &(var, leaf) in &holds[n] {
-                                    row.push((var, leaf, h));
+                        for w in 0..words {
+                            let mut m = cand[w];
+                            while m != 0 {
+                                let n = w * 64 + m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                if let Some(h) = locate(n) {
+                                    table.rows.extend(holds(n).iter().map(|&(_, var, leaf)| (var, leaf, h)));
+                                    continue;
                                 }
-                                continue;
-                            }
-                            // held nowhere: recomputed from its operand where that is located
-                            let Some(&Some((s, op, ty, imm))) = calc_of.get(n) else { continue };
-                            let calc = |base| Calc { op, bits: ty.bits, signed: ty.signed, imm, base };
-                            let h = match locate(s as usize) {
-                                Some(Home::Reg(r)) => Home::Calc(calc(Base::Reg(r))),
-                                Some(Home::Fp(d)) => Home::Calc(calc(Base::Fp(d))),
-                                Some(Home::CallReg(r)) => Home::Calc(calc(Base::CallReg(r))),
-                                Some(Home::Const(k)) => Home::Const(op.eval(ty.bits, ty.signed, imm, k as u64) as i64),
-                                Some(Home::Flt(_) | Home::Calc(_)) | None => continue,
-                            };
-                            for &(var, leaf) in &holds[n] {
-                                calc_rows.push((var, leaf, h));
+                                // held nowhere: recomputed from its operand where that is located
+                                let Some(&Some((s, op, ty, imm))) = calc_of.get(n) else { continue };
+                                let calc = |base| Calc { op, bits: ty.bits, signed: ty.signed, imm, base };
+                                let h = match locate(s as usize) {
+                                    Some(Home::Reg(r)) => Home::Calc(calc(Base::Reg(r))),
+                                    Some(Home::Fp(d)) => Home::Calc(calc(Base::Fp(d))),
+                                    Some(Home::CallReg(r)) => Home::Calc(calc(Base::CallReg(r))),
+                                    Some(Home::Const(k)) => Home::Const(op.eval(ty.bits, ty.signed, imm, k as u64) as i64),
+                                    Some(Home::Flt(_) | Home::Calc(_)) | None => continue,
+                                };
+                                calc_rows.extend(holds(n).iter().map(|&(_, var, leaf)| (var, leaf, h)));
                             }
                         }
                         // one home per leaf (values of one copy class hold the same value; a
                         // value held somewhere before one recomputed)
-                        row.extend_from_slice(&calc_rows);
-                        row.sort_by_key(|r| (r.0, r.1));
-                        row.dedup_by_key(|r| (r.0, r.1));
-                        // Reuse the row's capacity across calls; each site owns only its
-                        // finished leaves, with the same stable choice of home for each leaf.
-                        table.sites.push((ret, row.clone()));
+                        table.rows.extend_from_slice(&calc_rows);
+                        table.rows[first_row..].sort_by_key(|r| (r.0, r.1));
+                        let mut kept = first_row;
+                        for k in first_row..table.rows.len() {
+                            let r = table.rows[k];
+                            if kept == first_row || (table.rows[kept - 1].0, table.rows[kept - 1].1) != (r.0, r.1) {
+                                table.rows[kept] = r;
+                                kept += 1;
+                            }
+                        }
+                        table.rows.truncate(kept);
+                        table.sites.push((ret, first_row as u32, kept as u32));
                     }
                     // a call clobbers the caller-saved registers
                     for w in 0..hit_regs.len() {
@@ -707,13 +702,13 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
                 // what this instruction writes: its results' homes; a value defined is no longer
                 // the one held on entry
                 for_defs(inst, |d| {
-                    if let Some(&i) = idx.get(d.0 as usize).filter(|i| **i != NONE) {
+                    if let Some(i) = tracked(d) {
                         clr(&mut held, i);
                     }
                     match al.loc.get(d.0 as usize) {
                         Some(Loc::Reg(r)) => set(&mut hit_regs, *r as u32),
                         Some(Loc::Flt(x)) => set(&mut hit_flt, *x as u32),
-                        Some(Loc::Stack(o)) => hit_mem.push(((fr.spill_fp)(*o), 32)),
+                        Some(Loc::Stack(o)) => hit(&mut hit_mem, (fr.spill_fp)(*o)),
                         _ => {}
                     }
                 });
@@ -724,44 +719,138 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
     finish(f, al, table)
 }
 
+/// Per block (`words` words each), the tracked values live at its end: backward liveness,
+/// swept in postorder (a block after its successors, so a function without loops is done in
+/// one sweep and a loop nest in about its depth + 2).
+fn tracked_live_out(f: &Func, words: usize, tracked: impl Fn(VReg) -> Option<u32>) -> Vec<u64> {
+    let nb = f.blocks.len();
+    let mut live_out = vec![0u64; nb * words];
+    // (one block without a successor: nothing is live at its end)
+    if nb == 1 && f.blocks[0].term.succs().next().is_none() {
+        return live_out;
+    }
+    // per block: upward-exposed uses and definitions of the tracked values
+    let mut gen = vec![0u64; nb * words];
+    let mut kill = vec![0u64; nb * words];
+    let mut uses = Vec::new();
+    for (b, blk) in f.blocks.iter().enumerate() {
+        let (g, k) = (&mut gen[b * words..(b + 1) * words], &mut kill[b * words..(b + 1) * words]);
+        term_uses(&blk.term, &mut uses);
+        for u in &uses {
+            if let Some(i) = tracked(*u) {
+                g[(i / 64) as usize] |= 1 << (i % 64);
+            }
+        }
+        for inst in blk.insts.iter().rev() {
+            for_defs(inst, |d| {
+                if let Some(i) = tracked(d) {
+                    k[(i / 64) as usize] |= 1 << (i % 64);
+                    g[(i / 64) as usize] &= !(1 << (i % 64));
+                }
+            });
+            for_uses(inst, |u| {
+                if let Some(i) = tracked(u) {
+                    g[(i / 64) as usize] |= 1 << (i % 64);
+                }
+            });
+        }
+    }
+    // nothing is read in a block before it is defined there: nothing is live between blocks
+    if gen.iter().all(|w| *w == 0) {
+        return live_out;
+    }
+    let order = crate::frame::block_rpo(f);
+    let mut live_in = gen.clone();
+    let mut done = vec![false; nb];
+    // a successor not yet swept when its predecessor is: a loop, so sweep until nothing changes
+    let mut again = false;
+    let mut first = true;
+    loop {
+        let mut changed = false;
+        for &b in order.iter().rev() {
+            let b = b as usize;
+            let at = b * words;
+            for w in 0..words {
+                live_out[at + w] = 0;
+            }
+            for s in f.blocks[b].term.succs() {
+                let s = s as usize;
+                again |= first && !done[s];
+                for w in 0..words {
+                    live_out[at + w] |= live_in[s * words + w];
+                }
+            }
+            done[b] = true;
+            for w in 0..words {
+                let n = gen[at + w] | (live_out[at + w] & !kill[at + w]);
+                if n != live_in[at + w] {
+                    live_in[at + w] = n;
+                    changed = true;
+                }
+            }
+        }
+        first = false;
+        if !changed || !again {
+            return live_out;
+        }
+    }
+}
+
+/// A table as `build` collects it: every site's leaves in one list, a site (return offset,
+/// first leaf, end).
+struct Built {
+    vars: Vec<Var>,
+    rows: Vec<(u32, u32, Home)>,
+    sites: Vec<(u32, u32, u32)>,
+}
+
+impl Built {
+    fn new(vars: Vec<Var>) -> Built {
+        Built { vars, rows: Vec::new(), sites: Vec::new() }
+    }
+}
+
 /// The table as encoded: only what a stop can show.
-fn finish(f: &Func, al: &Alloc, mut table: Table) -> Vec<u8> {
+fn finish(f: &Func, al: &Alloc, mut table: Built) -> Vec<u8> {
     // only what a stop can show: variables located somewhere (a site, a constant, a frame
     // slot) and the sites that locate something; a variable left out reads as optimised out
     let mut used = vec![false; table.vars.len()];
-    for (_, row) in &table.sites {
-        for r in row {
-            used[r.0 as usize] = true;
-        }
+    for r in &table.rows {
+        used[r.0 as usize] = true;
     }
     for (k, v) in table.vars.iter().enumerate() {
         used[k] |= !v.consts.is_empty() || matches!(v.kind, VarKind::Frame(_) | VarKind::Shared);
     }
     let mut renum = vec![u32::MAX; table.vars.len()];
-    let mut kept = Vec::new();
-    for (k, v) in table.vars.drain(..).enumerate() {
-        if used[k] {
-            renum[k] = kept.len() as u32;
-            kept.push(v);
+    let mut kept = 0u32;
+    for (k, u) in used.iter().enumerate() {
+        if *u {
+            renum[k] = kept;
+            kept += 1;
         }
     }
-    table.vars = kept;
-    table.sites.retain(|s| !s.1.is_empty());
-    for (_, row) in table.sites.iter_mut() {
-        for r in row.iter_mut() {
-            r.0 = renum[r.0 as usize];
-        }
+    let mut k = 0;
+    table.vars.retain(|_| {
+        k += 1;
+        used[k - 1]
+    });
+    table.sites.retain(|s| s.1 != s.2);
+    for r in table.rows.iter_mut() {
+        r.0 = renum[r.0 as usize];
     }
     if table.vars.is_empty() {
         return Vec::new();
     }
+    let rows = &table.rows;
+    let sites = table.sites.iter().map(|&(ret, a, z)| (ret, &rows[a as usize..z as usize]));
     static TRACE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     if let Some(w) = TRACE.get_or_init(|| std::env::var("RELAX_VARS_TRACE").ok()) {
         if f.name.contains(w.as_str()) {
-            eprintln!("=== vars {}\ndbg {:?}\nloc {:?}\ntable {:?}\n{}", f.name, f.dbg, f.dbg.iter().flat_map(|d| match &d.loc { DbgLoc::Regs(r) => r.clone(), _ => Vec::new() }).filter(|v| *v != DBG_NONE).map(|v| (v.0, al.loc[v.0 as usize], al.remat[v.0 as usize])).collect::<Vec<_>>(), table, f.dump());
+            let shown = Table { vars: table.vars.clone(), sites: sites.clone().map(|(ret, row)| (ret, row.to_vec())).collect() };
+            eprintln!("=== vars {}\ndbg {:?}\nloc {:?}\ntable {:?}\n{}", f.name, f.dbg, f.dbg.iter().flat_map(|d| match &d.loc { DbgLoc::Regs(r) => r.clone(), _ => Vec::new() }).filter(|v| *v != DBG_NONE).map(|v| (v.0, al.loc[v.0 as usize], al.remat[v.0 as usize])).collect::<Vec<_>>(), shown, f.dump());
         }
     }
-    encode(&table)
+    encode_sites(&table.vars, table.sites.len(), sites)
 }
 
 /// Where tracked value `v` is while a call (whose saves are `saves`) runs: `across` it lives
@@ -859,9 +948,14 @@ fn put_home(b: &mut Vec<u8>, h: Home) {
 /// that locates something its return offset (delta) and its located leaves (0: the same as the
 /// previous site's), each (variable << 2 | leaf, leaf 3 = the leaf follows) and its home.
 pub fn encode(t: &Table) -> Vec<u8> {
+    encode_sites(&t.vars, t.sites.len(), t.sites.iter().map(|(ret, row)| (*ret, row.as_slice())))
+}
+
+/// `encode` of variables and `n` sites, each (return offset, located leaves).
+fn encode_sites<'a>(vars: &[Var], n: usize, sites: impl Iterator<Item = (u32, &'a [(u32, u32, Home)])>) -> Vec<u8> {
     let mut b = Vec::new();
-    put(&mut b, t.vars.len() as u64);
-    for v in &t.vars {
+    put(&mut b, vars.len() as u64);
+    for v in vars {
         put(&mut b, v.ctx as u64);
         put(&mut b, v.local as u64);
         match v.kind {
@@ -886,12 +980,12 @@ pub fn encode(t: &Table) -> Vec<u8> {
             }
         }
     }
-    put(&mut b, t.sites.len() as u64);
+    put(&mut b, n as u64);
     let mut prev_ret = 0u32;
-    let mut prev: Option<&Vec<(u32, u32, Home)>> = None;
-    for (ret, row) in &t.sites {
-        put(&mut b, (*ret - prev_ret) as u64);
-        prev_ret = *ret;
+    let mut prev: Option<&[(u32, u32, Home)]> = None;
+    for (ret, row) in sites {
+        put(&mut b, (ret - prev_ret) as u64);
+        prev_ret = ret;
         if prev == Some(row) {
             put(&mut b, 0);
             continue;

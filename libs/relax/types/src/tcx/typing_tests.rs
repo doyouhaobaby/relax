@@ -36,13 +36,38 @@ fn inference_diagnostics_do_not_mask_body_error() {
     assert!(body.errors.iter().any(|e| e.contains("E0283")), "{:?}", body.errors);
 }
 
+#[test]
+fn a_failing_operator_trait_hides_its_projection() {
+    // rustc report_fulfillment_errors (covered_by_trait_error): `u8: Neg` fails, and the
+    // `<u8 as Neg>::Output` projection resting on it is no second error (E0271)
+    // (typeck finds the operator traits at `core::ops`: the program is that crate; two impls
+    // leave the literal's type open until the return type makes it `u8`, as core's many do)
+    let (prog, tcx) = program_as("core", br#"#![no_std]
+        pub mod ops {
+            pub trait Neg { type Output; fn neg(self) -> Self::Output; }
+            impl Neg for i32 { type Output = i32; fn neg(self) -> i32 { self } }
+            impl Neg for i64 { type Output = i64; fn neg(self) -> i64 { self } }
+        }
+        fn inferred() -> u8 { let x = -1; x }
+    "#);
+    let state = EvalState::new();
+    let cx = EvalCx::new(&prog, &tcx, TypingEnv::fully_monomorphized(&prog), &state);
+    let body = crate::typeck::instantiate_body(&cx, &prog, &tcx, named(&prog, "inferred"), &[]);
+    assert!(body.errors.iter().any(|e| e.contains("E0277") && e.contains("Neg")), "{:?}", body.errors);
+    assert!(!body.errors.iter().any(|e| e.contains("E0271")), "{:?}", body.errors);
+}
+
 fn program(source: &[u8]) -> (Program, Tcx) {
+    program_as("typing", source)
+}
+
+fn program_as(crate_name: &str, source: &[u8]) -> (Program, Tcx) {
     let dir = std::env::temp_dir().join(format!("relax-typing-env-{}-{}", std::process::id(), crate::unique_test_suffix()));
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("lib.rs");
     std::fs::write(&path, source).unwrap();
     let mut prog = Program::new(&std::sync::Arc::new(crate::Session::default()));
-    prog.load_crate("typing", path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&prog.session, &[]), Vec::new()).unwrap();
+    prog.load_crate(crate_name, path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&prog.session, &[]), Vec::new()).unwrap();
     let mut tcx = Tcx::new();
     tcx.collect(&prog);
 
@@ -69,7 +94,7 @@ fn projection_fields_do_not_cross_environments() {
     let tr = named(&prog, "Tr");
     // the environment proves the projection's trait goal, as an elaborated one does
     let env = |self_ty: TyId, alias: TyId, value: TyId| ParamEnv { clauses: vec![
-        crate::next_solver::collect::trait_predicate(tr, vec![GenericArg::Type(self_ty)]),
+        crate::next_solver::collect::trait_predicate(&tcx.tys, tr, &[GenericArg::Type(self_ty)]),
         Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::Ty(alias), term: Term::Ty(value) }))),
     ].into() };
     let a = env(param, projection, tcx.tys.bool_);
@@ -106,7 +131,7 @@ fn selection_cycles_leave_other_roots_usable() {
     let b = TypingEnv { limit: Default::default(), param_env: Default::default(), mode: TypingMode::Typeck { defining_opaque_types_and_generators: Default::default() } };
     // a cycle through an ordinary impl is ambiguous (rustc_next_trait_solver
     // solve/search_graph.rs:45-60 initial_provisional_result) and stays local to its root
-    let goal = |td: DefId, ty: TyId| TraitRef { def_id: td, args: vec![GenericArg::Type(ty)] };
+    let goal = |td: DefId, ty: TyId| TraitRef { def_id: td, args: tcx.tys.mk_list(&[GenericArg::Type(ty)]) };
     assert_eq!(tcx.type_implements_trait(&prog, a, goal(tr, tcx.tys.bool_)), EvaluationResult::EvaluatedToAmbig);
     assert_eq!(tcx.type_implements_trait(&prog, b, goal(good, s)), EvaluationResult::EvaluatedToOk);
     assert_eq!(tcx.type_implements_trait(&prog, b, goal(tr, tcx.tys.bool_)), EvaluationResult::EvaluatedToAmbig);
@@ -122,7 +147,7 @@ fn empty_analysis_and_nested_body_inputs_are_explicit() {
     let mono = EvalCx::new(&prog, &tcx, TypingEnv::fully_monomorphized(&prog), &mono_state);
     let analysis_state = crate::tcx::EvalState::new();
     let analysis = EvalCx::new(&prog, &tcx, TypingEnv { limit: Default::default(), param_env: Default::default(), mode: TypingMode::Typeck { defining_opaque_types_and_generators: Default::default() } }, &analysis_state);
-    let goal = TraitRef { def_id: tr, args: vec![GenericArg::Type(tcx.tys.bool_), GenericArg::Type(param)] };
+    let goal = TraitRef { def_id: tr, args: tcx.tys.mk_list(&[GenericArg::Type(tcx.tys.bool_), GenericArg::Type(param)]) };
     assert_eq!(tcx.type_implements_trait(&prog, mono.typing_env, goal.clone()), EvaluationResult::EvaluatedToErr);
     assert_eq!(tcx.type_implements_trait(&prog, analysis.typing_env, goal.clone()), EvaluationResult::EvaluatedToErr);
     let body = crate::typeck::instantiate_body(&analysis, &prog, &tcx, named(&prog, "inner"), &[]);
@@ -135,7 +160,7 @@ fn environments_are_interned_across_threads_and_growth() {
     let tcx = Tcx::new();
     assert_eq!(tcx.intern_param_env(ParamEnv::default()), ParamEnvId::EMPTY);
     assert_eq!(TypingEnv::fully_monomorphized(&Program::new(&std::sync::Arc::new(crate::Session::default()))).param_env, ParamEnvId::EMPTY);
-    let clause = |def: u32, ty: TyId| crate::next_solver::collect::trait_predicate(DefId(def), vec![GenericArg::Type(ty)]);
+    let clause = |def: u32, ty: TyId| crate::next_solver::collect::trait_predicate(&tcx.tys, DefId(def), &[GenericArg::Type(ty)]);
     let list = |v: Vec<Predicate>| ParamEnv { clauses: v.into() };
     let env = list(vec![clause(1, tcx.tys.bool_), clause(1, tcx.tys.char_), clause(1, tcx.tys.u32_)]);
     let id = tcx.intern_param_env(env.clone());
@@ -253,7 +278,7 @@ fn round7_named_array_length_requires_ctfe_provider() {
     let AliasConstKind::Anon { def_id } = alias.kind else { panic!() };
     assert_eq!(prog.def(def_id).kind, DefKind::AnonConst);
     assert!(alias.args.is_empty());
-    let result = tcx.const_eval_resolve(&prog, TypingEnv::fully_monomorphized(&prog), def_id, &alias.args);
+    let result = tcx.const_eval_resolve(&prog, TypingEnv::fully_monomorphized(&prog), def_id, tcx.tys.list(alias.args));
     assert_eq!(result.map(|v| v.try_to_leaf().unwrap().to_bits(8)), Ok(40));
 }
 
@@ -440,4 +465,136 @@ fn opaque_auto_trait_cycle_is_one_error_whichever_body_is_checked_first() {
         assert_eq!(errors.len(), 1, "{order:?}: {errors:?}");
         assert!(errors[0].contains("E0391: cycle detected when computing type of opaque `typing::cycle1::{opaque#0}`"), "{order:?}: {errors:?}");
     }
+}
+
+/// A session drain (a running program printing new errors: the compiler's Unit::flush_query_errors)
+/// that takes a check's error before the check takes it never leaves that check clean: a clean
+/// body would be run although rustc rejects it, and what other bodies see of it would change.
+#[test]
+fn a_session_drain_never_leaves_a_check_clean() {
+    use crate::next_solver::fulfill::ObligationCause;
+    let source = br#"#![no_std]
+        #![feature(auto_traits, negative_impls)]
+        auto trait Auto {}
+        struct No; impl !Auto for No {}
+        trait Tr {} impl Tr for No {}
+        fn need<T: Auto>(_: T) {}
+        fn cycle1() -> impl Tr { need(cycle2()); No }
+        fn cycle2() -> impl Tr { need(cycle1()); No }
+        fn clean() -> u8 { 1 }
+    "#;
+    thread_local! { static SHOWN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    fn drain(dcx: &crate::infer::diagnostics::DiagCtxt) {
+        let (errors, _) = dcx.drain_reported();
+        SHOWN.with(|s| s.borrow_mut().extend(errors.into_iter().map(|e| e.message)));
+    }
+    let checks = |hook: Option<fn(&crate::infer::diagnostics::DiagCtxt)>| {
+        let (prog, tcx) = program(source);
+        crate::infer::diagnostics::BEFORE_TAKE.with(|h| h.set(hook));
+        let errors = ["cycle1", "cycle2"].map(|n| tcx.typeck(&prog, named(&prog, n)).errors.to_vec());
+        let count = tcx.dcx.err_count();
+        if hook.is_some() {
+            let clean = named(&prog, "clean");
+            tcx.dcx.report(ObligationCause { body_id: clean, span: 0 }, "outside any check".into());
+            tcx.dcx.drain_reported();
+            let body = tcx.typeck(&prog, clean);
+            assert!(body.errors.is_empty(), "a stale claimable row never reaches a later check: {:?}", body.errors);
+        }
+        crate::infer::diagnostics::BEFORE_TAKE.with(|h| h.set(None));
+        (errors, count)
+    };
+    let primary = |errors: &[Vec<String>]| errors.iter().flatten()
+        .filter(|e| e.contains("E0391") && !e.contains("type checking failed due to previous errors")).count();
+    let (alone, alone_count) = checks(None);
+    assert_eq!((alone[0].len() + alone[1].len(), primary(&alone)), (1, 1), "without a drain the cycle is one E0391: {alone:?}");
+    // (the check that met the cycle: the one that takes the E0391 without a drain)
+    let met = if alone[0].is_empty() { 1 } else { 0 };
+    let (drained, drained_count) = checks(Some(drain));
+    let shown = SHOWN.with(|s| s.take());
+    assert!(!drained[met].is_empty(), "the drain took the E0391 ({shown:?}): the check that met the cycle must not come out clean: {drained:?}");
+    let [cycle1, cycle2] = drained;
+    assert!(!cycle1.iter().chain(&cycle2).any(|e| e.contains("E0277")),
+        "cycle2's hidden type must stay the error type (a clean cycle2 makes it concrete: cycle1 then fails `impl Tr: Auto`): {cycle1:?} {cycle2:?}");
+    assert_eq!(primary(&[cycle1.clone(), cycle2.clone()]) + shown.iter().filter(|m| m.contains("E0391")).count(), 1,
+        "the E0391 is delivered once, by the drain or by a check: {cycle1:?} {cycle2:?} {shown:?}");
+    assert_eq!(drained_count, alone_count, "the drain adds no rows");
+}
+
+/// What a session drain does between a check's report and its take, as a running program printing
+/// new errors does (the compiler's Unit::flush_query_errors).
+fn drain_session(dcx: &crate::infer::diagnostics::DiagCtxt) { dcx.drain_reported(); }
+
+/// Each taker of a check's errors, when the session's drain took the check's only error before it did,
+/// must come out not clean: a clean signature or constant would be run although rustc
+/// rejects it.
+#[test]
+fn a_drained_signature_error_never_leaves_the_signature_clean() {
+    let (prog, tcx) = program(b"#![no_std]\nfn f(x: &'a u8) {}");
+    crate::infer::diagnostics::BEFORE_TAKE.with(|h| h.set(Some(drain_session)));
+    let errors = tcx.signature_errors(&prog, named(&prog, "f")).to_vec();
+    crate::infer::diagnostics::BEFORE_TAKE.with(|h| h.set(None));
+    assert!(!errors.is_empty(), "a drained E0261 must not leave the signature clean");
+    assert!(errors.iter().any(|e| e.contains("type checking failed due to previous errors: first error:") && e.contains("(already shown by the session)")), "{errors:?}");
+}
+
+#[test]
+fn a_drained_const_type_error_never_leaves_the_constant_clean() {
+    let (prog, tcx) = program(b"#![no_std]\nconst C: &'a u8 = &1;");
+    crate::infer::diagnostics::BEFORE_TAKE.with(|h| h.set(Some(drain_session)));
+    let errors = tcx.check_def_signature(&prog, named(&prog, "C"));
+    crate::infer::diagnostics::BEFORE_TAKE.with(|h| h.set(None));
+    assert!(!errors.is_empty(), "a drained E0261 must not leave the constant's declaration clean");
+    assert!(errors.iter().any(|e| e.contains("type checking failed due to previous errors: first error:") && e.contains("(already shown by the session)")), "{errors:?}");
+}
+
+/// SYNTHETIC: no program is known whose only error reaches the session log inside the normalization
+/// window. The hook reports an error there and drains it, as a session drain would have.
+#[test]
+fn a_drained_error_never_leaves_the_instantiated_body_clean() {
+    use crate::next_solver::fulfill::ObligationCause;
+    thread_local! { static TAKES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+    fn report_and_drain(dcx: &crate::infer::diagnostics::DiagCtxt) {
+        if TAKES.with(|t| { t.set(t.get() + 1); t.get() }) == 1 {
+            dcx.report(ObligationCause { body_id: crate::program::NO_DEF, span: 0 }, "injected into the normalization window".into());
+        }
+        dcx.drain_reported();
+    }
+    let (prog, tcx) = program(b"#![no_std]\nfn generic<T>(x: T) -> T { x }");
+    let def = named(&prog, "generic");
+    // checked first, so the instantiation's only take is its own
+    let body = tcx.typeck(&prog, def);
+    assert!(body.errors.is_empty(), "{:?}", body.errors);
+    let state = EvalState::new();
+    let cx = EvalCx::new(&prog, &tcx, TypingEnv::fully_monomorphized(&prog), &state);
+    crate::infer::diagnostics::BEFORE_TAKE.with(|h| h.set(Some(report_and_drain)));
+    let instantiated = crate::typeck::try_instantiate_body(&cx, &prog, &tcx, def, &[tcx.tys.u8_]);
+    crate::infer::diagnostics::BEFORE_TAKE.with(|h| h.set(None));
+    assert_eq!(TAKES.with(|t| t.get()), 1, "the instantiation's own take is the only one in the window");
+    let instantiated = instantiated.unwrap();
+    assert!(!instantiated.errors.is_empty(), "a drained error must not leave the instantiated body clean");
+}
+
+/// SYNTHETIC: no program is known whose only error reaches the session log inside the borrow
+/// check's window. The hook reports an error there and drains it, as a session drain would have.
+#[test]
+fn a_drained_error_never_leaves_the_borrow_check_clean() {
+    use crate::next_solver::fulfill::ObligationCause;
+    thread_local! { static TAKES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+    fn report_and_drain(dcx: &crate::infer::diagnostics::DiagCtxt) {
+        if TAKES.with(|t| { t.set(t.get() + 1); t.get() }) == 1 {
+            dcx.report(ObligationCause { body_id: crate::program::NO_DEF, span: 0 }, "injected into the borrow check's window".into());
+        }
+        dcx.drain_reported();
+    }
+    let (prog, tcx) = program(b"#![no_std]\nfn plain(x: u8) -> u8 { x }");
+    // checked first, so the borrow check's only take is its own
+    let body = tcx.typeck(&prog, named(&prog, "plain"));
+    assert!(body.errors.is_empty(), "{:?}", body.errors);
+    let state = EvalState::new();
+    let cx = EvalCx::new(&prog, &tcx, TypingEnv::fully_monomorphized(&prog), &state);
+    crate::infer::diagnostics::BEFORE_TAKE.with(|h| h.set(Some(report_and_drain)));
+    let verdict = crate::borrowck::check_body(&cx, &prog, &tcx, &body);
+    crate::infer::diagnostics::BEFORE_TAKE.with(|h| h.set(None));
+    assert_eq!(TAKES.with(|t| t.get()), 1, "the borrow check's own take is the only one in the window");
+    assert!(!verdict.errors.is_empty(), "a drained error must not leave the borrow check clean");
 }

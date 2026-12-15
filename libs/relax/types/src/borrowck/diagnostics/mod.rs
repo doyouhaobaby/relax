@@ -66,7 +66,7 @@ pub struct DiagCx<'a> {
     /// Universal region names, published by C-NLL5 (DESIGN-C-NLL5 §4 contract 3).
     pub names: &'a region_name::UniversalNames,
     /// region_name.rs give_region_a_name: cache and the `'1`, `'2` counter, per body.
-    pub region_names: std::cell::RefCell<std::collections::HashMap<usize, region_name::RegionName>>,
+    pub region_names: std::cell::RefCell<crate::fxhash::HashMap<super::constraints::RegionVid, region_name::RegionName>>,
     pub region_counter: std::cell::Cell<usize>,
     /// What the closure-like bodies of this body were written as (by closure expr), when the
     /// driver knows them from the nested bodies' `CoroutineInfo` (E0373 wording).
@@ -130,7 +130,7 @@ fn fv_explain(cx: &DiagCx<'_>, why: &[super::borrowck_errors::FvWho]) -> String 
         };
         let (mut muts, mut refs) = (Vec::new(), Vec::new());
         for (q, m) in &w.parts {
-            let d = cx.describe_place(q).unwrap_or_else(|| "value".to_string());
+            let d = cx.describe_owned(q).unwrap_or_else(|| "value".to_string());
             if *m { muts.push(format!("`{d}`")); } else { refs.push(format!("`{d}`")); }
         }
         let mut s = format!("{who} uses");
@@ -207,13 +207,14 @@ pub fn capture(prog: &Program, owner: DefId, d: &Diag) -> BorrowError {
 fn snapshot(prog: &Program, span: Span, text: String, primary: bool) -> Label {
     let file = &prog.files[span.file as usize];
     let src = &file.src[..file.src_len as usize];
-    // a position in a macro's expansion is blamed on the macro call that wrote it (rustc keeps
-    // the call site's span): clamped to the end of the text, it named the file's first call
-    // and its last line
+    // a position in a macro's expansion is where rustc's emitter puts it (lint_pos: a token a
+    // macro_rules of the file wrote at its place in the definition, a substituted fragment at
+    // its argument, else the call that wrote it); clamped to the end of the text, it named the
+    // file's first call and its last line
     let (lo, hi) = if file.token_input {
         (span.lo, span.hi)
     } else if span.lo >= file.src_len {
-        file.diagnostic_span(span.lo)
+        file.diagnostic_span(file.lint_pos(span.lo))
     } else if span.hi > file.src_len {
         (span.lo, file.diagnostic_pos(span.hi).max(span.lo))
     } else {
@@ -246,18 +247,19 @@ impl<'a> DiagCx<'a> {
     }
     pub fn ty_string(&self, ty: TyId) -> String { crate::typeck::ty_to_string(false, self.prog, self.tcx, ty) }
 
-    pub fn place_ty(&self, place: &Place) -> TyId {
-        place.projection.iter().fold(PlaceTy::from_ty(self.body.local_decls[place.local.0 as usize].ty),
+    pub fn place_ty(&self, place: &Place) -> TyId { self.elems_ty(place.local, self.body.projs.elems(place.proj)) }
+    pub fn elems_ty(&self, local: Local, elems: &[PlaceElem]) -> TyId {
+        elems.iter().fold(PlaceTy::from_ty(self.body.local_decls.ty(local)),
             |ty, elem| ty.projection_ty(self.tcx, elem).expect("invalid MIR place")).ty
     }
     pub fn prefix_ty(&self, place: &Place, len: usize) -> TyId {
-        self.place_ty(&Place { local: place.local, projection: place.projection[..len].to_vec() })
+        self.elems_ty(place.local, &self.body.projs.elems(place.proj)[..len])
     }
 
     /// The user name of a local (var_debug_info), if it is a user variable or argument.
     pub fn local_name(&self, local: Local) -> Option<&str> {
         self.body.var_debug_info.iter()
-            .find(|v| v.place.local == local && v.place.projection.is_empty())
+            .find(|v| v.place.local == local && v.place.proj.is_empty())
             .map(|v| v.name.as_str())
     }
 
@@ -265,19 +267,33 @@ impl<'a> DiagCx<'a> {
     /// closure body's debug info (a place `(*_1).0` with a name).
     pub fn describe_place(&self, place: &Place) -> Option<String> {
         // A debug-info alias for the whole place (closure upvars, bindings of projections).
-        if let Some(v) = self.body.var_debug_info.iter().find(|v| v.place == *place && !v.place.projection.is_empty()) {
+        if let Some(v) = self.body.var_debug_info.iter().find(|v| v.place == *place && !v.place.proj.is_empty()) {
             return Some(v.name.clone());
         }
+        self.describe_unaliased(place.local, self.body.projs.elems(place.proj))
+    }
+
+    /// `describe_place` of a place the body need not have interned (a field-view part).
+    pub fn describe_owned(&self, place: &OwnedPlace) -> Option<String> {
+        if let Some(v) = self.body.var_debug_info.iter().find(|v| v.place.local == place.local && !v.place.proj.is_empty()
+            && self.body.projs.elems(v.place.proj) == &place.projection[..]) {
+            return Some(v.name.clone());
+        }
+        self.describe_unaliased(place.local, &place.projection)
+    }
+
+    fn describe_unaliased(&self, local: Local, elems: &[PlaceElem]) -> Option<String> {
         // append_local_to_string: a desugaring's local is a temporary to the reader
-        if self.body.local_decls[place.local.0 as usize].from_compiler_desugaring() { return None; }
-        let mut s = self.local_name(place.local)?.to_string();
-        let mut ty = self.body.local_decls[place.local.0 as usize].ty;
+        if self.body.local_decls.from_compiler_desugaring(local) { return None; }
+        let mut s = self.local_name(local)?.to_string();
+        let mut pty = PlaceTy::from_ty(self.body.local_decls.ty(local));
+        let mut ty = pty.ty;
         let mut variant = 0u32;
-        for (i, elem) in place.projection.iter().enumerate() {
+        for (i, elem) in elems.iter().enumerate() {
             match elem {
                 PlaceElem::Deref => {
                     // `(*x).f` reads as `x.f`
-                    if !matches!(place.projection.get(i + 1), Some(PlaceElem::Field(..) | PlaceElem::Downcast(..))) { s = format!("*{s}"); }
+                    if !matches!(elems.get(i + 1), Some(PlaceElem::Field(..) | PlaceElem::Downcast(..))) { s = format!("*{s}"); }
                 }
                 PlaceElem::Field(f, _) => {
                     let name = match self.tcx.tys.kind(ty) {
@@ -292,7 +308,8 @@ impl<'a> DiagCx<'a> {
                 PlaceElem::Index(_) | PlaceElem::ConstantIndex { .. } | PlaceElem::Subslice { .. } => s = format!("{s}[..]"),
                 PlaceElem::OpaqueCast(_) | PlaceElem::Subtype(_) => {}
             }
-            ty = self.prefix_ty(place, i + 1);
+            pty = pty.projection_ty(self.tcx, elem).expect("invalid MIR place");
+            ty = pty.ty;
         }
         Some(s)
     }
@@ -310,7 +327,7 @@ impl<'a> DiagCx<'a> {
             let is_coroutine = match &**kind { AggregateKind::Closure(id, _) => Some((false, false, id.expr)), AggregateKind::CoroutineClosure(id, _) => Some((false, true, id.expr)), AggregateKind::Coroutine(id, _) => Some((true, false, id.expr)), _ => None };
             if let Some((is_coroutine, is_coroutine_closure, expr)) = is_coroutine {
                 let captured = operands.iter().any(|op| matches!(op, Operand::Move(p) | Operand::Copy(p)
-                    if p.local == moved_place.local && (p.projection.starts_with(&moved_place.projection) || moved_place.projection.starts_with(&p.projection))));
+                    if p.local == moved_place.local && (self.body.projs.starts_with(p.proj, moved_place.proj) || self.body.projs.starts_with(moved_place.proj, p.proj))));
                 if captured {
                     let s = source_info.span;
                     return UseSpans::ClosureUse { is_coroutine, is_coroutine_closure, expr, args_span: s, capture_kind_span: s, path_span: s };
@@ -325,10 +342,10 @@ impl<'a> DiagCx<'a> {
     pub fn borrow_spans(&self, use_span: Span, at: Location) -> UseSpans {
         let block = &self.body.basic_blocks[at.block.0 as usize];
         let target = match block.statements.get(at.statement_index) {
-            Some(Statement { kind: StatementKind::Assign(place, _), .. }) if place.projection.is_empty() => place.local,
+            Some(Statement { kind: StatementKind::Assign(place, _), .. }) if place.proj.is_empty() => place.local,
             _ => return UseSpans::OtherUse(use_span),
         };
-        if self.body.local_decls[target.0 as usize].kind != LocalKind::Temp { return UseSpans::OtherUse(use_span); }
+        if self.body.local_decls.kind(target) != LocalKind::Temp { return UseSpans::OtherUse(use_span); }
         for stmt in block.statements.iter().skip(at.statement_index + 1) {
             if let StatementKind::Assign(_, Rvalue::Aggregate(kind, operands)) = &stmt.kind {
                 let is_coroutine = match &**kind { AggregateKind::Closure(id, _) => Some((false, false, id.expr)), AggregateKind::CoroutineClosure(id, _) => Some((false, true, id.expr)), AggregateKind::Coroutine(id, _) => Some((true, false, id.expr)), _ => None };

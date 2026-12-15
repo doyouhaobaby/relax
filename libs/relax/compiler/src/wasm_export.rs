@@ -482,7 +482,7 @@ fn data_of(u: &Unit, id: u32) -> Option<(Vec<u8>, u64, u64)> {
         }
         SymKind::Static(d) => {
             let start = u.syms.addr(Sym::new(id));
-            let (_, &(d2, size)) = u.static_spans.range(..=start).next_back()?;
+            let (_, d2, size) = u.syms.static_span_containing(start)?;
             if d2 != d {
                 return None;
             }
@@ -946,6 +946,8 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
                 "memset" => HostBind::Builtin(Builtin::Memset),
                 "catch_panic" => HostBind::Builtin(Builtin::CatchPanic),
                 "panicking" if abort => HostBind::Builtin(Builtin::Nop),
+                // (a vtable's first trait object tells the live loop: no patch reaches a module)
+                "made_late" => HostBind::Builtin(Builtin::Nop),
                 "rethrow" if abort => HostBind::Trap,
                 n => HostBind::Import("r".into(), n.to_string()),
             },
@@ -1011,6 +1013,9 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
             Some(SymKind::Site(i)) => i as u64,
             Some(SymKind::Rt("tls_base")) => tls,
             Some(SymKind::Rt("web_memory_base")) => 0,
+            // a vtable's made cell (syms.rs made_cell): a byte of the module's own, which nothing
+            // outside it reads
+            Some(SymKind::Made(_)) => m.place(1, 1),
             _ => {
                 n_unlinked += 1;
                 if stats_on() {
@@ -1419,10 +1424,13 @@ fn single_thread(name: &str) -> Option<HostBind> {
         n if n.starts_with("__relax_domain_") || n == "__relax_thread_spawn" => HostBind::Trap,
         // Linux std's only syscall is futex wait/wake (std sys/linux.rs): a no-op returning 0, as
         // macOS's __ulock_*
-        "syscall" | "__relax_wait_enter" | "__relax_wait_leave" | "__relax_wait_interrupted" | "__relax_wake" | "__ulock_wake" | "__ulock_wait" | "pthread_threadid_np" | "sched_yield" | "__relax_key_delete" | "__relax_catch_caught" => HostBind::Builtin(Builtin::Nop),
+        "syscall" | "__relax_wait_enter" | "__relax_wait_leave" | "__relax_wait_interrupted" | "__relax_wake" | "__ulock_wake" | "__ulock_wait" | "pthread_threadid_np" | "sched_yield" | "__relax_key_delete" => HostBind::Builtin(Builtin::Nop),
         // the one thread: id 1 (0 is a lock's "no owner": a reentrant lock would think it holds
         // itself), the main thread (gettid == getpid)
         "pthread_self" | "pthread_main_np" | "gettid" | "getpid" => HostBind::Builtin(Builtin::One),
+        // an OS thread name (std's unnamed spawn reads its spawner's, thread/mod.rs Thread::spawned):
+        // an error, so none
+        "pthread_getname_np" => HostBind::Builtin(Builtin::One),
         "__relax_key_create" => HostBind::Builtin(Builtin::KeyCreate),
         "__relax_key_get" => HostBind::Builtin(Builtin::KeyGet),
         "__relax_key_set" => HostBind::Builtin(Builtin::KeySet),
@@ -1604,7 +1612,7 @@ fn module_inline(u: &Unit, funcs: &mut BTreeMap<u32, Func>, kept: &std::collecti
         crate::jit::FnKey::Inst(d, _) => crate::jit::inline_never(&u.prog, *d),
         _ => false,
     }).collect();
-    let lim = relax_codegen::opt::InlineLimits { budget: usize::MAX / 4, leaf_insts: 0, leaf_blocks: 0, hint_insts: 0, chain_insts: 0, always_insts: 4000, free_any: false, ordered: false, hot_insts: 0, growth_limit: None, cold_tiny: false, lto: false };
+    let lim = relax_codegen::opt::InlineLimits { budget: usize::MAX / 4, leaf_insts: 0, leaf_blocks: 0, hint_insts: 0, chain_insts: 0, chain_single_insts: 0, always_insts: 4000, free_any: false, ordered: false, hot_insts: 0, growth_limit: None, cold_tiny: false, lto: false, xcrate: relax_codegen::opt::XCratePolicy::disabled() };
     let (mut sites, mut bodies) = (0usize, 0usize);
     for id in order {
         let Some(mut f) = funcs.remove(&id) else { continue };
@@ -1735,6 +1743,7 @@ pub(crate) fn prepare_shipping(u: &Unit, f: &mut Func) {
                 Inst::Call(Callee::Host(s) | Callee::CHost(s, _), _, _) => match u.syms.kind(s.id) {
                     Some(SymKind::Foreign(n)) if single => single_thread(&n),
                     Some(SymKind::Rt("panicking")) if abort => Some(HostBind::Builtin(Builtin::Nop)),
+                    Some(SymKind::Rt("made_late")) => Some(HostBind::Builtin(Builtin::Nop)),
                     Some(SymKind::Rt("rethrow")) if abort => Some(HostBind::Trap),
                     _ => None,
                 },

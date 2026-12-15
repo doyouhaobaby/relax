@@ -8,7 +8,9 @@
 //! Panic parking: a panic in JIT code on a program thread parks with its stack intact for up to
 //! 600 s when someone can decide it: an inspect watcher, `--agent`, devhub, the visible Run panel
 //! in a live session, or an interactive terminal. Otherwise it parks briefly
-//! (RELAX_PANIC_PARK seconds, default 2), once per site. Someone attaching extends a short
+//! (RELAX_PANIC_PARK seconds, default 2), once per site. Only a panic that leaves the program
+//! parks: one the program's catch_unwind catches goes back to it (jit.rs panic_caught_here, and
+//! a rethrow decides anew: rethrow_of_caught). Someone attaching extends a short
 //! park to 600 s from its start; a long park never shortens. Resuming or timing out unwinds as
 //! usual. `--unattended` never parks. Every park always prints one line, even under --quiet or
 //! --silent, naming who can decide, the limit, how to inspect it and how --unattended avoids it;
@@ -23,18 +25,18 @@ use relax_session::sync::{Condvar, Mutex};
 pub struct Event {
     pub seq: u64,
     pub kind: &'static str,
-    key: String,
+    pub key: String,
     /// the whole event as one JSON object
     pub json: std::sync::Arc<str>,
-    at: std::time::Instant,
+    pub at: std::time::Instant,
     /// made while no patch group awaited its borrow-check verdict (SPEC-V)
-    verified: bool,
+    pub verified: bool,
 }
 
 const KEEP: usize = 256;
-static EVENTS: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
-static NEW: Condvar = Condvar::new();
-static SEQ: AtomicU64 = AtomicU64::new(0);
+pub static EVENTS: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+pub static NEW: Condvar = Condvar::new();
+pub static SEQ: AtomicU64 = AtomicU64::new(0);
 /// sessions in `watch` / `events follow=1` now
 pub static WATCHERS: AtomicU32 = AtomicU32::new(0);
 /// `observe` followers (devhub): can decide a park without arming costly detectors.
@@ -119,6 +121,12 @@ fn emit_record(kind: &'static str, key: &str, fields: &str) -> (u64, std::sync::
     (seq, json)
 }
 
+/// (tests) the newest event, as sent
+#[cfg(test)]
+pub fn newest() -> Option<std::sync::Arc<str>> {
+    EVENTS.lock().unwrap_or_else(|e| e.into_inner()).back().map(|e| e.json.clone())
+}
+
 /// The sequence number of the newest event so far.
 pub fn last_seq() -> u64 {
     SEQ.load(SeqCst)
@@ -160,62 +168,29 @@ pub fn observer_closed() {
     retry_update();
 }
 
-/// Retry boundaries are worth setting while someone may resume a panic with `retry`.
-fn retry_update() {
-    RELAX_RETRY_ON.store(watched() || OBSERVERS.load(Relaxed) > 0 || RUN_STATE_AVAILABLE.load(Relaxed), Relaxed);
+/// Retry boundaries are worth setting while someone may resume a panic with `retry`: a watcher,
+/// an agent, devhub, the Run panel, or a person at the terminal of an attended run.
+pub fn retry_update() {
+    let terminal = std::io::stdin().is_terminal() && crate::tui::stderr_is_terminal();
+    let on = retry_wanted(watched() || OBSERVERS.load(Relaxed) > 0 || RUN_STATE_AVAILABLE.load(Relaxed),
+        terminal, UNATTENDED.load(Relaxed), super::TEST_RUN.load(Relaxed));
+    RELAX_RETRY_ON.store(on, Relaxed);
 }
 
-fn wanted(on: &Option<Vec<String>>, kind: &str) -> bool {
+/// Whether retry boundaries are set: someone who can resume a panic with `retry` follows the run
+/// (`followed`), or a person attends it at an interactive terminal (stdin and stderr both TTYs:
+/// a contained panic parks at its site for them to decide). Never for a terminal of a non-TTY
+/// run (scripts, CI, a background lease) or of a test's run, and `--unattended` always wins.
+fn retry_wanted(followed: bool, terminal: bool, unattended: bool, test_run: bool) -> bool {
+    !unattended && (followed || terminal && !test_run)
+}
+
+pub fn wanted(on: &Option<Vec<String>>, kind: &str) -> bool {
     on.as_ref().map_or(true, |v| v.iter().any(|k| k == kind))
 }
 
-fn kinds(req: &Req) -> Option<Vec<String>> {
+pub fn kinds(req: &Req) -> Option<Vec<String>> {
     req.get("on").map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
-}
-
-/// `watch [on=..] [since=<seq>] [timeout_s=N]`: the first event after `since` (default: now; a
-/// panic parked now always counts), as one line.
-pub fn cmd_watch(req: &Req, out: &mut Out) {
-    let on = kinds(req);
-    // A run that does not watch its sources never emits a patch event: say so now, not after
-    // the caller's timeout.
-    if on.as_ref().is_some_and(|v| v.iter().any(|k| k.starts_with("patch"))) && !crate::layout::LIVE_SESSION.load(Relaxed) {
-        out.line("{\"err\":\"not a live session: this run does not watch its sources, so no edit patches in (a run from a store is live with RELAX_STORE_LIVE=1 and an edits folder)\"}");
-        return;
-    }
-    let parked_since = PARKED.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| p.seq).min().map_or(u64::MAX, |s| s - 1);
-    let since = req.get("since").and_then(|s| s.parse().ok()).unwrap_or_else(|| SEQ.load(SeqCst).min(parked_since));
-    let timeout = req.num("timeout_s", 0);
-    let t0 = std::time::Instant::now();
-    WATCHERS.fetch_add(1, SeqCst);
-    super::timeline::set_frame_watch(true);
-    retry_update();
-    let mut q = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
-    let found = loop {
-        if let Some(e) = q.iter().find(|e| e.seq > since && wanted(&on, e.kind)) {
-            break Some((e.seq, e.json.clone()));
-        }
-        if timeout > 0 && t0.elapsed().as_secs() >= timeout {
-            break None;
-        }
-        // the client went away: the watch ends (it counted as a watcher)
-        if out.cancelled() {
-            break None;
-        }
-        q = NEW.wait_timeout(q, std::time::Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0;
-    };
-    drop(q);
-    if WATCHERS.fetch_sub(1, SeqCst) == 1 && !super::AGENT.load(Relaxed) {
-        super::timeline::set_frame_watch(false);
-    }
-    retry_update();
-    if found.is_none() && out.cancelled() {
-        return;
-    }
-    match found {
-        Some((seq, json)) => out.line(&format!("{},\"rearm\":\"watch since={}\"}}", &json[..json.len() - 1], seq)),
-        None => out.line(&format!("{{\"event\":\"none\",\"waited_s\":{},\"rearm\":\"watch since={}\"}}", timeout, since)),
-    }
 }
 
 /// `events [since=<seq>] [follow=1] [on=..]`: the kept events after `since` (default: the last
@@ -257,29 +232,29 @@ pub fn cmd_events(req: &Req, out: &mut Out) {
 
 // ------------------------------------------------------------------ parked panics
 
-struct Parked {
-    id: u64,
-    seq: u64,
-    os_id: u64,
-    domain: Option<crate::domain::DomainId>,
+pub struct Parked {
+    pub id: u64,
+    pub seq: u64,
+    pub os_id: u64,
+    pub domain: Option<crate::domain::DomainId>,
     /// 0 waiting, 1 resume as a panic, 2 retry the boundary's unit, 3 restart the restartable fn,
     /// 4 make it return `words`, 5 stop the process
-    decision: AtomicU32,
-    words: Mutex<Vec<u64>>,
-    event: std::sync::Arc<str>,
+    pub decision: AtomicU32,
+    pub words: Mutex<Vec<u64>>,
+    pub event: std::sync::Arc<str>,
     /// (thread name, message, location): why-hung's verdict names the parked panic
-    what: (String, String, String),
+    pub what: (String, String, String),
     /// its frames, innermost first (lookup pcs): `eval`'s default scope, `locals`
-    frames: Vec<u64>,
+    pub frames: Vec<u64>,
     /// the panic trampoline's register block at the innermost frame's call (frame pointer,
     /// return address, callee-saved registers; jit.rs REG_WORDS): `locals` reads the frames'
     /// variables from it; empty for a stop without one (a fault)
-    regs: Vec<u64>,
-    kind: ParkKind,
+    pub regs: Vec<u64>,
+    pub kind: ParkKind,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ParkKind {
+pub enum ParkKind {
     Panic,
     /// a stale access (stale.rs): parked in its fault handler for good; only `restart` / `stop`
     Stale,
@@ -333,10 +308,33 @@ pub extern "C" fn relax_retry_enter(name: *const u8, len: usize) {
     let _kept = crate::zone_alloc::kept();
     let n = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(name, len)) }.to_string();
     let _ = BOUNDARIES.try_with(|b| b.borrow_mut().push(n));
+    // the catch_unwind that follows is the boundary's own (jit.rs Catch::Retry)
+    let _ = RETRY_NEXT.try_with(|r| r.set(true));
 }
 
 pub extern "C" fn relax_retry_leave() {
     let _ = BOUNDARIES.try_with(|b| b.borrow_mut().pop());
+    let _ = RETRY_NEXT.try_with(|r| r.set(false));
+}
+
+/// The recovery point entered now is a retry boundary's catch (clears the mark).
+pub fn take_retry_next() -> bool {
+    RETRY_NEXT.try_with(|r| r.replace(false)).unwrap_or(false)
+}
+
+thread_local! {
+    /// relax_retry_enter ran and its catch_unwind is next
+    static RETRY_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The panic this thread raised last went back to the program and did not park: its message
+    /// and where it began (a rethrow of it decides anew, [`rethrow_of_caught`]).
+    static CAUGHT_UNPARKED: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A resume_unwind of this message: where the panic began, when it is the one this thread's
+/// program caught last without parking (it may park now). A rethrow of a panic that parked, or
+/// of an older one, parks no more.
+pub fn rethrow_of_caught(message: &str) -> Option<String> {
+    CAUGHT_UNPARKED.try_with(|c| c.borrow_mut().take()).ok().flatten().filter(|(m, _)| m == message).map(|(_, at)| at)
 }
 
 /// makepad, after catching a panic at its boundary: run the unit again? (clears the request)
@@ -348,7 +346,7 @@ fn innermost_boundary() -> Option<String> {
     BOUNDARIES.try_with(|b| b.borrow().last().cloned()).ok().flatten()
 }
 
-static PARKED: Mutex<Vec<std::sync::Arc<Parked>>> = Mutex::new(Vec::new());
+pub static PARKED: Mutex<Vec<std::sync::Arc<Parked>>> = Mutex::new(Vec::new());
 static RESUME: Condvar = Condvar::new();
 static PANIC_IDS: AtomicU64 = AtomicU64::new(0);
 /// sites that parked already with nobody watching (the next panic there does not wait again)
@@ -360,6 +358,7 @@ static UNATTENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// Marks this run as one no one attends ([`UNATTENDED`]).
 pub fn unattended() {
     UNATTENDED.store(true, Relaxed);
+    retry_update();
 }
 
 fn park_secs_unwatched() -> u64 {
@@ -406,11 +405,14 @@ pub fn panic_parked(os_id: u64) -> bool {
 /// on: the quit waits for the app's main to return, and a paused main never did (a quit waited
 /// forever behind a stale report's pause that named no domain, 11-08).
 pub fn quit_releases() {
+    // First: `quit_resumes` says the program goes on only while it is paused, and a park released
+    // first resumed it on the park's own thread before that test, without a word (1 quit in about
+    // 15 on a box pinned to one CPU; every time with a pause between the release and the test).
+    super::instrument::quit_resumes();
     for p in PARKED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         let _ = p.decision.compare_exchange(0, 1, SeqCst, SeqCst);
     }
     RESUME.notify_all();
-    super::instrument::quit_resumes();
 }
 
 /// A domain is stopping: let its parked panics unwind so its ordinary cleanup can run.
@@ -424,6 +426,8 @@ pub fn release_domain(domain: crate::domain::DomainId) {
 pub fn on_panic(info: &crate::jit::PanicInfo, regs: *const u64) {
     let unwinds = !regs.is_null();
     let _k = crate::zone_alloc::kept();
+    // (a new panic: no rethrow continues the one before)
+    let _ = CAUGHT_UNPARKED.try_with(|c| c.borrow_mut().take());
     if !super::STARTED.load(Relaxed) || super::TEST_RUN.load(Relaxed) || UNATTENDED.load(Relaxed) || crate::owner::is_owner() || super::probes::in_probe() || super::eval::in_eval() {
         return;
     }
@@ -451,6 +455,20 @@ pub fn on_panic(info: &crate::jit::PanicInfo, regs: *const u64) {
     let mut watched = deciding.is_some();
     let key = format!("{}|{}|{}", info.site, info.location, info.message);
     super::flightrec::panic(&super::short(&info.message, 120), if info.location.is_empty() { "?" } else { &info.location });
+    // A panic of the program's that unwinds to its catch_unwind goes back to the program, which
+    // handles it (rustc's std prints the hook's message and the program goes on): nothing is left
+    // to decide and nothing parks (a backtrace sample's caught panic held a devhub lease until
+    // devhub ended it idle, 11-18). One that leaves the program parks: no recovery point takes it,
+    // std's own boundary does (a thread's start, the test harness) or a retry boundary does
+    // (jit.rs panic_caught_here); a rethrow of a caught one decides anew (rethrow_of_caught). A
+    // restartable frame on its stack (`restartable <fn>`) is the one deciding's ask: it parks.
+    // Faults, hangs and compile errors the JIT contained are no panics of the program's: they
+    // park caught or not (rt_catch_panic reports them so too).
+    let program_panic = info.kind == "panic" && !info.message.starts_with("compile error in ") && !crate::jit::is_ice_stub_message(&info.message);
+    if program_panic && crate::jit::panic_caught_here() && !(unwinds && super::instrument::restartable_in(&info.frames).is_some()) {
+        let _ = CAUGHT_UNPARKED.try_with(|c| *c.borrow_mut() = Some((info.message.clone(), info.location.clone())));
+        return;
+    }
     if !watched {
         let mut seen = SITES_SEEN.lock().unwrap_or_else(|e| e.into_inner());
         if park_secs_unwatched() == 0 || seen.iter().any(|s| s.1 == key) {
@@ -660,11 +678,11 @@ fn park_for_restart(kind: ParkKind, label: &str, os_id: u64, domain: Option<crat
     (id, p.decision.load(SeqCst))
 }
 
-/// How a call parked at a compile error ended.
+/// How a call that hit a compile error ended.
 pub enum CompileParked {
     /// a live patch fixed the callee: its code
     Fixed(u64),
-    /// the user stopped the run
+    /// the user stopped the run or the callee is in unwatched source
     Stop,
     /// its domain is stopping: the call fails as the error's panic, so the domain's cleanup runs
     Unwind,
@@ -675,8 +693,15 @@ pub enum CompileParked {
 /// parked panic (`panics`, `watch`, the Run panel) with the one choice `stop` (the user may end
 /// the run). After every live patch (the patch epoch moved) `rebuild` compiles the callee again:
 /// once it builds, the call goes on with that code. No timeout: a compile error never ends the
-/// program by itself (the user's rule, 2026-11-02).
+/// program by itself (the user's rule, 2026-11-02) -- where a live edit can reach it. Code in
+/// source the live watcher does not watch (reload.rs live_edit_reaches: a registry or git
+/// dependency, std) no edit fixes, so the call parks nothing and the run stops at once with the
+/// error, its place and why.
 pub fn park_compile_error(message: &str, location: &str, frames: &[u64], mut rebuild: impl FnMut() -> Option<u64>) -> CompileParked {
+    if !crate::reload::live_edit_reaches(location) {
+        eprintln!("relax: {message} at {location}. This run does not watch that source (a registry or git dependency, or std), so no live edit can fix it. Stopping the run.");
+        return CompileParked::Stop;
+    }
     let _k = crate::zone_alloc::kept();
     let id = PANIC_IDS.fetch_add(1, SeqCst) + 1;
     let domain = crate::domain::current_app_domain();
@@ -747,14 +772,6 @@ fn panic_site(site: u64) -> String {
 /// The panics parked now: (id, thread os id, thread name, message, location), oldest first.
 pub fn parked_now() -> Vec<(u64, u64, String, String, String)> {
     PARKED.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| (p.id, p.os_id, p.what.0.clone(), p.what.1.clone(), p.what.2.clone())).collect()
-}
-
-pub fn cmd_panics(out: &mut Out) {
-    let list = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-    out.measured("parked panics", "event queue", &[]);
-    for p in list.iter() {
-        out.line(&p.event);
-    }
 }
 
 /// `resume <Pn> panic`: the parked panic unwinds as usual.
@@ -834,7 +851,7 @@ pub fn cmd_resume(req: &Req, out: &mut Out) {
 }
 
 /// A run's end began: what is parked stops waiting for a decision.
-pub(crate) fn run_ends() {
+pub fn run_ends() {
     RESUME.notify_all();
     super::instrument::run_ends();
     super::pstream::run_ends();
@@ -930,6 +947,17 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_boundaries_follow_an_attended_terminal_and_never_an_unattended_run() {
+        // (followed, terminal, unattended, test run)
+        assert!(retry_wanted(false, true, false, false), "a run attended at an interactive terminal sets them");
+        assert!(!retry_wanted(false, false, false, false), "a run without a terminal (a script, CI, a background lease) does not");
+        assert!(!retry_wanted(false, true, false, true), "a test's run at a terminal does not: its panics are the test's");
+        assert!(!retry_wanted(false, true, true, false), "--unattended wins over a terminal");
+        assert!(!retry_wanted(true, true, true, false), "--unattended wins over a watcher too");
+        assert!(retry_wanted(true, false, false, false), "a watcher without a terminal sets them, as before");
+    }
 
     #[test]
     fn the_recent_events_end_at_the_newest_and_arrive_whole() {

@@ -55,7 +55,7 @@ pub struct ExprUseVisitor<'a, 'tx, D> {
 }
 impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
     fn ast(&self) -> &Ast { &self.cx.prog.files[self.body.file as usize].ast }
-    fn span(&self, e: ExprId) -> Span { let e = self.ast().expr(e); Span { lo: e.lo, hi: e.hi } }
+    fn span(&self, e: ExprId) -> Span { let (lo, hi) = self.ast().expr_span(e); Span { lo, hi } }
     fn local(&self, root: u32, e: ExprId) -> Place {
         Place { root, root_ty: self.body.locals[root as usize].ty, projections: Vec::new(), expr: e.0, span: self.span(e) }
     }
@@ -176,7 +176,7 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
         self.tcx.lang_items.get(item).is_some_and(|td| self.tcx.evaluate_trait_modulo_regions(self.cx.prog, self.cx, self.body.def, td, t, args).must_apply_modulo_regions())
     }
     fn walk_place(&mut self, e: ExprId, mutable: bool) -> Option<Place> {
-        let kind = self.ast().expr(e).kind;
+        let kind = self.ast().expr(e).kind();
         match kind {
             ExprKind::Path(_) => if let Some(Res::Local(l)) = self.body.res.get(&e.0) { return Some(self.local(*l, e)); },
             ExprKind::Paren(x) => return self.walk_place(x, mutable),
@@ -204,6 +204,11 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
                     } else { self.delegate.borrow(p, if mutable { BorrowKind::Mut } else { BorrowKind::Imm }); }
                     return None;
                 }
+                // a builtin index borrows its base as well, even where nothing reads the element
+                // (`let _ = s[i]`: the bounds check reads s): rustc's closure analysis runs before
+                // writeback makes the index builtin (writeback.rs fix_index_builtin_expr), so it walks
+                // the overloaded form's autoref of the base (expr_use_visitor.rs walk_adjustment)
+                self.delegate.borrow(p.clone(), if mutable { BorrowKind::Mut } else { BorrowKind::Imm });
                 p.expr = e.0; p.span = self.span(e);
                 return Some(p.project(Projection::Index, self.body.ty(e)));
             }
@@ -285,7 +290,9 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
             ExprKind::Tuple(v) | ExprKind::Array(v) => for x in self.ast().list(v).to_vec() { self.consume_expr(x); },
             ExprKind::Repeat(x, _) => self.consume_expr(x),
             ExprKind::Struct(row) => {
-                let crate::ast::StructRow { fields: fs, base, .. } = *self.ast().row(row);
+                let row = self.ast().row(row);
+                let crate::ast::StructRow { base, .. } = *row;
+                let fs = row.fields();
                 let fs = self.ast().list(fs).to_vec();
                 for f in &fs { self.consume_expr(f.expr); }
                 if let Some(x) = base.get() {
@@ -311,14 +318,14 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
     // Destructuring assignment is a pattern match followed by assignments
     // (rustc_ast_lowering/expr.rs lower_expr_assign). Discards do not consume.
     fn walk_assignee(&mut self, e: ExprId, source: Option<Place>, ty: Type) {
-        match self.ast().expr(e).kind {
+        match self.ast().expr(e).kind() {
             ExprKind::Paren(x) => self.walk_assignee(x, source, ty),
             ExprKind::Underscore | ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false) => (),
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => {
                 let xs = self.ast().list(xs).to_vec();
                 let array = matches!(self.tcx.resolved_kind(self.cx, ty), TyKind::Array(..));
                 let n = match self.tcx.resolved_kind(self.cx, ty) { TyKind::Array(_, n) => n.try_to_target_usize(&self.tcx.tys).expect("array length in expression use") as usize, _ => self.tcx.place_n_fields(ty, 0) };
-                let rest = xs.iter().position(|x| matches!(self.ast().expr(*x).kind, ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)));
+                let rest = xs.iter().position(|x| matches!(self.ast().expr(*x).kind(), ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)));
                 for (i, x) in xs.iter().enumerate() {
                     if Some(i) == rest { continue; }
                     let fi = if rest.is_some_and(|r| i > r) { n - (xs.len() - i) } else { i } as u32;
@@ -327,7 +334,7 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
                 }
             }
             ExprKind::Struct(row) => {
-                let fs = self.ast().row(row).fields;
+                let fs = self.ast().row(row).fields();
                 for f in self.ast().list(fs).to_vec() {
                     let name = self.cx.prog.files[self.body.file as usize].text(f.name);
                     for fi in 0..self.tcx.place_n_fields(ty, 0) as u32 {
@@ -342,7 +349,7 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
                 let vi = match self.body.res.get(&f.0) { Some(Res::Def(d)) if self.cx.prog.def(*d).kind == DefKind::Variant => self.cx.prog.def(*d).sub, _ => 0 };
                 let xs = self.ast().list(xs).to_vec();
                 let n = self.tcx.place_n_fields(ty, vi);
-                let rest = xs.iter().position(|x| matches!(self.ast().expr(*x).kind, ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)));
+                let rest = xs.iter().position(|x| matches!(self.ast().expr(*x).kind(), ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)));
                 for (i, x) in xs.iter().enumerate() {
                     if Some(i) == rest { continue; }
                     let fi = if rest.is_some_and(|r| i > r) { n - (xs.len() - i) } else { i } as u32;
@@ -395,17 +402,9 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
             Pat::Path(_) => if let Some(Res::Def(d)) = self.body.pat_res.get(&pat.0) {
                 if matches!(self.cx.prog.def(*d).kind, DefKind::Const | DefKind::AssocConst) { self.delegate.borrow(p, BorrowKind::Imm); }
             },
-            Pat::Tuple(v) | Pat::TupleStruct(_, v) => {
-                let n = self.tcx.place_n_fields(p.ty(), vi);
-                let ps = self.ast().list(v).to_vec();
-                let rest = ps.iter().position(|p| matches!(self.ast().pat(*p), Pat::Rest));
-                for (i, sp) in ps.iter().enumerate() {
-                    if Some(i) == rest { continue; }
-                    let fi = if rest.is_some_and(|r| i > r) { n - (ps.len() - i) } else { i } as u32;
-                    if let Some(t) = self.tcx.place_field_ty(self.cx.prog, self.cx, p.ty(), vi, fi) { self.walk_pat(*sp, p.clone().project(Projection::Field(vi, fi), t), guard); }
-                }
-            }
-            Pat::Struct(_, _, fs) => for f in self.ast().list(fs).to_vec() {
+            Pat::Tuple(v) => self.walk_tuple_fields(v, p, vi, guard),
+            Pat::TupleStruct(r) => self.walk_tuple_fields(self.ast().row(r).fields, p, vi, guard),
+            Pat::Struct(r) => for f in self.ast().list(self.ast().row(r).fields()).to_vec() {
                 let name = self.cx.prog.files[self.body.file as usize].text(f.name);
                 for fi in 0..self.tcx.place_n_fields(p.ty(), vi) as u32 {
                     if self.tcx.place_field_name(self.cx.prog, p.ty(), vi, fi) == name {
@@ -432,10 +431,20 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
             Pat::Mac(_) => self.errors.push((p.expr, "unexpanded pattern macro")),
         }
     }
+    fn walk_tuple_fields(&mut self, fields: List<PatId>, p: Place, vi: u32, guard: bool) {
+        let n = self.tcx.place_n_fields(p.ty(), vi);
+        let ps = self.ast().list(fields).to_vec();
+        let rest = ps.iter().position(|p| matches!(self.ast().pat(*p), Pat::Rest));
+        for (i, sp) in ps.iter().enumerate() {
+            if Some(i) == rest { continue; }
+            let fi = if rest.is_some_and(|r| i > r) { n - (ps.len() - i) } else { i } as u32;
+            if let Some(t) = self.tcx.place_field_ty(self.cx.prog, self.cx, p.ty(), vi, fi) { self.walk_pat(*sp, p.clone().project(Projection::Field(vi, fi), t), guard); }
+        }
+    }
     fn walk_macro(&mut self, e: ExprId, m: MacCall) {
         if m.args == NO_MAC_ARGS { return; }
         let pf = &self.cx.prog.files[self.body.file as usize];
-        let name = self.ast().segs(m.path.segs).last().map(|s| pf.text(s.name)).unwrap_or("");
+        let name = self.ast().segs(m.path.segs).last().map(|s| pf.seg_text(*s)).unwrap_or("");
         let ma = *self.ast().mac_arg(m.args);
         let xs = self.ast().list(ma.exprs).to_vec();
         match name {
@@ -474,7 +483,7 @@ mod tests {
         let sess = &std::sync::Arc::new(crate::Session::default());
         let mut prog = crate::program::Program::new(sess); let tcx = crate::tcx::Tcx::new();
         let pf = crate::parser::parse_owned(sess, b"fn f() { x; }".to_vec(), 2021).unwrap();
-        let id = ExprId(pf.ast.exprs.iter().position(|e| matches!(e.kind, ExprKind::Path(_))).unwrap() as u32);
+        let id = ExprId(pf.ast.exprs.iter().position(|e| matches!(e.kind(), ExprKind::Path(_))).unwrap() as u32);
         let n = pf.ast.exprs.len(); prog.files.push(std::sync::Arc::new(pf));
         let t = tcx.tys.intern(TyKind::Ref(true, tcx.tys.bool_, crate::types::RegionId::ERASED));
         let mut b = Body::empty(crate::program::NO_DEF, vec![], 0, tcx.tys.unit);
@@ -498,8 +507,8 @@ mod tests {
         let sess = &std::sync::Arc::new(crate::Session::default());
         let mut prog = crate::program::Program::new(sess); let tcx = crate::tcx::Tcx::new();
         let pf = crate::parser::parse_owned(sess, b"fn f() { x.0; }".to_vec(), 2021).unwrap();
-        let base = ExprId(pf.ast.exprs.iter().position(|e| matches!(e.kind, ExprKind::Path(_))).unwrap() as u32);
-        let id = ExprId(pf.ast.exprs.iter().position(|e| matches!(e.kind, ExprKind::TupleField(..))).unwrap() as u32);
+        let base = ExprId(pf.ast.exprs.iter().position(|e| matches!(e.kind(), ExprKind::Path(_))).unwrap() as u32);
+        let id = ExprId(pf.ast.exprs.iter().position(|e| matches!(e.kind(), ExprKind::TupleField(..))).unwrap() as u32);
         let n = pf.ast.exprs.len(); prog.files.push(std::sync::Arc::new(pf));
         let t = tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[tcx.tys.bool_])));
         let mut b = Body::empty(crate::program::NO_DEF, vec![], 0, tcx.tys.unit);

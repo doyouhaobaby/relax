@@ -101,7 +101,7 @@ impl AdtT {
     /// The value variant `index`'s tag holds in a Direct-tagged layout: its discriminant, or the
     /// tag a live edit kept for it (`tag_pin`).
     pub fn tag_for_variant(&self, tcx: &Tcx, prog: &Program, index: u32) -> Option<Discr> {
-        let Some(pin) = &self.tag_pin else { return self.discriminant_for_variant(tcx, prog, index) };
+        let Some(pin) = self.tag_pin() else { return self.discriminant_for_variant(tcx, prog, index) };
         let at = self.initial_discriminant(tcx);
         pin.tags.get(index as usize).map(|&val| Discr { val, ty: at.ty, bytes: at.bytes })
     }
@@ -140,6 +140,8 @@ impl AdtT {
                     Ok(discr) => discr,
                     // the cycle's E0391 is the report
                     Err(ErrorHandled::Reported(crate::const_eval::ValTreeCreationError::CyclicConst)) => wrapped,
+                    // (adt.rs eval_explicit_discr: a body with errors already reported them)
+                    Err(ErrorHandled::Reported(crate::const_eval::ValTreeCreationError::Tainted)) => wrapped,
                     Err(_) => { errors.push(diagnostic(prog, def, "E0080: evaluation of enum discriminant failed")); wrapped }
                 },
                 VariantDiscr::Relative(_) => {

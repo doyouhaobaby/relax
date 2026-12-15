@@ -9,11 +9,13 @@
 
 use crate::crates::{CrateUnit, HostUnit};
 pub use crate::resolve::{GraphUnit, Unified, Unify, Units};
-use relax_session::sync::Mutex;
+use relax_session::sync::{Condvar, Mutex};
+use std::sync::Arc;
 
 #[path = "unitgraph_noop.rs"]
 mod noop;
 
+#[derive(Clone)]
 pub struct BuildScript {
     /// crate index (into `Graph::crates`) of the lib the script belongs to
     pub krate: usize,
@@ -32,6 +34,8 @@ pub struct BuildScript {
     /// its package's manifest keeps it (`[package.metadata.relax] build-script = "keep"`): it runs
     /// as a Relax program, unless a host answers it (`ScriptAnswer`)
     pub kept: bool,
+    /// Its build script reads the package units of the enclosing build.
+    pub wants_units: bool,
     /// what the script is told of its profile (PROFILE, OPT_LEVEL, DEBUG): a run's builds are
     /// release's, a test's its profile's (relax-compiler run.rs)
     pub profile: crate::resolve::ScriptProfile,
@@ -80,6 +84,7 @@ pub struct Graph {
     /// the package's bin (or lib when it has none)
     pub root: usize,
     pub build_scripts: Vec<BuildScript>,
+    pub build_units: Option<String>,
     /// per crate: (manifest dir, package name, package version)
     pub pkg: Vec<(String, String, String)>,
     /// per crate: extra cfgs from its build script (`name` or `name="value"`)
@@ -89,12 +94,33 @@ pub struct Graph {
     /// libraries the build scripts link: (name, framework, named by a confined script: the run
     /// never finds it in the working folder, relax-compiler os/proc.rs `load_library_outside_cwd`)
     pub link_libs: Vec<(String, bool, bool)>,
+    /// Absolute folders from build scripts' `rustc-link-search` and `-L` in `rustc-flags`, in
+    /// declaration order. On Windows, os/proc.rs `load_library` searches them before LIB and the SDK, as
+    /// link.exe searches its /LIBPATH folders first.
+    pub link_search: Vec<String>,
+    /// Units::workspace_root
+    pub workspace_root: String,
     /// `--allow-c`: the shared library the native dependencies were linked into (native.rs)
     pub native: Option<crate::native::NativeLib>,
     pub raw: Vec<RawUnit>,
     /// `makepad check` of a package with several bins (and no --bin): every bin's crate (cargo
     /// check checks all targets); the root is the first. Empty otherwise.
     pub bins: Vec<usize>,
+}
+
+impl Graph {
+    /// An independent owner for script execution while the loader consumes crate outputs.
+    fn script_snapshot(&self) -> Self {
+        let crates = self.crates.iter().map(|c| CrateUnit { name: c.name.clone(), src_path: c.src_path.clone(),
+            edition: c.edition, features: c.features.clone(), deps: c.deps.clone(), proc_macro: c.proc_macro,
+            bin: c.bin, harness: c.harness, build_script: c.build_script, version: c.version.clone(),
+            registry: c.registry, host_only: c.host_only, host: c.host.as_ref().map(|h| HostUnit {
+                features: h.features.clone(), deps: h.deps.clone(), build_outputs: h.build_outputs.clone() }) }).collect();
+        Self { crates, root: self.root, build_scripts: self.build_scripts.clone(), build_units: self.build_units.clone(),
+            pkg: self.pkg.clone(), cfgs: self.cfgs.clone(), env: self.env.clone(), link_libs: self.link_libs.clone(),
+            link_search: self.link_search.clone(), workspace_root: self.workspace_root.clone(), native: self.native.clone(),
+            raw: self.raw.clone(), bins: self.bins.clone() }
+    }
 }
 
 /// "path+file:///a/b/platform#makepad-platform@2.0.0" -> ("/a/b/platform", "makepad-platform", "2.0.0");
@@ -145,13 +171,23 @@ pub(crate) fn parse_pkg_id(id: &str) -> (String, String, String) {
 }
 
 /// The package's unit graph from Relax's own resolution (resolve.rs): the manifests and
-/// Cargo.lock, no cargo. Read on every launch (13-43 ms for the apps); nothing to cache. `check`:
+/// Cargo.lock, no cargo. Live graph comparisons always resolve against the current VFS. `check`:
 /// `makepad check`'s graph, whose target flags are cargo check's (resolve.rs parse_check_flags),
 /// `--tests` the lib's and bins' unit tests and the integration tests, `--lib` the plain lib.
 /// `unify`: the provided crates' closures as the loader's build resolved them (resolve.rs Unify),
 /// whose features the graph's copies get; empty for a graph that binds none.
 pub fn unit_graph(sess: &std::sync::Arc<crate::Session>, workspace: &str, package: &str, cargo_flags: &[String], check: bool, unify: &[Unify]) -> Result<Units, String> {
     crate::resolve::unit_graph_for(sess, workspace, package, cargo_flags, check, unify)
+}
+
+/// Boot may reuse a stat-validated disk graph. A running domain reads the live VFS,
+/// including any files held at their pre-landing contents.
+pub fn unit_graph_cached(sess: &std::sync::Arc<crate::Session>, workspace: &str, package: &str, cargo_flags: &[String], check: bool,
+                         unify: &[Unify], cache: Option<crate::unit_cache::UnitGraphCache>) -> Result<Units, String> {
+    match cache {
+        Some(cache) => cache.unit_graph(sess, workspace, package, cargo_flags, check, unify, test_profile().unwrap_or(if check { "dev" } else { "release" })),
+        None => unit_graph(sess, workspace, package, cargo_flags, check, unify),
+    }
 }
 
 pub fn load(g: &Units, check_all_bins: bool, allow_c: bool) -> Result<Graph, String> {
@@ -305,7 +341,7 @@ pub fn load(g: &Units, check_all_bins: bool, allow_c: bool) -> Result<Graph, Str
                 }
                 let build_deps = raw.get(*bu).map(|r| r.deps.clone()).unwrap_or_default();
                 script_of_run.insert(*i, build_scripts.len());
-                build_scripts.push(BuildScript { krate: ci, also: Vec::new(), src_path: p.clone(), edition: *ed, features: f.clone(), build_deps, links_deps: Vec::new(), kept: kept_script(&pkg[ci].0), profile: crate::resolve::ScriptProfile::RUN, host: false });
+                build_scripts.push(BuildScript { krate: ci, also: Vec::new(), src_path: p.clone(), edition: *ed, features: f.clone(), build_deps, links_deps: Vec::new(), kept: kept_script(&pkg[ci].0), wants_units: wants_units(&pkg[ci].0), profile: crate::resolve::ScriptProfile::RUN, host: false });
             }
         }
         c.deps = nd;
@@ -326,7 +362,7 @@ pub fn load(g: &Units, check_all_bins: bool, allow_c: bool) -> Result<Graph, Str
         let Some(Some((p, ed, f, bu))) = run_build.get(run) else { continue };
         let build_deps = raw.get(*bu).map(|r| r.deps.clone()).unwrap_or_default();
         script_of_run.insert(run, build_scripts.len());
-        build_scripts.push(BuildScript { krate: ci, also: Vec::new(), src_path: p.clone(), edition: *ed, features: f.clone(), build_deps, links_deps: Vec::new(), kept: kept_script(&pkg[ci].0), profile: crate::resolve::ScriptProfile::RUN, host: true });
+        build_scripts.push(BuildScript { krate: ci, also: Vec::new(), src_path: p.clone(), edition: *ed, features: f.clone(), build_deps, links_deps: Vec::new(), kept: kept_script(&pkg[ci].0), wants_units: wants_units(&pkg[ci].0), profile: crate::resolve::ScriptProfile::RUN, host: true });
     }
     // a script run's dependencies on other runs: those of its package's dependencies with `links`
     for (&run, &s) in &script_of_run {
@@ -354,8 +390,6 @@ pub fn load(g: &Units, check_all_bins: bool, allow_c: bool) -> Result<Graph, Str
         if !g.bins.is_empty() {
             if let Ok(exe) = self_exe() {
                 let (pkg_dir, pkg_name, _) = &pkg[integration_tests[0]];
-                let bin_dir = target_dir.join("relax-bin");
-                let _ = std::fs::create_dir_all(&bin_dir);
                 // absolute: the wrapper runs wherever a test starts it from (its own folder, a copy)
                 let absolute = |p: &std::path::Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string();
                 let td_str = absolute(&target_dir);
@@ -370,7 +404,7 @@ pub fn load(g: &Units, check_all_bins: bool, allow_c: bool) -> Result<Graph, Str
                     if std::fs::read(path).ok().as_deref() == Some(text.as_bytes()) {
                         return;
                     }
-                    let tmp = bin_dir.join(format!(".{}.tmp{}", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
+                    let tmp = path.with_file_name(format!(".{}.tmp{}", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
                     if std::fs::write(&tmp, text).is_ok() {
                         #[cfg(unix)]
                         {
@@ -380,6 +414,27 @@ pub fn load(g: &Units, check_all_bins: bool, allow_c: bool) -> Result<Graph, Str
                         let _ = std::fs::rename(&tmp, path);
                     }
                 };
+                // a package in a mount (a git run's, devhub's overlay, a shared workspace's): its
+                // run is started with the mount its --workspace-dir is in, as a build script in a
+                // virtual folder is (`run_one`): the table, the edits folder over it and the share's
+                // name. A test's shell in a real folder gets no mount (progenv.rs `child_env`), and
+                // the binary it started could not read its own package. The wrappers of a mount are
+                // in a folder of its own: two checkouts of a shared workspace share a run dir, and
+                // one's test never starts the other's binary. (Windows: a .cmd sets no value of
+                // several lines; its binaries start from Relax std's spawn, in the test's folder.)
+                let mut mount = String::new();
+                let bin_dir = if crate::vfs::is_virtual(pkg_dir) {
+                    for (name, value) in [("RELAX_VFS", Some(crate::vfs::mounts_text().into())), ("RELAX_EDITS", std::env::var_os("RELAX_EDITS")), ("RELAX_SHARE", std::env::var_os("RELAX_SHARE"))] {
+                        match value.filter(|v| !v.is_empty()) {
+                            Some(v) => mount.push_str(&format!("{name}={}\nexport {name}\n", sh_quote(&v.to_string_lossy()))),
+                            None => mount.push_str(&format!("unset {name}\n")),
+                        }
+                    }
+                    target_dir.join("relax-bin").join(format!("m-{:016x}", fnv(mount.as_bytes(), 0xcbf29ce484222325)))
+                } else {
+                    target_dir.join("relax-bin")
+                };
+                let _ = std::fs::create_dir_all(&bin_dir);
                 for bin_name in &g.bins {
                     // the bin's run: the loader's command line before the bin's own arguments. A
                     // run no one attends, as the test's own: a panic unwinds and a compile error
@@ -412,7 +467,7 @@ pub fn load(g: &Units, check_all_bins: bool, allow_c: bool) -> Result<Graph, Str
                         put(&wrapper.with_extension("words"), &words.join("\u{1f}"));
                     } else {
                         let line: Vec<String> = words.iter().map(|w| sh_quote(w)).collect();
-                        put(&wrapper, &format!("#!/bin/sh\nunset RELAX_SELF_EXEC RELAX_SELF_EXEC_SILENT_ADDED\nRELAX_ARG0=$0\nexport RELAX_ARG0\nexec {} \"$@\"\n", line.join(" ")));
+                        put(&wrapper, &format!("#!/bin/sh\nunset RELAX_SELF_EXEC RELAX_SELF_EXEC_SILENT_ADDED\n{mount}RELAX_ARG0=$0\nexport RELAX_ARG0\nexec {} \"$@\"\n", line.join(" ")));
                     }
                     let wrapper_str = wrapper.display().to_string();
                     for &ci in &integration_tests {
@@ -441,7 +496,8 @@ pub fn load(g: &Units, check_all_bins: bool, allow_c: bool) -> Result<Graph, Str
     if bins.is_empty() && test_crates.contains(&root) && crates[root].bin {
         bins.push(root);
     }
-    Ok(Graph { crates, root, build_scripts, pkg, cfgs, env, link_libs: Vec::new(), native: None, raw, bins })
+    let build_units = build_scripts.iter().any(|bs| bs.wants_units).then(|| g.to_json());
+    Ok(Graph { crates, root, build_scripts, build_units, pkg, cfgs, env, link_libs: Vec::new(), link_search: Vec::new(), workspace_root: g.workspace_root.clone(), native: None, raw, bins })
 }
 
 /// cargo's per-package environment (CARGO_MANIFEST_DIR, CARGO_MANIFEST_PATH, CARGO_PKG_*): its
@@ -513,6 +569,10 @@ pub enum ScriptRole {
     Answered(Vec<String>),
     /// a Relax crate's own source stamp (libs/relax/self_stamp.rs): answered by `self_stamp_text`
     SelfStamp,
+    /// The compiler's source stamp, codegen parts, std digest and JIT provenance.
+    RelaxCompiler,
+    /// The pinned upstream Rust field-list generator.
+    SolidcoreFixes,
     /// to be removed from the source
     ToRemove,
 }
@@ -526,6 +586,10 @@ pub fn script_role(pkg: &str, bs: &BuildScript) -> ScriptRole {
         // Relax's crates compiled from source by a program (makepad-script-compute's non-provided
         // code reaches relax-backend): their script only writes the source stamp
         "relax-base" | "relax-lex" | "relax-session" | "relax-types" | "relax-backend" | "relax-codegen" | "relax-front" => ScriptRole::SelfStamp,
+        "relax-compiler" => ScriptRole::RelaxCompiler,
+        "makepad-csg-brep" if crate::vfs::read(&bs.src_path)
+            .is_ok_and(|bytes| is_solidcore_fixes_script(pkg, &bytes)) => ScriptRole::SolidcoreFixes,
+        "makepad-csg-brep" => ScriptRole::ToRemove,
         _ if bs.kept => ScriptRole::Artefact,
         // pkg-config probes: the libraries of the enabled features (none with dlopen)
         "wayland-sys" => {
@@ -573,6 +637,19 @@ fn kept_script(dir: &str) -> bool {
     relax_meta(dir, "build-script").as_deref() == Some("\"keep\"")
 }
 
+fn wants_units(dir: &str) -> bool {
+    relax_meta(dir, "unit-graph").as_deref() == Some("true")
+}
+
+fn set_unit_graph(cmd: &mut std::process::Command, wants_units: bool, package: &str, path: Option<&str>) -> Result<(), String> {
+    if wants_units {
+        cmd.env("RELAX_UNIT_GRAPH", path.ok_or_else(|| format!("{package}'s build script requested the unit graph, but none was supplied"))?);
+    } else {
+        cmd.env_remove("RELAX_UNIT_GRAPH");
+    }
+    Ok(())
+}
+
 /// `[package.metadata.relax] window-host = true`: the package hosts a program's windows (an
 /// app's start opens its window early, the main thread serves it, and a run that provides the
 /// crate is always hosted).
@@ -592,6 +669,13 @@ pub fn presents(dir: &str) -> bool {
 /// compiles that crate.
 pub fn export_opt_level(dir: &str) -> Option<u8> {
     relax_meta(dir, "export-opt-level")?.parse().ok()
+}
+
+/// `[package.metadata.relax] app-scope = false`: crate is synced/library-like and excluded
+/// from downstream apps' default Gandalf / `makepad check` app scope (checking the package
+/// itself still checks it in full via `run.rs` own-dir inclusion).
+pub fn app_scope_excluded(dir: &str) -> bool {
+    relax_meta(dir, "app-scope").as_deref() == Some("false")
 }
 
 /// A host's own answer to a package's build script: what the script prints (`cargo:` lines) and
@@ -626,6 +710,7 @@ pub fn register_script_answer(a: &'static ScriptAnswer) {
 
 /// The host's answer to `pkg`'s script `bs`, when the script's files read as the answer's sources.
 fn script_answer(pkg: &str, bs: &BuildScript) -> Option<&'static ScriptAnswer> {
+    relax_base::host::init();
     let a = SCRIPT_ANSWERS.lock().unwrap().iter().copied().find(|a| a.package == pkg)?;
     let folder = std::path::Path::new(&bs.src_path).parent()?;
     a.sources.iter().all(|(path, text)| crate::vfs::read_to_string(folder.join(path)).is_ok_and(|t| t == *text)).then_some(a)
@@ -676,6 +761,17 @@ pub type ScriptsDone<'a> = dyn Fn(&Graph, &[usize], &[Vec<String>], &[Vec<(Strin
 /// run of this program again (run.rs, `RELAX_RUN_NATIVE`).
 pub fn run_build_scripts(sess: &std::sync::Arc<crate::Session>, g: &mut Graph, target_dir: &str, tool: u128, native: Option<crate::native::Mode<'_>>, check_only: bool,
     native_receipt: Option<Inherit<'_>>, scripts_done: Option<&ScriptsDone<'_>>) -> Result<Option<String>, String> {
+    start_build_scripts_streaming(sess, g, target_dir, tool, native, check_only, native_receipt, scripts_done, None)
+        .map(|(receipt, _)| receipt)
+}
+
+pub type MacroClosureDone = Box<dyn FnOnce(&Graph) -> Result<(), String> + Send>;
+
+/// Runs synchronously unless the caller proved a cold boot and the cache probe
+/// finds an outstanding script. The native receipt has the same meaning in both paths.
+pub fn start_build_scripts_streaming(sess: &Arc<crate::Session>, g: &mut Graph, target_dir: &str, tool: u128,
+    native: Option<crate::native::Mode<'_>>, check_only: bool, native_receipt: Option<Inherit<'_>>,
+    scripts_done: Option<&ScriptsDone<'_>>, stream_world: Option<MacroClosureDone>) -> Result<(Option<String>, Option<ScriptStream>), String> {
     // the packages whose scripts compile or link C (native.rs): built by cargo with `--allow-c`,
     // an error naming the flag without it; Relax runs the other scripts. A check without the flag
     // reads the cfgs, env and OUT_DIR a native build already in the cache produced, so it needs
@@ -811,7 +907,7 @@ pub fn run_build_scripts(sess: &std::sync::Arc<crate::Session>, g: &mut Graph, t
     if sess.options.no_codegen {
         for bs in &g.build_scripts {
             let (_, pname, _) = &g.pkg[bs.krate];
-            if !matches!(script_role(pname, bs), ScriptRole::Native(_) | ScriptRole::SelfStamp) && !noop::script(bs, &g.raw) {
+            if !matches!(script_role(pname, bs), ScriptRole::Native(_) | ScriptRole::SelfStamp | ScriptRole::RelaxCompiler | ScriptRole::SolidcoreFixes) && !noop::script(bs, &g.raw) {
                 return Err(format!("build scripts are not supported in no-codegen mode: {} ({})", pname, bs.src_path));
             }
         }
@@ -819,9 +915,49 @@ pub fn run_build_scripts(sess: &std::sync::Arc<crate::Session>, g: &mut Graph, t
     // cargo builds the native packages (C compiles, a cold build's longest step) while Relax runs
     // the other scripts: they share nothing (each script's output is its own crate's)
     let gr: &Graph = g;
-    let meta: LinksMeta = Default::default();
+    // One file beside the native receipts, shared by all scripts that asked for it.
+    let units_path = gr.build_units.as_deref().map(|json| -> Result<String, String> {
+        let path = format!("{target_dir}/build-units-{}.json", crate::sha256::sha256_hex(json.as_bytes()));
+        if !std::path::Path::new(&path).is_file() {
+            std::fs::create_dir_all(target_dir).and_then(|_| write_atomic_text(&path, json))
+                .map_err(|e| format!("{path}: {e}"))?;
+        }
+        Ok(path)
+    }).transpose()?;
+    let batch = ScriptBatch::new(gr);
     let root = BuildRoot::new(sess, gr, target_dir, check_only, tool);
-    let (native_built, results) = std::thread::scope(|scope| {
+    let native_job = matches!(native, Some(crate::native::Mode::Build(_))) && !native_seeds.is_empty() && !prebuilt;
+    if let Some(world) = stream_world.filter(|_| !native_job && !reach.contains(&true) && !sess.options.no_codegen) {
+        let had_cache = root.build.is_dir();
+        let jobs = prepare_scripts(sess, gr, &root, &native_krates, &check_skipped, &batch, |_| true);
+        let levels = script_levels(gr, &jobs);
+        let receipts = vec![None; gr.build_scripts.len()];
+        if had_cache || !check_skipped.is_empty() {
+            execute_scripts(sess, gr, target_dir, &root, &receipts, units_path.as_deref(), &batch, &jobs, &levels, true, &|_, _| {});
+        }
+        let run_count = jobs.len();
+        let missing: Vec<_> = {
+            let runs = batch.runs.lock().unwrap();
+            jobs.into_iter().filter(|&i| runs[i].is_none()).collect()
+        };
+        if sess.options.verbose {
+            eprintln!("relax build scripts: {} answered or skipped, {} cache hits, {} pending",
+                g.build_scripts.len() - run_count, run_count - missing.len(), missing.len());
+        }
+        if let Some((scripts, lib)) = cached { apply_cached(g, &native_krates, scripts, lib); }
+        if missing.is_empty() {
+            root.finish();
+            apply_script_results(g, batch.outputs(), check_only)?;
+            return Ok((None, None));
+        }
+        let base = g.script_snapshot();
+        apply_script_results(g, batch.outputs(), check_only)?;
+        let stream = ScriptStream::start(sess.clone(), base, target_dir.to_owned(), root, units_path, batch,
+            missing, levels, check_only, world)?;
+        return Ok((None, Some(stream)));
+    }
+    let units_path = units_path.as_deref();
+    let native_built = std::thread::scope(|scope| {
         let native_job = match (native, native_seeds.is_empty()) {
             (Some(crate::native::Mode::Build(req)), false) if !prebuilt => Some(scope.spawn(|| {
                 let _z = crate::zone_alloc::compiler_thread();
@@ -839,27 +975,32 @@ pub fn run_build_scripts(sess: &std::sync::Arc<crate::Session>, g: &mut Graph, t
             _ => Vec::new(),
         };
         let receipts: Vec<Option<&str>> = reach.iter().map(|&r| if r { receipt.as_deref() } else { None }).collect();
-        let mut results = relax_scripts(sess, gr, target_dir, &root, &native_krates, &check_skipped, &receipts, &meta, &|k| world.is_empty() || world[k]);
+        let run = |first: bool| {
+            let jobs = prepare_scripts(sess, gr, &root, &native_krates, &check_skipped, &batch, |k| world.is_empty() || world[k] == first);
+            execute_scripts(sess, gr, target_dir, &root, &receipts, units_path, &batch, &jobs, &script_levels(gr, &jobs), false, &|_, _| {});
+        };
+        run(true);
         let mut _kept = None;
         if let (Some(job), Some(done)) = (&native_job, scripts_done) {
             if !job.is_finished() {
                 let (mut cfgs, mut env, mut libs) = (gr.cfgs.clone(), gr.env.clone(), gr.link_libs.clone());
+                let mut search = gr.link_search.clone();
                 let mut ok = true;
-                for (krates, r, out_dir, confined, host) in &results {
+                for (krates, r, out_dir, confined, host) in &batch.outputs() {
                     // a host side's run: its output is the macro world's own (apply_host_output),
                     // which these tables do not carry; the world starts once the scripts are done
                     let (Ok(stdout), false) = (r, *host) else { ok = false; break };
                     for &k in krates {
-                        if script_output_into(&mut cfgs, &mut env, &mut libs, &gr.pkg, k, stdout, out_dir.clone(), check_only, *confined).is_err() { ok = false; }
+                        if script_output_into(&mut cfgs, &mut env, &mut libs, &mut search, rustc_dir(gr, k), &gr.pkg, k, stdout, out_dir.clone(), check_only, *confined).is_err() { ok = false; }
                     }
                 }
                 if ok { _kept = done(gr, &native_krates, &cfgs, &env); }
             }
         }
         if !world.is_empty() {
-            results.extend(relax_scripts(sess, gr, target_dir, &root, &native_krates, &check_skipped, &receipts, &meta, &|k| !world[k]));
+            run(false);
         }
-        (native_job.map(|j| j.join().unwrap_or_else(|_| Err("--allow-c: the native build panicked".to_string()))), results)
+        native_job.map(|j| j.join().unwrap_or_else(|_| Err("--allow-c: the native build panicked".to_string())))
     });
     root.finish();
     // the package's binaries its integration tests start, and a run of this program again,
@@ -876,15 +1017,198 @@ pub fn run_build_scripts(sess: &std::sync::Arc<crate::Session>, g: &mut Graph, t
         // a check's cached build (no lib), or a child run's receipt: the same outputs cargo
         // would have produced, no cargo. A receipt's library can hold packages this program does
         // not link (a build script's run takes its parent's): their C's callbacks are not its own.
-        let own: Vec<String> = native_krates.iter().map(|&k| format!("{} {}", g.pkg[k].1, g.pkg[k].2)).collect();
-        g.native = lib.map(|mut l| {
-            l.partial = l.crates.iter().any(|c| !own.contains(c));
-            l
-        });
-        apply_native_scripts(g, scripts);
+        apply_cached(g, &native_krates, scripts, lib);
     }
-    apply_script_results(g, results, check_only)?;
-    Ok(for_bins)
+    apply_script_results(g, batch.runs.into_inner().unwrap().into_iter().flatten().collect(), check_only)?;
+    Ok((for_bins, None))
+}
+
+fn apply_cached(g: &mut Graph, native_krates: &[usize], scripts: Vec<crate::native::ScriptOut>, lib: Option<crate::native::NativeLib>) {
+    let own: Vec<String> = native_krates.iter().map(|&k| format!("{} {}", g.pkg[k].1, g.pkg[k].2)).collect();
+    g.native = lib.map(|mut l| {
+        l.partial = l.crates.iter().any(|c| !own.contains(c));
+        l
+    });
+    apply_native_scripts(g, scripts);
+}
+
+#[derive(Clone, Default)]
+pub struct CrateScriptDelta {
+    pub cfgs: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub link_libs: Vec<(String, bool, bool)>,
+    pub link_search: Vec<String>,
+}
+
+type CrateReady = Arc<dyn Fn(usize, &CrateScriptDelta) + Send + Sync>;
+type MacroReady = Box<dyn FnOnce(Result<(), String>) + Send>;
+type ScriptFailed = Arc<dyn Fn(&str) + Send + Sync>;
+
+struct StreamProgress {
+    remaining: Vec<usize>,
+    deltas: Vec<CrateScriptDelta>,
+    applied: Vec<bool>,
+    macro_done: bool,
+    error: Option<String>,
+    callbacks: Option<(CrateReady, ScriptFailed)>,
+    on_macro: Option<MacroReady>,
+}
+
+struct StreamState {
+    progress: Mutex<StreamProgress>,
+    wake: Condvar,
+}
+
+impl StreamState {
+    fn fail(&self, msg: &str) {
+        let (callback, on_macro) = {
+            let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            if p.error.is_some() { return; }
+            p.error = Some(msg.to_owned());
+            self.wake.notify_all();
+            (p.callbacks.as_ref().map(|(_, fail)| fail.clone()), p.on_macro.take())
+        };
+        if let Some(done) = on_macro { done(Err(msg.to_owned())); }
+        if let Some(fail) = callback { fail(msg); }
+    }
+
+    fn completed(&self, g: &Graph, run: &ScriptRun, check: bool) -> Result<(), String> {
+        let (krates, stdout, out, confined, host) = run;
+        let stdout = stdout.as_ref().map_err(Clone::clone)?;
+        for &ci in krates {
+            let mut delta = CrateScriptDelta::default();
+            script_output_into(std::slice::from_mut(&mut delta.cfgs), std::slice::from_mut(&mut delta.env),
+                &mut delta.link_libs, &mut delta.link_search, rustc_dir(g, ci),
+                std::slice::from_ref(&g.pkg[ci]), 0, stdout, out.clone(), check, *confined)?;
+            let ready = {
+                let mut p = self.progress.lock().unwrap();
+                // There is one target run per crate (and optionally a separate host run).
+                if !*host { p.deltas[ci] = delta; }
+                p.remaining[ci] -= 1;
+                self.wake.notify_all();
+                (p.remaining[ci] == 0).then(|| p.callbacks.as_ref().map(|(cb, _)| (cb.clone(), p.deltas[ci].clone()))).flatten()
+            };
+            if let Some((cb, delta)) = ready { cb(ci, &delta); }
+        }
+        Ok(())
+    }
+}
+
+pub struct ScriptStream {
+    state: Arc<StreamState>,
+    pending: Vec<bool>,
+    handle: Option<std::thread::JoinHandle<Result<Graph, String>>>,
+}
+
+impl ScriptStream {
+    fn start(sess: Arc<crate::Session>, mut base: Graph, target_dir: String, root: BuildRoot,
+        units_path: Option<String>, batch: ScriptBatch, missing: Vec<usize>, levels: Vec<usize>,
+        check: bool, world: MacroClosureDone) -> Result<Self, String> {
+        let names = crate::macro_reg::macro_closure_names();
+        let mut priority = vec![false; base.build_scripts.len()];
+        let mut stack: Vec<_> = missing.iter().copied().filter(|&i| {
+            let bs = &base.build_scripts[i];
+            bs.host || bs.krates().iter().any(|&ci| names.contains(&base.crates[ci].name))
+        }).collect();
+        while let Some(i) = stack.pop() {
+            if !std::mem::replace(&mut priority[i], true) { stack.extend(&base.build_scripts[i].links_deps); }
+        }
+        let n = base.crates.len();
+        let mut remaining = vec![0; n];
+        for &i in &missing { for ci in base.build_scripts[i].krates() { remaining[ci] += 1; } }
+        let pending = remaining.iter().map(|&n| n != 0).collect();
+        let state = Arc::new(StreamState { progress: Mutex::new(StreamProgress { remaining,
+            deltas: vec![Default::default(); n], applied: vec![false; n], callbacks: None, on_macro: None, macro_done: false, error: None }), wake: Condvar::new() });
+        let worker = state.clone();
+        let handle = relax_base::run_threads::spawn("run-build-scripts-stream", move || {
+            let _z = crate::zone_alloc::compiler_thread();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (first, rest): (Vec<_>, Vec<_>) = missing.into_iter().partition(|&i| priority[i]);
+                let receipts = vec![None; levels.len()];
+                let execute = |graph: &Graph, jobs: &[usize]| {
+                    execute_scripts(&sess, graph, &target_dir, &root, &receipts, units_path.as_deref(), &batch, jobs, &levels, false,
+                        &|_, run| if let Err(e) = worker.completed(graph, run, check) { worker.fail(&e); });
+                };
+                execute(&base, &first);
+                // The rest of the scripts receive the original Cargo environment,
+                // even if this crate also has a host run in the priority group.
+                // Keep only the output tables while installing the macro closure.
+                let tables = (base.cfgs.clone(), base.env.clone(), base.link_libs.clone(), base.link_search.clone());
+                apply_script_results(&mut base, batch.outputs(), check)?;
+                world(&base)?;
+                (base.cfgs, base.env, base.link_libs, base.link_search) = tables;
+                let on_macro = {
+                    let mut p = worker.progress.lock().unwrap();
+                    p.macro_done = true;
+                    worker.wake.notify_all();
+                    p.on_macro.take()
+                };
+                if let Some(done) = on_macro { done(Ok(())); }
+                execute(&base, &rest);
+                apply_script_results(&mut base, batch.runs.into_inner().unwrap().into_iter().flatten().collect(), check)?;
+                Ok(base)
+            })).unwrap_or_else(|_| Err("build-script coordinator panicked".to_owned()));
+            if let Err(e) = &result { worker.fail(e); }
+            root.finish();
+            result
+        }).map_err(|e| format!("starting build scripts: {e}"))?;
+        Ok(Self { state, pending, handle: Some(handle) })
+    }
+
+    pub fn pending_crates(&self) -> &[bool] { &self.pending }
+
+    pub fn error(&self) -> Option<String> { self.state.progress.lock().unwrap().error.clone() }
+
+    /// Replay completions that raced preload setup. A completion sees either
+    /// the installed callbacks or the snapshot taken under this same lock.
+    pub fn set_callbacks(&self, ready: CrateReady, on_macro: Option<MacroReady>, fail: ScriptFailed) {
+        let (finished, error, on_macro) = {
+            let mut p = self.state.progress.lock().unwrap();
+            p.callbacks = Some((ready.clone(), fail.clone()));
+            let finished: Vec<_> = self.pending.iter().enumerate().filter(|&(ci, pending)| *pending && p.remaining[ci] == 0)
+                .map(|(ci, _)| (ci, p.deltas[ci].clone())).collect();
+            let done = if p.macro_done || p.error.is_some() { on_macro } else { p.on_macro = on_macro; None };
+            (finished, p.error.clone(), done)
+        };
+        if let Some(done) = on_macro { done(error.clone().map_or(Ok(()), Err)); }
+        if let Some(error) = error { fail(&error); return; }
+        for (ci, delta) in finished { ready(ci, &delta); }
+    }
+
+    pub fn wait_crate(&self, g: &mut Graph, ci: usize) -> Result<(), String> {
+        let mut p = self.state.progress.lock().unwrap();
+        while p.remaining[ci] != 0 && p.error.is_none() { p = self.state.wake.wait(p).unwrap(); }
+        if let Some(e) = &p.error { return Err(e.clone()); }
+        if !std::mem::replace(&mut p.applied[ci], true) {
+            g.cfgs[ci].extend_from_slice(&p.deltas[ci].cfgs);
+            g.env[ci].extend_from_slice(&p.deltas[ci].env);
+        }
+        Ok(())
+    }
+
+    pub fn wait_macro_closure(&self) -> Result<(), String> {
+        let mut p = self.state.progress.lock().unwrap();
+        while !p.macro_done && p.error.is_none() { p = self.state.wake.wait(p).unwrap(); }
+        p.error.clone().map_or(Ok(()), Err)
+    }
+
+    pub fn finish(mut self, g: &mut Graph) -> Result<(), String> {
+        let done = self.handle.take().unwrap().join().map_err(|_| "build-script coordinator panicked".to_owned())?;
+        if let Some(e) = &self.state.progress.lock().unwrap().error { return Err(e.clone()); }
+        let done = done?;
+        g.cfgs = done.cfgs;
+        g.env = done.env;
+        g.link_libs = done.link_libs;
+        g.link_search = done.link_search;
+        for (unit, finished) in g.crates.iter_mut().zip(done.crates) { unit.host = finished.host; }
+        Ok(())
+    }
+}
+
+impl Drop for ScriptStream {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() { let _ = handle.join(); }
+    }
 }
 
 /// The native build a run takes from the run that started it, by the receipt that run wrote
@@ -997,29 +1321,46 @@ const C_NOT_RUN: &str = "its build script compiles C, which is not run without `
 const C_CALL_NOT_RUN: &str = "its build script can run C (a build-dependency of it compiles C), which is not run without `--allow-c`";
 const C_DEP_NOT_RUN: &str = "its build script was not run, for a C build script's metadata it reads";
 
-/// One table for both calls of `relax_scripts` (the macro world's scripts first).
+/// One table for all levels, including the macro world's priority scripts.
 type LinksMeta = Mutex<std::collections::HashMap<usize, Result<Vec<(String, String)>, String>>>;
 
-/// The scripts Relax runs itself (every one but the native packages' and a check's skipped
-/// ones), on the pool: (crates, stdout or error, OUT_DIR, confined) per script. A script whose package
-/// depends on `links` packages runs after their scripts, given their metadata (cargo orders the
-/// runs the same way); most graphs have no such pair and run every script at once.
-fn relax_scripts(sess: &std::sync::Arc<crate::Session>, g: &Graph, target_dir: &str, root: &BuildRoot, native_krates: &[usize], check_skipped: &[(usize, &'static str)],
-    receipts: &[Option<&str>], meta: &LinksMeta,
-    only: &(dyn Fn(usize) -> bool + Sync)) -> Vec<ScriptRun> {
-    let results: Mutex<Vec<ScriptRun>> = Mutex::new(Vec::new());
-    let done = |i: usize, r: Result<String, String>, out_dir: String, confined: bool| {
-        meta.lock().unwrap().insert(i, match &r {
-            Ok(stdout) => Ok(script_metadata(stdout)),
-            Err(_) => Err("its build script failed".to_string()),
-        });
-        results.lock().unwrap().push((g.build_scripts[i].krates(), r, out_dir, confined, g.build_scripts[i].host));
-    };
-    let unbuilt = |bs: &BuildScript| {
-        let build_dir = root.take(&format!("{}-unbuilt", script_name(g, bs)));
-        let out_dir = format!("{}/out", build_dir);
-        let _ = std::fs::create_dir_all(&out_dir);
-        out_dir
+struct ScriptBatch {
+    meta: LinksMeta,
+    runs: Mutex<Vec<Option<ScriptRun>>>,
+}
+
+impl ScriptBatch {
+    fn new(g: &Graph) -> Self {
+        Self { meta: Default::default(), runs: Mutex::new(vec![None; g.build_scripts.len()]) }
+    }
+
+    fn record(&self, i: usize, run: ScriptRun, skipped: Option<&str>) {
+        let metadata = match (&run.1, skipped) {
+            (_, Some(why)) => Err(why.to_owned()),
+            (Ok(stdout), _) => Ok(script_metadata(stdout)),
+            (Err(_), _) => Err("its build script failed".to_owned()),
+        };
+        self.meta.lock().unwrap().insert(i, metadata);
+        self.runs.lock().unwrap()[i] = Some(run);
+    }
+
+    fn outputs(&self) -> Vec<ScriptRun> {
+        self.runs.lock().unwrap().iter().flatten().cloned().collect()
+    }
+}
+
+fn unbuilt(g: &Graph, root: &BuildRoot, bs: &BuildScript) -> String {
+    let build_dir = root.take(&format!("{}-unbuilt", script_name(g, bs)));
+    let out_dir = format!("{}/out", build_dir);
+    let _ = std::fs::create_dir_all(&out_dir);
+    out_dir
+}
+
+fn prepare_scripts(sess: &Arc<crate::Session>, g: &Graph, root: &BuildRoot, native_krates: &[usize],
+    check_skipped: &[(usize, &'static str)], batch: &ScriptBatch, only: impl Fn(usize) -> bool) -> Vec<usize> {
+    let done = |i: usize, r, out_dir, confined| {
+        let bs = &g.build_scripts[i];
+        batch.record(i, (bs.krates(), r, out_dir, confined, bs.host), None);
     };
     let mut to_run: Vec<usize> = Vec::new();
     for (i, bs) in g.build_scripts.iter().enumerate() {
@@ -1027,9 +1368,7 @@ fn relax_scripts(sess: &std::sync::Arc<crate::Session>, g: &Graph, target_dir: &
             continue;
         }
         if let Some(&(_, why)) = check_skipped.iter().find(|s| s.0 == bs.krate) {
-            let out_dir = unbuilt(bs);
-            results.lock().unwrap().push((bs.krates(), Ok(String::new()), out_dir, false, bs.host));
-            meta.lock().unwrap().insert(i, Err(why.to_string()));
+            batch.record(i, (bs.krates(), Ok(String::new()), unbuilt(g, root, bs), false, bs.host), Some(why));
             continue;
         }
         let (dir, pname, ver) = &g.pkg[bs.krate];
@@ -1075,6 +1414,34 @@ fn relax_scripts(sess: &std::sync::Arc<crate::Session>, g: &Graph, target_dir: &
                 done(i, r, out_dir, false);
                 continue;
             }
+            ScriptRole::RelaxCompiler => {
+                match relax_compiler_answer(g, bs, root) {
+                    Ok((out_dir, lines)) => done(i, Ok(lines.join("\n")), out_dir, false),
+                    Err(e) => done(i, Err(e), String::new(), false),
+                }
+                continue;
+            }
+            ScriptRole::SolidcoreFixes => {
+                match render_solidcore_fixes(std::path::Path::new(dir)) {
+                    Ok((src, lines)) => {
+                        let build_dir = if crate::vfs::in_folder(dir) {
+                            root.take(&format!("{name}-answered-{:016x}", crate::sip::hash_bytes(src.as_bytes()) as u64))
+                        } else {
+                            root.take(&format!("{name}-answered"))
+                        };
+                        let out_dir = format!("{build_dir}/out");
+                        let r = write_solidcore_fixes_file(std::path::Path::new(&out_dir), &src)
+                            .map(|()| lines.join("\n"));
+                        done(i, r, out_dir, false);
+                        continue;
+                    }
+                    Err(e) if sess.options.no_codegen => {
+                        done(i, Err(e), String::new(), false);
+                        continue;
+                    }
+                    Err(_) => {} // Let the upstream script diagnose the invalid input.
+                }
+            }
             ScriptRole::Native(a) => {
                 let out_dir = format!("{}/out", root.take(&format!("{}-answered", name)));
                 let env = answer_env(sess, bs, dir, pname, ver);
@@ -1087,16 +1454,20 @@ fn relax_scripts(sess: &std::sync::Arc<crate::Session>, g: &Graph, target_dir: &
         }
         to_run.push(i);
     }
+    to_run
+}
+
+fn script_levels(g: &Graph, to_run: &[usize]) -> Vec<usize> {
     // the level of each script to run: one past the deepest `links` script of this call it takes
     // metadata from (cargo refuses a dependency cycle; the rounds end one anyway)
     let mut level = vec![0usize; g.build_scripts.len()];
     let mut in_call = vec![false; g.build_scripts.len()];
-    for &i in &to_run {
+    for &i in to_run {
         in_call[i] = true;
     }
     for _ in 0..to_run.len() {
         let mut changed = false;
-        for &i in &to_run {
+        for &i in to_run {
             let l = g.build_scripts[i].links_deps.iter().filter(|&&d| in_call[d]).map(|&d| level[d] + 1).max().unwrap_or(0);
             if l != level[i] {
                 level[i] = l;
@@ -1107,41 +1478,61 @@ fn relax_scripts(sess: &std::sync::Arc<crate::Session>, g: &Graph, target_dir: &
             break;
         }
     }
+    level
+}
+
+/// Probe mode stops at the same cache lookup a real run uses. A dependent whose
+/// metadata is still outstanding cannot be probed until its predecessor runs.
+fn execute_scripts(sess: &Arc<crate::Session>, g: &Graph, target_dir: &str, root: &BuildRoot,
+    receipts: &[Option<&str>], units_path: Option<&str>, batch: &ScriptBatch,
+    to_run: &[usize], level: &[usize], probe: bool, on_done: &(dyn Fn(usize, &ScriptRun) + Sync)) {
+    let done = |i: usize, r, out_dir, confined, skipped| {
+        let bs = &g.build_scripts[i];
+        let run = (bs.krates(), r, out_dir, confined, bs.host);
+        on_done(i, &run);
+        batch.record(i, run, skipped);
+    };
     let levels = to_run.iter().map(|&i| level[i]).max().map_or(0, |l| l + 1);
     for l in 0..levels {
         crate::pool::scope(|s| {
             for &i in to_run.iter().filter(|&&i| level[i] == l) {
                 let bs = &g.build_scripts[i];
+                if probe && bs.links_deps.iter().any(|d| to_run.contains(d) && !batch.meta.lock().unwrap().contains_key(d)) { continue; }
                 let mut cenv = g.env[bs.krate].clone();
-                match links_env(g, bs, meta) {
+                match links_env(g, bs, &batch.meta) {
                     Ok(dep_env) => cenv.extend(dep_env),
-                    // a check without `--allow-c`: a script that needed a skipped C package (aws-lc-rs
-                    // reads aws-lc-sys's DEP_ metadata) leaves its crate unconfigured, said once, not fatal
                     Err((e, true)) => {
                         eprintln!("relax check: {} (its crate is checked without the script's cfgs)", e.lines().next().unwrap_or(""));
-                        results.lock().unwrap().push((bs.krates(), Ok(String::new()), unbuilt(bs), false, bs.host));
-                        meta.lock().unwrap().insert(i, Err(C_DEP_NOT_RUN.to_string()));
+                        done(i, Ok(String::new()), unbuilt(g, root, bs), false, Some(C_DEP_NOT_RUN));
                         continue;
                     }
                     Err((e, false)) => {
-                        let out_dir = unbuilt(bs);
-                        done(i, Err(e), out_dir, false);
+                        done(i, Err(e), unbuilt(g, root, bs), false, None);
                         continue;
                     }
                 }
                 let (dir, pname, ver) = g.pkg[bs.krate].clone();
+                // the output applies to each of the script's crates, each compiled from its own folder
+                let mut link_bases: Vec<String> = Vec::new();
+                for k in bs.krates() {
+                    let base = rustc_dir(g, k);
+                    if !link_bases.iter().any(|b| b == base) {
+                        link_bases.push(base.to_string());
+                    }
+                }
                 let name = script_name(g, bs);
                 let raw = &g.raw;
+                let workspace_root = g.workspace_root.as_str();
                 let done = &done;
                 let receipt = receipts[i];
                 s.spawn(move || {
-                    let r = run_one(sess, bs, raw, &cenv, &dir, &pname, &ver, &name, target_dir, root, receipt);
-                    done(i, r.0, r.1, r.2);
+                    if let Some((r, out, confined)) = run_one(sess, bs, raw, &cenv, &dir, &link_bases, workspace_root, &pname, &ver, &name, target_dir, root, receipt, units_path, probe) {
+                        done(i, r, out, confined, None);
+                    }
                 });
             }
         });
     }
-    results.into_inner().unwrap()
 }
 
 /// The `DEP_<LINKS>_<KEY>` variables cargo gives a script (custom_build.rs build_work): the
@@ -1224,7 +1615,8 @@ fn apply_host_output(g: &mut Graph, k: usize, stdout: &str, out_dir: String, che
     let mut env = pkg_env(dir, name, ver);
     env.push(("CARGO_CRATE_NAME".to_string(), g.crates[k].name.clone()));
     let (mut cfgs, mut env) = (vec![Vec::new()], vec![env]);
-    script_output_into(&mut cfgs, &mut env, &mut g.link_libs, std::slice::from_ref(&g.pkg[k]), 0, stdout, out_dir, check_only, confined)?;
+    let link_base = rustc_dir(g, k).to_string();
+    script_output_into(&mut cfgs, &mut env, &mut g.link_libs, &mut g.link_search, &link_base, std::slice::from_ref(&g.pkg[k]), 0, stdout, out_dir, check_only, confined)?;
     if let (Some(h), Some(cfgs), Some(env)) = (g.crates[k].host.as_mut(), cfgs.pop(), env.pop()) {
         h.build_outputs = Some((cfgs, env));
     }
@@ -1241,18 +1633,47 @@ fn script_name(g: &Graph, bs: &BuildScript) -> String {
 /// One crate's share of a script's output (`stdout`, its OUT_DIR; `confined`: the script ran
 /// confined, its output checked: `confined_output_refusals`).
 fn apply_script_output(g: &mut Graph, k: usize, stdout: &str, out_dir: String, check_only: bool, confined: bool) -> Result<(), String> {
-    script_output_into(&mut g.cfgs, &mut g.env, &mut g.link_libs, &g.pkg, k, stdout, out_dir, check_only, confined)
+    let link_base = rustc_dir(g, k).to_string();
+    script_output_into(&mut g.cfgs, &mut g.env, &mut g.link_libs, &mut g.link_search, &link_base, &g.pkg, k, stdout, out_dir, check_only, confined)
 }
 
 /// A script's share of the graph: (its crates, its stdout or why it failed, its OUT_DIR, whether
 /// it ran confined, whether it is a host side's run: `BuildScript::host`).
 type ScriptRun = (Vec<usize>, Result<String, String>, String, bool, bool);
 
+/// Where cargo runs rustc and relative `-L` paths start (`path_args`). A path package whose
+/// target source is under the workspace uses the workspace root. Other targets use the package folder.
+fn rustc_dir(g: &Graph, k: usize) -> &str {
+    let krate = &g.crates[k];
+    rustc_dir_of(&krate.src_path, krate.registry, &g.pkg[k].0, &g.workspace_root)
+}
+
+fn rustc_dir_of<'a>(src_path: &str, registry: bool, pkg_dir: &'a str, workspace_root: &'a str) -> &'a str {
+    if !registry && !workspace_root.is_empty() && std::path::Path::new(src_path).starts_with(workspace_root) {
+        workspace_root
+    } else {
+        pkg_dir
+    }
+}
+
 /// apply_script_output into these tables (the graph's, or copies of them).
 #[allow(clippy::too_many_arguments)]
-fn script_output_into(cfgs: &mut [Vec<String>], env: &mut [Vec<(String, String)>], link_libs: &mut Vec<(String, bool, bool)>, pkg: &[(String, String, String)],
-    k: usize, stdout: &str, out_dir: String, check_only: bool, confined: bool) -> Result<(), String> {
+fn script_output_into(cfgs: &mut [Vec<String>], env: &mut [Vec<(String, String)>], link_libs: &mut Vec<(String, bool, bool)>, link_search: &mut Vec<String>,
+    link_base: &str, pkg: &[(String, String, String)], k: usize, stdout: &str, out_dir: String, check_only: bool, confined: bool) -> Result<(), String> {
     env[k].push(("OUT_DIR".to_string(), out_dir));
+    // Cargo passes -L through to rustc, so relative folders start in rustc's working directory.
+    let mut add_search = |value: &str| {
+        let path = match value.split_once('=') {
+            Some(("dependency" | "crate" | "native" | "framework" | "all", path)) => path,
+            _ => value,
+        };
+        if !path.is_empty() {
+            let path = std::path::Path::new(link_base).join(path).to_string_lossy().into_owned();
+            if !link_search.contains(&path) {
+                link_search.push(path);
+            }
+        }
+    };
     for line in stdout.lines() {
         let rest = match line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:")) {
             Some(r) => r,
@@ -1279,6 +1700,17 @@ fn script_output_into(cfgs: &mut [Vec<String>], env: &mut [Vec<(String, String)>
             if !link_libs.contains(&l) {
                 link_libs.push(l);
             }
+        } else if let Some(path) = rest.strip_prefix("rustc-link-search=") {
+            add_search(path);
+        } else if let Some(flags) = rest.strip_prefix("rustc-flags=") {
+            let mut words = flags.split_whitespace();
+            while let Some(word) = words.next() {
+                if let Some(path) = word.strip_prefix("-L") {
+                    add_search(if path.is_empty() { words.next().unwrap_or("") } else { path });
+                } else if word == "-l" {
+                    let _ = words.next();
+                }
+            }
         } else if let Some(e) = rest.strip_prefix("rustc-env=") {
             if let Some(i) = e.find('=') {
                 env[k].push((e[..i].to_string(), e[i + 1..].to_string()));
@@ -1302,7 +1734,7 @@ pub fn script_confined<'a>(units: impl IntoIterator<Item = &'a RawUnit>) -> bool
 /// JSON (unitgraph::load reads it back in the child); and, when its run is confined
 /// (`script_confined`), its folders (what it reads, what it never reaches), which the graph
 /// names too (`relax_script`, `script_folders`).
-fn script_units(bs: &BuildScript, raw: &[RawUnit], rewrite: Option<&noop::Rewrite>, target_dir: &str) -> (String, u64, Option<(Vec<String>, Vec<String>)>) {
+fn script_units(bs: &BuildScript, raw: &[RawUnit], rewrite: Option<&noop::Rewrite>, target_dir: &str, workspace_root: &str) -> (String, u64, Option<(Vec<String>, Vec<String>)>) {
     let _why = crate::why::enabled().then(|| crate::why::enter(crate::why::Cause::new(&bs.src_path, 1, "build-script-dependency-hash", "script_units")));
     let build_deps: Vec<_> = bs.build_deps.iter().filter(|(_, name)|
         !rewrite.is_some_and(|r| r.calls.iter().any(|(dep, _)| dep == name))).cloned().collect();
@@ -1318,7 +1750,7 @@ fn script_units(bs: &BuildScript, raw: &[RawUnit], rewrite: Option<&noop::Rewrit
         seen.push(i);
         stack.extend(raw[i].deps.iter().map(|d| d.0));
     }
-    seen.sort();
+    seen.sort_unstable();
     // compile units of build scripts: deps[0] of a run unit
     let compile: Vec<usize> = seen.iter().filter(|&&i| raw[i].run_script).filter_map(|&i| raw[i].deps.first().map(|d| d.0)).collect();
     let idx = |i: usize| seen.iter().position(|&x| x == i);
@@ -1436,7 +1868,12 @@ fn script_units(bs: &BuildScript, raw: &[RawUnit], rewrite: Option<&noop::Rewrit
         }
         None => String::new(),
     };
-    let encode = |units: &[String]| format!("{{\"version\":1,\"units\":[{}],\"roots\":[{}]{}}}", units.join(","), root, record);
+    // the workspace root its path units under it compile from (rustc_dir), written only when one
+    // is: its path already names the root, so any other graph keeps its text and its key
+    let under_root = !workspace_root.is_empty()
+        && seen.iter().any(|&i| raw[i].path_source && std::path::Path::new(&raw[i].src_path).starts_with(workspace_root));
+    let ws_record = if under_root { format!(",\"workspace_root\":{}", q(workspace_root)) } else { String::new() };
+    let encode = |units: &[String]| format!("{{\"version\":1,\"units\":[{}],\"roots\":[{}]{}{}}}", units.join(","), root, record, ws_record);
     let mut json = encode(&units);
     // Hash the logical graph and the source the child actually compiles before
     // substituting the hash-derived path. Edges/aliases affect the rerun key too.
@@ -1466,7 +1903,7 @@ fn script_folders(pkg_dir: &str, script: Option<&RawUnit>, run_dir: &str) -> (Ve
     if let Ok(t) = crate::resolve::target_dir(pkg_dir) {
         excluded.push(t);
     }
-    excluded.sort();
+    excluded.sort_unstable();
     excluded.dedup();
     (vec![read], excluded)
 }
@@ -1479,18 +1916,19 @@ const LINK_ARGS: [&str; 8] = ["rustc-link-arg", "rustc-link-arg-bins", "rustc-li
 /// such line once, with why. Its lines act here with the person's rights (the run loads the
 /// libraries they name, sets their variables in this process, walks their paths), so each is held
 /// to what the script itself reaches (`read`: its package's source, `excluded`: the folders inside
-/// it never reaches, `out_dir`, which it writes; `pkg_dir`, its package's folder, is where a
-/// relative path starts):
-/// - `rustc-link-search` (and `rustc-flags`' `-L`): a folder inside its folders;
+/// it never reaches, `out_dir`, which it writes):
+/// - `rustc-link-search` (and `rustc-flags`' `-L`): a folder inside its folders. Relative paths
+///   start in rustc's working directory (`link_base`).
 /// - `rustc-link-lib` (and `-l`): a plain name of a kind the run loads (none, dylib, framework,
 ///   static); the run never finds it in the working folder (`Graph::link_libs`);
 /// - no `rustc-link-arg`, in any of its forms;
 /// - `rustc-env`: no name that steers this process or its tools (relax-base resolve.rs
 ///   `script_env_refused`);
-/// - `rerun-if-changed`: a path inside its folders (the rerun key's walk follows no links for it);
+/// - `rerun-if-changed`: a path inside its folders. Relative paths start in the package folder
+///   (`pkg_dir`), and the rerun key's walk follows no links for them.
 /// - `cargo::` lines cargo knows; the old syntax's other keys are metadata, as cargo reads them.
 /// Its parent keeps none of an output that has any (run_one).
-fn confined_output_refusals(stdout: &str, read: &[String], excluded: &[String], out_dir: &str, pkg_dir: &str) -> Vec<String> {
+fn confined_output_refusals(stdout: &str, read: &[String], excluded: &[String], out_dir: &str, pkg_dir: &str, link_base: &str) -> Vec<String> {
     let folders = ScriptReach::new(read, excluded, out_dir);
     let mut refused: Vec<String> = Vec::new();
     for line in stdout.lines() {
@@ -1504,15 +1942,18 @@ fn confined_output_refusals(stdout: &str, read: &[String], excluded: &[String], 
         };
         let (key, value) = rest.split_once('=').unwrap_or((rest, ""));
         let why = match key {
-            "rustc-link-search" => folders.link_search(value, pkg_dir),
+            "rustc-link-search" => folders.link_search(value, link_base),
             "rustc-link-lib" => link_lib_refusal(value),
-            "rustc-flags" => folders.rustc_flags(value, pkg_dir),
+            "rustc-flags" => folders.rustc_flags(value, link_base),
             k if LINK_ARGS.contains(&k) => Some("a confined build script passes no link arguments".to_string()),
             "rustc-env" => match value.split_once('=') {
                 Some((name, _)) if !name.is_empty() => crate::resolve::script_env_refused(name).then(|| format!("`{name}`: {}", crate::resolve::SCRIPT_ENV_PRINCIPLE)),
                 _ => Some("it names no variable".to_string()),
             },
-            "rerun-if-changed" => folders.path(value, pkg_dir),
+            "rerun-if-changed" => {
+                let path = if std::path::Path::new(value).is_absolute() { value.to_string() } else { format!("{pkg_dir}/{value}") };
+                folders.path(&path)
+            }
             "rustc-cfg" | "rustc-check-cfg" | "rerun-if-env-changed" | "warning" | "error" | "metadata" => None,
             _ if new => Some("it is no instruction cargo knows".to_string()),
             _ => None,
@@ -1570,11 +2011,10 @@ impl ScriptReach {
         ScriptReach { read: all(read), excluded: all(excluded), out_dir: all(&[out_dir.to_string()]) }
     }
 
-    /// Some(why) when `path` (from `pkg_dir` when relative) lies outside the script's folders, or
+    /// Some(why) when the resolved `path` lies outside the script's folders, or
     /// inside one it never reaches; a path on disk is judged again as its links resolve.
-    fn path(&self, path: &str, pkg_dir: &str) -> Option<String> {
-        let joined = if std::path::Path::new(path).is_absolute() { path.to_string() } else { format!("{pkg_dir}/{path}") };
-        let p = crate::vfs::normalize_path(&joined);
+    fn path(&self, path: &str) -> Option<String> {
+        let p = crate::vfs::normalize_path(path);
         let mut spellings = vec![p.clone()];
         for s in [crate::vfs::on_disk(&p).into_owned(), crate::vfs::virtual_of(&p).into_owned()] {
             let s = crate::vfs::normalize_path(&s);
@@ -1606,16 +2046,16 @@ impl ScriptReach {
     }
 
     /// `rustc-link-search=[KIND=]PATH` (rustc's `-L`: a known kind before `=`, else the path).
-    fn link_search(&self, value: &str, pkg_dir: &str) -> Option<String> {
+    fn link_search(&self, value: &str, link_base: &str) -> Option<String> {
         let path = match value.split_once('=') {
             Some((kind, p)) if ["dependency", "crate", "native", "framework", "all"].contains(&kind) => p,
             _ => value,
         };
-        self.path(path, pkg_dir)
+        self.path(&std::path::Path::new(link_base).join(path).to_string_lossy())
     }
 
     /// `rustc-flags`: `-l` and `-L` alone, as cargo takes them (a value joined or the next word).
-    fn rustc_flags(&self, value: &str, pkg_dir: &str) -> Option<String> {
+    fn rustc_flags(&self, value: &str, link_base: &str) -> Option<String> {
         let mut words = value.split_whitespace();
         while let Some(w) = words.next() {
             let (flag, joined) = if w.starts_with("-l") || w.starts_with("-L") { w.split_at(2) } else { return Some(format!("`{w}`: only `-l` and `-L` are flags a build script gives")) };
@@ -1623,7 +2063,7 @@ impl ScriptReach {
             let why = match (flag, v) {
                 (_, "") => Some(format!("`{flag}` names nothing")),
                 ("-l", v) => link_lib_refusal(v),
-                (_, v) => self.link_search(v, pkg_dir),
+                (_, v) => self.link_search(v, link_base),
             };
             if why.is_some() {
                 return why;
@@ -1678,9 +2118,9 @@ fn self_exe() -> std::io::Result<std::path::PathBuf> {
 /// itself is the only process it starts. A script of a git run reads its package through the
 /// VFS (RELAX_VFS / RELAX_WORKSPACE for the child), and writes only OUT_DIR (on disk).
 #[allow(clippy::too_many_arguments)]
-fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUnit], cenv: &[(String, String)], dir: &str, pname: &str, ver: &str, name: &str, target_dir: &str, root: &BuildRoot, receipt: Option<&str>) -> (Result<String, String>, String, bool) {
+fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUnit], cenv: &[(String, String)], dir: &str, link_bases: &[String], workspace_root: &str, pname: &str, ver: &str, name: &str, target_dir: &str, root: &BuildRoot, receipt: Option<&str>, build_units: Option<&str>, probe: bool) -> Option<(Result<String, String>, String, bool)> {
     if let Err(e) = crate::vfs::read(&bs.src_path) {
-        return (Err(format!("{}: {}", bs.src_path, e)), String::new(), false);
+        return Some((Err(format!("{}: {}", bs.src_path, e)), String::new(), false));
     }
     let rewrite = noop::rewrite(bs, raw);
     if sess.runtime.profile {
@@ -1690,11 +2130,22 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
             }
         }
     }
-    let (units, h, folders) = script_units(bs, raw, rewrite.as_ref(), target_dir);
+    let (units, h, folders) = script_units(bs, raw, rewrite.as_ref(), target_dir, workspace_root);
     let confined = folders.is_some();
-    // a confined script's output acts here with the person's rights: held to its folders first
+    // a confined script's output acts here with the person's rights: held to its folders first,
+    // from every folder a relative `-L` of it starts in (one per crate it configures)
     let refusals = |output: &str, out_dir: &str| match &folders {
-        Some((read, excluded)) => confined_output_refusals(output, read, excluded, out_dir, dir),
+        Some((read, excluded)) => {
+            let mut refused: Vec<String> = Vec::new();
+            for base in link_bases {
+                for why in confined_output_refusals(output, read, excluded, out_dir, dir, base) {
+                    if !refused.contains(&why) {
+                        refused.push(why);
+                    }
+                }
+            }
+            refused
+        }
         None => Vec::new(),
     };
     let mut fh = h;
@@ -1720,7 +2171,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
                 let _ = std::fs::create_dir_all(&unit_dir);
                 let tmp = format!("{}.tmp{}-{}", path, std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
                 if std::fs::write(&tmp, content).and_then(|_| std::fs::rename(&tmp, path)).is_err() {
-                    return (Err(format!("{}: cannot write", path)), out_dir, confined);
+                    return Some((Err(format!("{}: cannot write", path)), out_dir, confined));
                 }
             }
         }
@@ -1728,7 +2179,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     let _ = std::fs::create_dir_all(&base_dir);
     let exe = match self_exe() {
         Ok(e) => e,
-        Err(e) => return (Err(format!("this executable: {e}")), out_dir, confined),
+        Err(e) => return Some((Err(format!("this executable: {e}")), out_dir, confined)),
     };
     // nesting: a build-dependency's own script runs inside a script's run, and its
     // build-dependencies' scripts inside that, as deep as the graph goes (cargo refuses a cyclic
@@ -1739,7 +2190,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     let chain = std::env::var("RELAX_SCRIPT_CHAIN").unwrap_or_default();
     let me = format!("{pname}@{ver}");
     if chain.split('>').any(|p| p == me) {
-        return (Err(format!("{}: the build script of `{}` runs again inside its own run (build-dependency cycle: {} -> {}); refused", bs.src_path, me, chain.replace('>', " -> "), me)), out_dir, confined);
+        return Some((Err(format!("{}: the build script of `{}` runs again inside its own run (build-dependency cycle: {} -> {}); refused", bs.src_path, me, chain.replace('>', " -> "), me)), out_dir, confined));
     }
     let chain = if chain.is_empty() { me } else { format!("{chain}>{me}") };
     let mut cmd = std::process::Command::new(&exe);
@@ -1789,6 +2240,13 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     // after the crate's environment, whose CARGO is the build's cargo (pkg_env). The runner
     // consumes `build-script` on entry, then marks tool calls.
     cmd.env("RUSTC", &exe).env("CARGO", &exe);
+    if let Err(e) = set_unit_graph(&mut cmd, bs.wants_units, pname, build_units) {
+        return Some((Err(e), out_dir, confined));
+    }
+    // and no compiler wrapper: a person's RUSTC_WRAPPER wraps their rustc for cargo, while a
+    // script's RUSTC here is Relax, which answers its probes itself (a caching wrapper refuses
+    // Relax as a compiler, and the script's probe failed through it)
+    cmd.env_remove("RUSTC_WRAPPER").env_remove("RUSTC_WORKSPACE_WRAPPER");
     cmd.env("CARGO_ENCODED_RUSTFLAGS", "");
     for f in &bs.features {
         cmd.env(format!("CARGO_FEATURE_{}", f.to_uppercase().replace('-', "_")), "1");
@@ -1870,24 +2328,20 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     let mut why = match standing {
         Ok(old) => {
             if sess.runtime.profile { eprintln!("relax build-script: {} cached", pname); }
-            return (Ok(old), format!("{}/out", build_dir), confined);
+            return Some((Ok(old), format!("{}/out", build_dir), confined));
         }
         Err(why) => why,
     };
-    // One run at a time makes a script's output (its OUT_DIR is one folder for every run of this
-    // run dir): the run holds `relax-claim` beside it locked while its script runs. A run
-    // that finds it held waits and takes the output the other made, where two runs started
-    // together each compiled and ran every script. The OS drops the lock with a run that dies.
+    if probe { return None; }
+    // One run at a time makes a reusable output. The claim covers all placements of this
+    // script: a holder's new declarations may move a waiter to a different build dir.
     // The script slot (this process's) comes first: a run holding the claim and waiting for a slot
     // could wait on a slot whose script's nested run waits for this claim (a package that is
     // both a dependency here and a build-dependency of another script).
-    // The run that holds it names itself in it (its pid and its owner, `claim_holder`):
-    // a waiter says whom it waits on, and a hang names its holder. A relax-runner test sat 26 min
-    // on its build-script claim, held by a hung run of another owner (11-13).
-    let _slot = script_slot();
     let claim_path = format!("{}/relax-claim", base_dir);
-    let claim = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&claim_path).ok();
-    if let Some(claim) = claim.as_ref().filter(|claim| claim.try_lock().is_err()) {
+    let mut waited = false;
+    let acquired = acquire_claim(&claim_path, CLAIM_WAIT_BUDGET, || {
+        waited = true;
         // (a silent run's stderr is its program's: the line goes to the session log alone.) Every
         // wait is kept beside the claim (relax-claim-waits, the last 20), a check's too, which
         // keeps no session log. A wait on a sibling of the same `check -p`, whose serial run never
@@ -1901,22 +2355,36 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
         } else {
             crate::progress::log(&line);
         }
-        let _ = claim.lock();
-        // (the wait can be long: the checkout's files are read again)
-        if let Some(content) = &shared {
-            content.borrow_mut().clear();
-        }
-        let (at, standing) = place();
-        build_dir = at;
-        match standing {
-            Ok(old) => {
-                if sess.runtime.profile { eprintln!("relax build-script: {} made by another run", pname); }
-                return (Ok(old), format!("{}/out", build_dir), confined);
+    });
+    let publish = matches!(acquired, ClaimAcquire::Claimed(..));
+    match &acquired {
+        ClaimAcquire::Claimed(_slot, claim) => {
+            if waited {
+                if let Some(content) = &shared {
+                    content.borrow_mut().clear();
+                }
+                let (at, standing) = place();
+                build_dir = at;
+                match standing {
+                    Ok(old) => {
+                        if sess.runtime.profile { eprintln!("relax build-script: {} made by another run", pname); }
+                        return Some((Ok(old), format!("{}/out", build_dir), confined));
+                    }
+                    Err(now) => why = now,
+                }
             }
-            Err(now) => why = now,
+            if let Some(f) = claim { name_claim(f); }
+        }
+        ClaimAcquire::Fallback(_slot, elapsed) => {
+            build_dir = match own_script_dir(root, &build_dir) {
+                Ok(own) => own,
+                Err(e) => return Some((Err(format!("build script of {pname}: cannot reserve a private output directory: {e}")), out_dir, confined)),
+            };
+            let line = format!("relax build-script: {pname} claim {claim_path} still held after {elapsed:.2?} ({}); running in isolated OUT_DIR {build_dir}/out", claim_holder(&claim_path));
+            keep_noted(&format!("{base_dir}/relax-claim-waits"), &line);
+            if sess.runtime.profile { eprintln!("{line}"); } else { crate::progress::log(&line); }
         }
     }
-    if let Some(claim) = claim.as_ref() { name_claim(claim); }
     out_dir = format!("{}/out", build_dir);
     let _ = std::fs::create_dir_all(&out_dir);
     cmd.env("OUT_DIR", &out_dir);
@@ -1925,26 +2393,35 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     let env_path = format!("{}/relax-rerun-env", build_dir);
     // an output stands with its key, written after it: a folder this run makes again holds none
     // until the run is done (a start whose inputs read the same never takes it half made)
-    let _ = std::fs::remove_file(&key_path);
-    // why this script runs again, kept beside its output (relax-rerun-why: the last 20) and shown with RELAX_PROFILE
+    if publish {
+        let _ = std::fs::remove_file(&key_path);
+        note_rerun(&build_dir, &why);
+    }
     if sess.runtime.profile { eprintln!("relax build-script: {} runs: {}", pname, why); }
-    note_rerun(&build_dir, &why);
     let started = std::time::Instant::now();
     let output = cmd.output();
     if sess.runtime.profile {
         eprintln!("relax build-script: {} executed {:.3} ms", pname, started.elapsed().as_secs_f64() * 1000.0);
     }
-    match output {
+    Some(match output {
         Ok(o) if o.status.success() => {
             let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
             let refused = refusals(&stdout, &out_dir);
             if !refused.is_empty() {
                 // nothing of it is kept, so it never stands
-                let _ = std::fs::remove_file(&key_path);
-                let _ = std::fs::remove_file(&output_path);
-                return (Err(format!("{}: the build script of `{}` ran confined and printed what a confined build script may not:\n  {}", bs.src_path, pname, refused.join("\n  "))), out_dir, confined);
+                if publish {
+                    let _ = std::fs::remove_file(&key_path);
+                    let _ = std::fs::remove_file(&output_path);
+                }
+                return Some((Err(format!("{}: the build script of `{}` ran confined and printed what a confined build script may not:\n  {}", bs.src_path, pname, refused.join("\n  "))), out_dir, confined));
             }
             let stdout = if shared.is_some() { shared_output(&stdout) } else { stdout };
+            if let Some(given) = &given {
+                say_withheld(pname, &stdout, given);
+            }
+            if !publish {
+                return Some((Ok(stdout), out_dir, confined));
+            }
             // an output that names its checkout stands for that checkout alone (`names_checkout`),
             // one that names the program that ran it for that program alone (`names_program`)
             let own = shared.is_some() && names_checkout(&stdout, &out_dir);
@@ -1958,9 +2435,6 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
                 }
             }
             let keyed = keyed_output(&stdout, own, program);
-            if let Some(given) = &given {
-                say_withheld(pname, &stdout, given);
-            }
             if let Some(key) = rerun_key(&keyed, dir, &env_key, shared.as_ref(), given.as_deref()) {
                 let _ = std::fs::write(&output_path, &stdout);
                 let _ = std::fs::write(&key_path, key);
@@ -1971,7 +2445,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
             // what the script declared names the place of its next output (`script_build_dir`)
             let declared = declared_inputs(&keyed);
             if std::fs::read_to_string(&declared_path).ok().as_deref() != Some(declared.as_str()) {
-                let _ = std::fs::write(&declared_path, &declared);
+                let _ = write_atomic_text(&declared_path, &declared);
             }
             (Ok(stdout), out_dir, confined)
         }
@@ -1994,7 +2468,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
             }
         }
         Err(e) => (Err(format!("{} (build script of {}): {}", exe.display(), name, e)), out_dir, confined),
-    }
+    })
 }
 
 /// The variables confined scripts declared (`rerun-if-env-changed`) that this environment sets and
@@ -2173,7 +2647,7 @@ fn rerun_key(output: &str, pkg_dir: &str, env_key: &str, shared: Option<&SharedC
     }
     if !any {
         // cargo: a script that names no inputs reruns when any file of its package changes
-        match (shared_content(shared, pkg_dir, true, follow), crate::vfs::identity(pkg_dir)) {
+        match (shared_content(shared, pkg_dir, true, follow), crate::vfs::package_identity(pkg_dir)) {
             (Some(c), _) => key.push_str(&format!("p c{:032x} {}\n", c, pkg_dir)),
             (None, Some(id)) => key.push_str(&format!("p {} {}\n", id, pkg_dir)),
             (None, None) => key.push_str(&format!("p {} {}\n", newest_mtime_pkg(std::path::Path::new(pkg_dir), follow), pkg_dir)),
@@ -2229,7 +2703,7 @@ fn content(p: &std::path::Path, pkg: bool, follow: bool) -> u128 {
         }
         ancestors.push(id);
         let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
-        names.sort();
+        names.sort_unstable();
         for n in names {
             let name = n.to_string_lossy();
             if pkg && (name.starts_with("target") || name.starts_with('.')) {
@@ -2331,7 +2805,7 @@ fn names_checkout(stdout: &str, out_dir: &str) -> bool {
             disks.push(crate::vfs::normalize_path(&c.to_string_lossy()));
         }
     }
-    disks.sort();
+    disks.sort_unstable();
     disks.dedup();
     if disks.iter().any(|d| stdout.contains(d.as_str())) {
         return true;
@@ -2405,7 +2879,7 @@ fn declared_inputs(output: &str) -> String {
         let rest = l.strip_prefix("cargo::").or_else(|| l.strip_prefix("cargo:")).unwrap_or("");
         rest.starts_with("rerun-if-changed=") || rest.starts_with("rerun-if-env-changed=")
     }).collect();
-    lines.sort();
+    lines.sort_unstable();
     lines.dedup();
     lines.join("\n")
 }
@@ -2433,7 +2907,7 @@ fn script_build_dir(base_dir: &str, declared: &str, key_of: &dyn Fn(&str) -> Str
     let mut others: Vec<String> = std::fs::read_dir(parent)
         .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.starts_with(&prefix)).collect())
         .unwrap_or_default();
-    others.sort();
+    others.sort_unstable();
     for other in others {
         let at = format!("{parent}/{other}");
         if at == named {
@@ -2570,7 +3044,7 @@ impl BuildRoot {
     /// The pass is over: its root names exactly what it took, and is fresh (`ROOT_UNUSED`).
     pub fn finish(&self) {
         let mut names = self.names.lock().unwrap();
-        names.1.sort();
+        names.1.sort_unstable();
         names.0 = names.1.clone();
         self.write(&names.0);
         if let Ok(f) = std::fs::File::options().write(true).open(&self.path) {
@@ -2721,6 +3195,76 @@ fn script_slot() -> ScriptSlot {
     ScriptSlot
 }
 
+/// Claim-polling budget. Taking a process-local script slot can itself wait.
+const CLAIM_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+const CLAIM_POLL_MIN: std::time::Duration = std::time::Duration::from_millis(50);
+const CLAIM_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(200);
+
+enum ClaimAcquire {
+    Claimed(ScriptSlot, Option<std::fs::File>),
+    Fallback(ScriptSlot, std::time::Duration),
+}
+
+/// Takes a slot before trying the claim, and releases the slot between attempts.
+fn acquire_claim(claim_path: &str, budget: std::time::Duration, on_first_wait: impl FnOnce()) -> ClaimAcquire {
+    let start = std::time::Instant::now();
+    let mut delay = CLAIM_POLL_MIN;
+    let mut on_first_wait = Some(on_first_wait);
+    let Ok(claim) = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(claim_path) else {
+        return ClaimAcquire::Claimed(script_slot(), None);
+    };
+    loop {
+        let slot = script_slot();
+        if claim.try_lock().is_ok() {
+            return ClaimAcquire::Claimed(slot, Some(claim));
+        }
+        drop(slot);
+        if let Some(note) = on_first_wait.take() { note(); }
+        let remaining = budget.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return ClaimAcquire::Fallback(script_slot(), start.elapsed());
+        }
+        std::thread::sleep(delay.min(remaining));
+        delay = (delay * 2).min(CLAIM_POLL_MAX);
+    }
+}
+
+/// Reserve before registering: a recycled pid can have left an output under the same name.
+/// Exit releases its use lock. A later prune can reclaim an old dir once no root names it
+/// and no process holds it.
+fn own_script_dir(root: &BuildRoot, build_dir: &str) -> std::io::Result<String> {
+    let leaf = std::path::Path::new(build_dir).file_name().and_then(|n| n.to_str()).unwrap_or("script");
+    loop {
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("{leaf}-own-{}-{seq}", std::process::id());
+        match std::fs::create_dir(root.build.join(&name)) {
+            Ok(()) => return Ok(root.take(&name)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn write_atomic_text(path: impl AsRef<std::path::Path>, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = path.as_ref();
+    loop {
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(format!(".tmp-{}-{seq}", std::process::id()));
+        let mut file = match std::fs::File::create_new(&tmp) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = file.write_all(text.as_bytes());
+        drop(file);
+        let result = written.and_then(|()| std::fs::rename(&tmp, path));
+        if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+        return result;
+    }
+}
+
 /// A lock per output path, held while that file is written.
 fn path_lock(path: &str) -> relax_session::sync::MutexGuard<'static, ()> {
     static LOCKS: Mutex<Vec<(String, &'static Mutex<()>)>> = Mutex::new(Vec::new());
@@ -2758,7 +3302,7 @@ fn self_stamp_text(pkg: &str, features: &[String]) -> String {
     put(b"relax-src-stamp 2", &mut buf);
     put(pkg.as_bytes(), &mut buf);
     let mut fs: Vec<String> = features.iter().map(|f| format!("CARGO_FEATURE_{}", f.to_uppercase().replace('-', "_"))).collect();
-    fs.sort();
+    fs.sort_unstable();
     for f in &fs {
         put(f.as_bytes(), &mut buf);
     }
@@ -2767,6 +3311,252 @@ fn self_stamp_text(pkg: &str, features: &[String]) -> String {
     let d = relax_base::sha256::sha256(&buf);
     let stamp = u128::from_le_bytes(d[..16].try_into().unwrap());
     format!("/// This crate's source stamp (libs/relax/self_stamp.rs).\npub const SRC_STAMP: u128 = 0x{:032x};\n", stamp)
+}
+
+/// The shipped std's digest uses the same relative paths and bytes as the native build.
+fn compiler_std_digest(dir: &str) -> Result<String, String> {
+    let root = format!("{dir}/std");
+    let mut files = Vec::new();
+    let mut folders = vec![String::new()];
+    while let Some(prefix) = folders.pop() {
+        let folder = format!("{root}/{prefix}");
+        for (name, is_dir) in crate::vfs::read_dir(&folder).map_err(|e| format!("{folder}: {e}"))? {
+            let rel = format!("{prefix}{name}");
+            if is_dir {
+                folders.push(format!("{rel}/"));
+            } else {
+                let path = format!("{root}/{rel}");
+                let bytes = crate::vfs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+                files.push((rel, bytes));
+            }
+        }
+    }
+    Ok(relax_base::std_digest::digest(files))
+}
+
+fn stable_pkg_stamp(name: &str, version: &str, mut features: Vec<&str>) -> u128 {
+    features.sort_unstable();
+    features.dedup();
+    let mut bytes = Vec::from(&b"relax-jit-part"[..]);
+    for part in [name, version].into_iter().chain(features) {
+        bytes.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(part.as_bytes());
+    }
+    let digest = relax_base::sha256::sha256(&bytes);
+    u128::from_le_bytes(digest[..16].try_into().unwrap())
+}
+
+/// The compiler's library closure, including the dependencies used on the host for macros.
+fn compiler_codegen_parts(g: &Graph, ci: usize, relax_dir: &std::path::Path) -> String {
+    let mut stamped = Vec::new();
+    let mut packages: crate::fxhash::HashMap<(&str, &str), Vec<&str>> = Default::default();
+    let mut seen = vec![false; g.crates.len()];
+    let mut stack = vec![ci];
+    while let Some(k) = stack.pop() {
+        let unit = &g.crates[k];
+        if std::mem::replace(&mut seen[k], true) || matches!(unit.name.as_str(), "core" | "alloc" | "std" | "proc_macro" | "test") {
+            continue;
+        }
+        stack.extend(unit.deps.iter().map(|d| d.0));
+        if let Some(host) = &unit.host {
+            stack.extend(host.deps.iter().map(|d| d.0));
+        }
+        let (dir, name, version) = &g.pkg[k];
+        if std::path::Path::new(&crate::vfs::canonical(dir)).starts_with(relax_dir) {
+            stamped.push(name.as_str());
+        } else {
+            let features = packages.entry((name, version)).or_default();
+            features.extend(unit.features.iter().map(String::as_str));
+            if let Some(host) = &unit.host {
+                features.extend(host.features.iter().map(String::as_str));
+            }
+        }
+    }
+    stamped.sort_unstable();
+    stamped.dedup();
+    let mut others: Vec<_> = packages.into_iter().map(|((name, version), features)| (name, stable_pkg_stamp(name, version, features))).collect();
+    others.sort_unstable();
+    others.dedup();
+    let mut out = String::from("pub(crate) const CODEGEN_PARTS: &[(&str, u128)] = &[\n");
+    for name in stamped {
+        let lib = if name == "relax-compiler" { "crate".to_string() } else { name.replace('-', "_") };
+        out.push_str(&format!("    ({name:?}, {lib}::SRC_STAMP),\n"));
+    }
+    for (name, stamp) in others {
+        out.push_str(&format!("    ({name:?}, 0x{stamp:032x}),\n"));
+    }
+    out.push_str("];\n");
+    out
+}
+
+fn relax_compiler_answer(g: &Graph, bs: &BuildScript, root: &BuildRoot) -> Result<(String, Vec<String>), String> {
+    let dir = &g.pkg[bs.krate].0;
+    let parent = std::path::Path::new(dir).parent().ok_or_else(|| format!("no parent for compiler directory {dir}"))?;
+    let relax = crate::vfs::canonical(&parent.to_string_lossy());
+    let src_stamp = self_stamp_text("relax-compiler", &bs.features);
+    let parts = compiler_codegen_parts(g, bs.krate, std::path::Path::new(&relax));
+    let digest = compiler_std_digest(dir)?;
+    let name = script_name(g, bs);
+    let build_dir = if crate::vfs::in_folder(dir) {
+        let mut hash = crate::sip::Sip128::new();
+        for text in [&src_stamp, &parts, &digest] {
+            hash.str(text);
+        }
+        root.take(&format!("{name}-answered-{:016x}", hash.finish128() as u64))
+    } else {
+        root.take(&format!("{name}-answered"))
+    };
+    let out_dir = format!("{build_dir}/out");
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("{out_dir}: {e}"))?;
+    for (file, text) in [("src_stamp.rs", src_stamp), ("codegen_parts.rs", parts)] {
+        let path = format!("{out_dir}/{file}");
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+            let tmp = format!("{}.tmp{}-{}", path, std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("{path}: {e}")
+            })?;
+        }
+    }
+    Ok((out_dir, vec![format!("cargo:rustc-env=RELAX_STD_DIGEST={digest}"), "cargo:rustc-env=RELAX_PROVENANCE=makepad jit-run jit jit-run".to_string()]))
+}
+
+const SOLIDCORE_FIXES_BUILD_RS_SHA256: &str =
+    "03d5f435fc971cd42b3917bfba3aa7df82d0249380c25eec014fca6699911949";
+
+fn is_solidcore_fixes_script(pkg: &str, src_bytes: &[u8]) -> bool {
+    pkg == "makepad-csg-brep" && crate::sha256::sha256_hex(src_bytes) == SOLIDCORE_FIXES_BUILD_RS_SHA256
+}
+
+// Keep these file rules and the generated text in sync with the pinned script.
+mod solidcore {
+    use std::path::Path;
+
+    /// Rust's strict and reserved keywords: a field may not be named after one.
+    const KEYWORDS: &[&str] = &[
+        "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
+        "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl",
+        "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref",
+        "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
+        "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+    ];
+
+    /// Entries of the flag directory that are not flag files and are skipped: hidden files
+    /// (`.DS_Store`, vim's `.<file>.swp`) and editor backups (`<file>~`, `<file>.swp`). Any other
+    /// entry must be a flag file, so a mistyped name still fails the build.
+    pub(super) fn is_ignored(path: &Path) -> bool {
+        let hidden_or_backup = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.') || n.ends_with('~'));
+        hidden_or_backup || path.extension().is_some_and(|e| e == "swp")
+    }
+
+    /// The flag `path` declares: its file name less `.md`, which must be a lower-case Rust
+    /// identifier (`[a-z_][a-z0-9_]*`, not `_` and not a keyword).
+    pub(super) fn flag_name(path: &Path) -> Result<&str, String> {
+        let file = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("{}: not a UTF-8 file name", path.display()))?;
+        let name = file.strip_suffix(".md").ok_or_else(|| {
+            format!(
+                "{}: every file here declares one UpstreamFixes flag and is named `<flag>.md`",
+                path.display()
+            )
+        })?;
+        let mut chars = name.chars();
+        let first_ok = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_');
+        let rest_ok = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if !first_ok || !rest_ok || name == "_" || KEYWORDS.contains(&name) {
+            return Err(format!(
+                "{}: `{name}` is not a valid flag name (a lower-case Rust identifier: \
+                 [a-z_][a-z0-9_]*, not `_` and not a keyword)",
+                path.display()
+            ));
+        }
+        Ok(name)
+    }
+
+    /// The doc lines of a flag file: its lines, ending in one newline. A doc is required (every
+    /// public field has one). CRLF line ends (a Windows checkout without the `.gitattributes`
+    /// rule, or an unpacked archive) read as LF, so the doc is the same on every checkout; a lone
+    /// carriage return is refused.
+    pub(super) fn doc_lines(path: &Path, text: &str) -> Result<Vec<String>, String> {
+        let text = text.replace("\r\n", "\n");
+        if text.contains('\r') {
+            return Err(format!(
+                "{}: a lone carriage return in a flag's doc",
+                path.display()
+            ));
+        }
+        let body = text
+            .strip_suffix('\n')
+            .ok_or_else(|| format!("{}: a flag's doc ends in one newline", path.display()))?;
+        if body.trim().is_empty() {
+            return Err(format!("{}: a flag needs its doc", path.display()));
+        }
+        Ok(body.split('\n').map(str::to_owned).collect())
+    }
+}
+
+fn render_solidcore_fixes(manifest_dir: &std::path::Path) -> Result<(String, Vec<String>), String> {
+    use std::fmt::Write as _;
+    let dir = manifest_dir.join("src/kernel/fixes");
+    let mut lines = vec!["cargo:rerun-if-changed=build.rs".into(), format!("cargo:rerun-if-changed={}", dir.display())];
+    let entries = crate::vfs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut paths: Vec<_> = entries.into_iter().map(|(name, _)| dir.join(name)).collect();
+    paths.sort();
+
+    let mut fields = String::new();
+    for path in &paths {
+        if solidcore::is_ignored(path) {
+            continue;
+        }
+        lines.push(format!("cargo:rerun-if-changed={}", path.display()));
+        let name = solidcore::flag_name(path)?;
+        let text = crate::vfs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for line in solidcore::doc_lines(path, &text)? {
+            let doc = if line.is_empty() {
+                String::new()
+            } else {
+                format!(" {line}")
+            };
+            writeln!(fields, "                #[doc = {doc:?}]").map_err(|e| e.to_string())?;
+        }
+        writeln!(fields, "                pub {name}: bool,").map_err(|e| e.to_string())?;
+    }
+    if fields.is_empty() {
+        return Err(format!("{}: no flag files", dir.display()));
+    }
+
+    let src = format!(
+        "// @generated by solidcore's build.rs from src/kernel/fixes/ (one file per flag, sorted by name).\n\
+         macro_rules! upstream_fix_fields {{\n    \
+             ($($head:tt)*) => {{\n        \
+                 upstream_fixes! {{\n            \
+                     $($head)*\n            {{\n{fields}            }}\n        \
+                 }}\n    \
+             }};\n\
+         }}\n"
+    );
+    Ok((src, lines))
+}
+
+fn write_solidcore_fixes_file(out_dir: &std::path::Path, src: &str) -> Result<(), String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+    let path = out_dir.join("upstream_fixes.rs");
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(src) { return Ok(()); }
+    write_atomic_text(&path, src).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+fn run_solidcore_fixes_native(manifest_dir: &std::path::Path, out_dir: &std::path::Path) -> Result<Vec<String>, String> {
+    let (src, lines) = render_solidcore_fixes(manifest_dir)?;
+    write_solidcore_fixes_file(out_dir, &src)?;
+    Ok(lines)
 }
 
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2826,6 +3616,39 @@ fn claim_holder(path: &str) -> String {
     match (pid, owner) {
         (Some(pid), Some(owner)) => format!("held by pid {pid} (owner {owner})"),
         _ => "held by a run that has not named itself (owner unknown)".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{confined_output_refusals, rustc_dir_of, script_output_into};
+    use std::path::Path;
+
+    #[test]
+    fn a_relative_link_search_path_starts_where_rustc_runs() {
+        assert_eq!(rustc_dir_of("/w/app/src/main.rs", false, "/w/app", "/w"), "/w", "a workspace member compiles from the root");
+        assert_eq!(rustc_dir_of("/w/inner/src/lib.rs", false, "/w/inner", "/w"), "/w", "a path dependency inside the workspace compiles from the root");
+        assert_eq!(rustc_dir_of("/out/dep/src/lib.rs", false, "/out/dep", "/w"), "/out/dep", "an external path dependency compiles from its package");
+        assert_eq!(rustc_dir_of("/reg/dep/src/lib.rs", true, "/reg/dep", "/w"), "/reg/dep", "a registry dependency compiles from its package");
+        assert_eq!(rustc_dir_of("/w/inner/src/lib.rs", true, "/w/inner", "/w"), "/w/inner", "a registry source under the workspace still uses its package");
+        assert_eq!(rustc_dir_of("/wx/src/lib.rs", false, "/wx", "/w"), "/wx", "workspace containment compares whole path components");
+        assert_eq!(rustc_dir_of("/w/app/src/main.rs", false, "/w/app", ""), "/w/app", "an unknown workspace root falls back to the package");
+
+        let mut link_search = Vec::new();
+        let pkg = [("/w/app".to_string(), "app".to_string(), "0.1.0".to_string())];
+        let output = "cargo:rustc-link-search=native=rel\ncargo::rustc-link-search=/abs\ncargo:rustc-flags=-L flagrel -l foo";
+        script_output_into(&mut [Vec::new()], &mut [Vec::new()], &mut Vec::new(), &mut link_search,
+            "/w", &pkg, 0, output, "/out".into(), false, false).unwrap();
+        let paths: Vec<_> = link_search.iter().map(Path::new).collect();
+        assert_eq!(paths, ["/w/rel", "/abs", "/w/flagrel"].map(Path::new), "both forms of -L preserve search order and resolve relative to rustc");
+
+        let read = ["/reg/dep".to_string()];
+        let refusals = |line: &str, base: &str| confined_output_refusals(line, &read, &[], "/out", "/reg/dep", base);
+        let search = "cargo:rustc-link-search=native=lib";
+        assert!(refusals(search, "/reg/dep").is_empty(), "the package-relative library folder is readable");
+        assert_eq!(refusals(search, "/w").len(), 1, "the same library folder under the workspace is outside the script's reach");
+        assert_eq!(refusals("cargo:rustc-flags=-L lib", "/w").len(), 1, "the -L flag uses the same confinement base");
+        assert!(refusals("cargo:rerun-if-changed=build.rs", "/w").is_empty(), "a rerun input stays relative to the package");
     }
 }
 
@@ -2896,6 +3719,267 @@ mod shared_script_tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    static SLOT_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn held_claim(dir: &Path) -> (String, std::fs::File) {
+        let path = dir.join("relax-claim");
+        let holder = std::fs::File::create_new(&path).unwrap();
+        holder.lock().unwrap();
+        (path.to_str().unwrap().to_owned(), holder)
+    }
+
+    #[test]
+    fn acquire_claim_reuses_fast_holder_and_releases_script_slot_while_waiting() {
+        let _serial = SLOT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("claim-reuse");
+        let (path, holder) = held_claim(&dir);
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let mut calls = 0;
+            let acquired = acquire_claim(&path, std::time::Duration::MAX, || {
+                calls += 1;
+                let _ = entered.send(());
+                let _ = released.recv();
+            });
+            (acquired, calls)
+        });
+        let _ = waiting.recv();
+        let running = *SCRIPT_RUNNING.lock().unwrap();
+        drop(holder);
+        drop(release);
+        let (acquired, calls) = worker.join().unwrap();
+        let claimed = matches!(acquired, ClaimAcquire::Claimed(_, Some(_)));
+        drop(acquired);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(running, 0, "the waiter holds no script slot while it waits");
+        assert!(claimed, "the waiter acquired the released claim");
+        assert_eq!(calls, 1, "the first miss was reported once");
+    }
+
+    #[test]
+    fn acquire_claim_falls_back_after_budget_on_held_claim() {
+        let _serial = SLOT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("claim-fallback");
+        let (path, holder) = held_claim(&dir);
+        let acquired = acquire_claim(&path, std::time::Duration::ZERO, move || drop(holder));
+        let fallback = matches!(acquired, ClaimAcquire::Fallback(_, _));
+        let running = *SCRIPT_RUNNING.lock().unwrap();
+        drop(acquired);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(fallback, "expected Fallback after the claim-polling budget, got Claimed");
+        assert_eq!(running, 1, "the fallback has its script slot");
+        assert_eq!(*SCRIPT_RUNNING.lock().unwrap(), 0, "dropping the fallback releases the slot");
+    }
+
+    #[test]
+    fn write_atomic_text_replaces_content_without_leaving_temp_files() {
+        let dir = scratch("atomic-text");
+        let path = dir.join("relax-declared");
+        write_atomic_text(path.to_str().unwrap(), "first declaration").unwrap();
+        write_atomic_text(path.to_str().unwrap(), "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>(), [path]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn compiler_graph(ws: &Path) -> Graph {
+        let unit = |dir: &str, name: &str, deps: &[usize]| {
+            let dir = crate::vfs::normalize_path(&ws.join(dir).to_string_lossy());
+            GraphUnit {
+                pkg_id: format!("path+file://{dir}#{name}@1.0.0"), src_path: format!("{dir}/src/lib.rs"),
+                name: name.replace('-', "_"), kind: vec!["lib".into()], mode: "build".into(),
+                deps: deps.iter().map(|&d| (d, String::new())).collect(), ..Default::default()
+            }
+        };
+        let compiler = "relax/compiler";
+        let script = GraphUnit {
+            kind: vec!["custom-build".into()], mode: "run-custom-build".into(),
+            src_path: ws.join(compiler).join("build.rs").display().to_string(), ..unit(compiler, "relax-compiler", &[])
+        };
+        let units = vec![
+            GraphUnit { mode: "test".into(), ..unit(compiler, "relax-compiler", &[1, 2]) },
+            unit(compiler, "relax-compiler", &[2, 3, 4]),
+            script,
+            unit("relax/base", "relax-base", &[]),
+            unit("support", "support", &[]),
+            GraphUnit { host: true, ..unit("relax/base", "relax-base", &[6, 7]) },
+            unit("helper", "helper", &[]),
+            GraphUnit { sysroot: true, ..unit("relax/compiler/std/proc_macro", "proc_macro", &[]) },
+            unit("unused", "unused", &[]),
+        ];
+        load(&Units { units, roots: vec![0], ..Default::default() }, false, false).unwrap()
+    }
+
+    fn compiler_fixture(ws: &Path) -> BuildRoot {
+        for dir in ["relax/compiler/src", "relax/compiler/std/core", "relax/base"] {
+            std::fs::create_dir_all(ws.join(dir)).unwrap();
+        }
+        std::fs::write(ws.join("relax/compiler/std/core/lib.rs"), "core").unwrap();
+        std::fs::write(ws.join("relax/compiler/std/table"), [0, 255]).unwrap();
+        BuildRoot::at(ws.join("build"), ws.display().to_string(), &["compiler"])
+    }
+
+    fn solidcore_manifest() -> Option<std::path::PathBuf> {
+        if let Some(path) = std::env::var_os("RELAX_SOLIDCORE_TEST_MANIFEST") { return Some(path.into()); }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../apps/apps/fab/brep/upstream/kernel");
+        dir.join("build.rs").is_file().then_some(dir)
+    }
+
+    #[test]
+    fn chk2_solidcore_fixes_native_byte_identical() {
+        let ws = scratch("solidcore");
+        let fixture = ws.join("fixture");
+        let flags = fixture.join("src/kernel/fixes");
+        std::fs::create_dir_all(&flags).unwrap();
+        std::fs::write(flags.join("z_2.md"), "Last.\n").unwrap();
+        std::fs::write(flags.join("a.md"), "First \"flag\".\r\n\r\nBack\\slash.\r\n").unwrap();
+        for name in [".hidden", "a.md~", "a.md.swp"] { std::fs::write(flags.join(name), "").unwrap(); }
+        let out = ws.join("out");
+        for manifest in std::iter::once(fixture.clone()).chain(solidcore_manifest()) {
+            if manifest != fixture {
+                let script = std::fs::read(manifest.join("build.rs")).unwrap();
+                assert!(is_solidcore_fixes_script("makepad-csg-brep", &script), "upstream script changed");
+            }
+            let flags = manifest.join("src/kernel/fixes");
+            let mut paths: Vec<_> = std::fs::read_dir(&flags).unwrap().map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|s| s == "md") && !p.file_name().unwrap().to_string_lossy().starts_with('.')).collect();
+            paths.sort();
+            let mut expected = vec![
+                "// @generated by solidcore's build.rs from src/kernel/fixes/ (one file per flag, sorted by name).".to_owned(),
+                "macro_rules! upstream_fix_fields {".into(), "    ($($head:tt)*) => {".into(),
+                "        upstream_fixes! {".into(), "            $($head)*".into(), "            {".into(),
+            ];
+            let mut lines = vec!["cargo:rerun-if-changed=build.rs".into(), format!("cargo:rerun-if-changed={}", flags.display())];
+            for path in paths {
+                lines.push(format!("cargo:rerun-if-changed={}", path.display()));
+                for line in std::fs::read_to_string(&path).unwrap().lines() {
+                    let doc = if line.is_empty() { String::new() } else { format!(" {line}") };
+                    expected.push(format!("                #[doc = {doc:?}]"));
+                }
+                expected.push(format!("                pub {}: bool,", path.file_stem().unwrap().to_str().unwrap()));
+            }
+            expected.extend(["            }", "        }", "    };", "}", ""].map(str::to_string));
+            assert_eq!(run_solidcore_fixes_native(&manifest, &out).unwrap(), lines);
+            let path = out.join("upstream_fixes.rs");
+            assert_eq!(std::fs::read(&path).unwrap(), expected.join("\n").as_bytes());
+            let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+            run_solidcore_fixes_native(&manifest, &out).unwrap();
+            assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), stamp);
+        }
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn chk2_solidcore_fixes_hash_mismatch_falls_back() {
+        let ws = scratch("solidcore-role");
+        let mut g = compiler_graph(&ws);
+        let bs = &mut g.build_scripts[0];
+        let path = ws.join("build.rs");
+        bs.src_path = path.to_str().unwrap().into();
+        bs.kept = false;
+        let mut bytes = if let Some(manifest) = solidcore_manifest() {
+            let bytes = std::fs::read(manifest.join("build.rs")).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(matches!(script_role("makepad-csg-brep", bs), ScriptRole::SolidcoreFixes));
+            bytes
+        } else { b"fn main() {}".to_vec() };
+        bytes[0] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(script_role("makepad-csg-brep", bs), ScriptRole::ToRemove));
+        bs.kept = true;
+        assert!(matches!(script_role("makepad-csg-brep", bs), ScriptRole::ToRemove));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(script_role("makepad-csg-brep", bs), ScriptRole::ToRemove));
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn relax_compiler_script_role_is_in_process() {
+        let ws = scratch("compiler-role");
+        let root = compiler_fixture(&ws);
+        let g = compiler_graph(&ws);
+        let bs = &g.build_scripts[0];
+        assert!(matches!(script_role("relax-compiler", bs), ScriptRole::RelaxCompiler));
+        let (out, lines) = relax_compiler_answer(&g, bs, &root).unwrap();
+        let digest = relax_base::std_digest::digest(vec![("table".into(), vec![0, 255]), ("core/lib.rs".into(), b"core".to_vec())]);
+        assert_eq!(lines, [format!("cargo:rustc-env=RELAX_STD_DIGEST={digest}"), "cargo:rustc-env=RELAX_PROVENANCE=makepad jit-run jit jit-run".to_string()]);
+        let stamp = std::fs::read_to_string(Path::new(&out).join("src_stamp.rs")).unwrap();
+        assert_eq!(stamp, self_stamp_text("relax-compiler", &bs.features));
+        let helper = stable_pkg_stamp("helper", "1.0.0", vec![]);
+        let support = stable_pkg_stamp("support", "1.0.0", vec![]);
+        let parse_stamp = |text: &str| u128::from_str_radix(text.split("0x").nth(1).unwrap().trim_end_matches(";\n"), 16).unwrap();
+        let mut stamps = vec![parse_stamp(&stamp), parse_stamp(&self_stamp_text("relax-base", &[])), helper, support];
+        stamps.sort_unstable();
+        stamps.dedup();
+        assert_eq!(stamps.len(), 4, "each package has its own stamp");
+        let parts = std::fs::read_to_string(Path::new(&out).join("codegen_parts.rs")).unwrap();
+        assert_eq!(parts, format!(concat!(
+            "pub(crate) const CODEGEN_PARTS: &[(&str, u128)] = &[\n",
+            "    (\"relax-base\", relax_base::SRC_STAMP),\n    (\"relax-compiler\", crate::SRC_STAMP),\n",
+            "    (\"helper\", 0x{:032x}),\n    (\"support\", 0x{:032x}),\n];\n"), helper, support),
+            "include the host dependency and list each package in the library closure once");
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn relax_compiler_answer_invariant_under_rs_edit() {
+        let ws = scratch("compiler-edit");
+        let root = compiler_fixture(&ws);
+        let mount = ws.join("mounted");
+        crate::vfs::mount_folder(&mount.to_string_lossy(), &ws);
+        let source = ws.join("relax/compiler/src/lib.rs");
+        let mut outputs = Vec::new();
+        for checkout in [&ws, &mount] {
+            let g = compiler_graph(checkout);
+            let answer = || {
+                let (out, lines) = relax_compiler_answer(&g, &g.build_scripts[0], &root).unwrap();
+                let stamp = std::fs::read_to_string(Path::new(&out).join("src_stamp.rs")).unwrap();
+                let parts = std::fs::read_to_string(Path::new(&out).join("codegen_parts.rs")).unwrap();
+                (out, lines, stamp, parts)
+            };
+            std::fs::write(&source, "fn f() {}\n").unwrap();
+            let before = answer();
+            std::fs::write(&source, "fn f() {} // edited\n").unwrap();
+            assert_eq!(answer(), before, "a source edit under {} keeps every output", checkout.display());
+            outputs.push(before.0);
+        }
+        assert_ne!(outputs[0], outputs[1], "the folder mount has a content-keyed output directory");
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn relax_compiler_std_edit_updates_std_digest() {
+        fn copy_tree(src: &Path, dest: &Path) {
+            std::fs::create_dir_all(dest).unwrap();
+            for (name, is_dir) in crate::vfs::read_dir(src).unwrap() {
+                if is_dir {
+                    copy_tree(&src.join(&name), &dest.join(&name));
+                } else {
+                    std::fs::write(dest.join(&name), crate::vfs::read(src.join(&name)).unwrap()).unwrap();
+                }
+            }
+        }
+        let ws = scratch("compiler-std-edit");
+        let std = ws.join("relax/compiler/std");
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("compiler/std");
+        copy_tree(&shipped, &std);
+        let root = BuildRoot::at(ws.join("build"), ws.display().to_string(), &["compiler"]);
+        let mount = ws.join("mounted");
+        crate::vfs::mount_folder(&mount.to_string_lossy(), &ws);
+        let g = compiler_graph(&mount);
+        let answer = || {
+            let (out, lines) = relax_compiler_answer(&g, &g.build_scripts[0], &root).unwrap();
+            (out, lines.into_iter().find(|l| l.starts_with("cargo:rustc-env=RELAX_STD_DIGEST=")).unwrap())
+        };
+        let before = answer();
+        std::fs::write(std.join("core/lib.rs"), "// edited std\n").unwrap();
+        let after = answer();
+        assert_ne!(after.1, before.1, "changed std bytes change RELAX_STD_DIGEST");
+        assert_ne!(after.0, before.0, "a mounted checkout retains the output of each std");
+        std::fs::remove_dir_all(ws).unwrap();
     }
 
     /// A shared workspace's script output (vfs.rs SHARE) is keyed and named by what its inputs
@@ -3045,7 +4129,26 @@ mod shared_script_tests {
         assert!(names_program(output, &out, &a) && !names_program(output, &out, &b), "a file in OUT_DIR naming it");
         let per_program = rerun_key(&keyed_output(output, false, true), &pkg, "env", None, None).unwrap();
         assert!(per_program.contains("\nx ") && declared_inputs(&keyed_output(output, false, true)).contains(PROGRAM_LINE), "its key and name hold the path: {per_program}");
+        let launch = |path| {
+            let wants_units = wants_units(&pkg);
+            let mut cmd = std::process::Command::new(&a);
+            cmd.env("RELAX_UNIT_GRAPH", "enclosing-build");
+            set_unit_graph(&mut cmd, wants_units, "pkg", Some(path)).unwrap();
+            let file = cmd.get_envs().find(|(k, _)| *k == "RELAX_UNIT_GRAPH")
+                .and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned());
+            (file, script_env_key(7, 1, cmd.get_envs(), &a))
+        };
+        // Different content-named paths when another package's features change.
+        let ordinary = (launch("before.json"), launch("after.json"));
+        std::fs::write(format!("{pkg}/Cargo.toml"), "[package.metadata.relax]\nunit-graph = true\n").unwrap();
+        let opted_in = (launch("before.json"), launch("after.json"));
+        let mut broken = Vec::new();
+        if ordinary.0.0.is_some() || ordinary.1.0.is_some() { broken.push("a script without the key must see no unit graph"); }
+        if ordinary.0.1 != ordinary.1.1 { broken.push("an unrelated feature change must preserve an ordinary script's rerun key"); }
+        if opted_in.0.0.as_deref() != Some("before.json") || opted_in.1.0.as_deref() != Some("after.json") { broken.push("an opted-in script must receive its build's unit graph"); }
+        if opted_in.0.1 == opted_in.1.1 { broken.push("a changed unit graph must change the opted-in script's rerun key"); }
         std::fs::remove_dir_all(&base).unwrap();
+        assert!(broken.is_empty(), "{}", broken.join("\n"));
     }
 
     /// `build/` keeps what the roots name: a pass names each build dir in its root before it uses
@@ -3117,6 +4220,62 @@ mod shared_script_tests {
         let use_file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(held.join("relax-use")).unwrap();
         assert!(use_file.try_lock().is_err(), "a build dir made again is use-locked again");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+#[cfg(test)]
+#[path = "../../base/tests/support/vfs_store.rs"]
+mod vfs_store;
+
+#[cfg(test)]
+mod overlay_rerun_tests {
+    use super::*;
+
+    /// An overlay edit reruns a build script: one that names no input at each edit, whiteout or
+    /// take-back of a file of its package (cargo's rule), one that names a file at each edit of
+    /// that file. A mounted store's package folder was keyed by its commit alone, which no edit
+    /// moves, so the script kept its output from before the edit; a named file's edits were keyed
+    /// by a disk time the store's paths have none of, the same at every edit after the first.
+    #[test]
+    fn an_overlay_edit_reruns_a_build_script() {
+        let fixture = super::vfs_store::Fixture::new(&[("pkg/build.rs", b"fn main() {}"), ("pkg/src/lib.rs", b"pub fn f() {}"), ("pkg/proto/a.proto", b"a")]);
+        let root = "/relax-unitgraph-overlay/m";
+        crate::vfs::mount(root, fixture.store.clone(), &fixture.commit).unwrap();
+        let edits = std::env::temp_dir().join(format!("relax-unitgraph-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&edits);
+        std::fs::create_dir_all(&edits).unwrap();
+        crate::vfs::set_edits(Some(edits.clone()));
+        let put = |rel: &str, text: &str| {
+            let p = edits.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        let pkg = format!("{root}/pkg");
+        let unnamed = || rerun_key("cargo:rustc-cfg=x\n", &pkg, "env", None, None).unwrap();
+        let named = || rerun_key("cargo:rerun-if-changed=proto/a.proto\ncargo:rustc-cfg=x\n", &pkg, "env", None, None).unwrap();
+        let (unnamed0, named0) = (unnamed(), named());
+        assert_eq!((unnamed(), named()), (unnamed0.clone(), named0.clone()), "the store's own files: one key");
+        put("pkg/src/lib.rs", "pub fn f() -> u8 { 1 }");
+        let unnamed1 = unnamed();
+        assert_ne!(unnamed1, unnamed0, "an edit of a file of its package reruns a script that names nothing");
+        assert_eq!(named(), named0, "one that names another file keeps its output");
+        put("pkg/proto/a.proto", "bb");
+        let named1 = named();
+        assert_ne!(named1, named0, "an edit of the file it names reruns it");
+        put("pkg/proto/a.proto", "ccc");
+        assert_ne!(named(), named1, "and so does each edit after it");
+        let unnamed2 = unnamed();
+        assert_ne!(unnamed2, unnamed1, "an edit of another file of the package reruns the one that names nothing again");
+        put("pkg/target/debug/out", "x");
+        put("pkg/.hidden", "x");
+        assert_eq!(unnamed(), unnamed2, "its target folder and hidden entries are not its files (cargo's rule)");
+        std::fs::write(edits.join(".makepad-run-deleted"), "pkg/build.rs\n").unwrap();
+        assert_ne!(unnamed(), unnamed2, "a file of the package taken away reruns it");
+        std::fs::remove_file(edits.join(".makepad-run-deleted")).unwrap();
+        std::fs::remove_dir_all(edits.join("pkg")).unwrap();
+        assert_eq!((unnamed(), named()), (unnamed0, named0), "every edit taken back: the store's own files again");
+        crate::vfs::set_edits(None);
+        let _ = std::fs::remove_dir_all(&edits);
     }
 }
 

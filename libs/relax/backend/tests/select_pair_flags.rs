@@ -8,14 +8,14 @@ use relax_backend::{exec::Code, rir::*};
 #[cfg(target_arch = "x86_64")]
 fn compile(f: &Func) -> Vec<u8> {
     let o = relax_session::Options::default();
-    let env = relax_backend::x64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: false };
+    let env = relax_backend::x64::Env::standalone(true);
     let c = relax_backend::x64::compile(&o, f, &env).unwrap();
     c.code[..c.text_len as usize].to_vec()
 }
 
 #[cfg(target_arch = "aarch64")]
 fn compile(f: &Func) -> Vec<u8> {
-    let env = relax_backend::arm64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: false };
+    let env = relax_backend::arm64::Env::standalone(true);
     let c = relax_backend::arm64::compile(&relax_session::Options::default(), f, &env).unwrap();
     c.code[..c.text_len as usize].to_vec()
 }
@@ -50,7 +50,10 @@ fn box_gap(k: i64) -> Func {
 
 #[test]
 fn min_and_max_of_one_compare_sit_together() {
-    let g = relax_backend::regalloc::pair_selects(&box_gap(0)).expect("the max select moves up");
+    let f = box_gap(0);
+    let mut g = std::borrow::Cow::Borrowed(&f);
+    relax_backend::regalloc::pair_selects_cow(&mut g);
+    assert!(matches!(g, std::borrow::Cow::Owned(_)), "the max select moves up");
     let sels: Vec<usize> = g.blocks[0].insts.iter().enumerate().filter(|(_, i)| matches!(i, Inst::Sel(_, c, ..) if *c == VReg(3))).map(|(k, _)| k).collect();
     assert_eq!(sels, vec![1, 2], "{:?}", g.blocks[0].insts);
     assert!(g.verify().is_ok());

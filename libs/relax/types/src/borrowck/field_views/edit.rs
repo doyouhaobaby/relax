@@ -40,14 +40,46 @@ struct StmtRange {
 struct FileView<'a> {
     prog: &'a Program,
     file: u32,
+    authored_toks: std::cell::OnceCell<Option<Vec<crate::lexer::Tok>>>,
 }
 impl<'a> FileView<'a> {
+    fn new(prog: &'a Program, file: u32) -> Self {
+        Self { prog, file, authored_toks: std::cell::OnceCell::new() }
+    }
     fn pf(&self) -> &'a crate::parser::ParsedFile { &self.prog.files[self.file as usize] }
     fn ast(&self) -> &'a Ast { &self.pf().ast }
     fn text(&self, lo: u32, hi: u32) -> String { String::from_utf8_lossy(self.pf().bytes(lo, hi)).into_owned() }
 
+    fn local_toks(&self) -> Option<&[crate::lexer::Tok]> {
+        self.authored_toks
+            .get_or_init(|| {
+                let pf = self.pf();
+                if !pf.toks.is_sparse() || pf.token_input {
+                    return None;
+                }
+                let mut v = Vec::new();
+                crate::lexer::lex(&pf.src[..pf.src_len as usize], pf.edition, &mut v).ok().map(|()| v)
+            })
+            .as_deref()
+    }
+
+    fn tok_at(&self, i: u32) -> crate::lexer::Tok {
+        if let Some(toks) = self.local_toks() {
+            return toks.get(i as usize).copied().unwrap_or(crate::lexer::Tok { kind: crate::lexer::T::Eof, lo: 0, hi: 0 });
+        }
+        self.pf().tok(i)
+    }
+
+    fn tok_str(&self, i: u32) -> &str {
+        let t = self.tok_at(i);
+        std::str::from_utf8(self.pf().bytes(t.lo, t.hi)).unwrap_or("?")
+    }
+
     /// Index of the first token starting at or after `pos` (the token table is ordered by position).
     fn tok_from(&self, pos: u32) -> u32 {
+        if let Some(toks) = self.local_toks() {
+            return toks.partition_point(|t| t.kind != crate::lexer::T::Eof && t.lo < pos) as u32;
+        }
         let pf = self.pf();
         let eof = |i: u32| pf.tok(i).kind == crate::lexer::T::Eof;
         let mut hi = 1u32;
@@ -64,15 +96,15 @@ impl<'a> FileView<'a> {
         let mut i = self.tok_from(at);
         while i > 0 {
             i -= 1;
-            if self.pf().tok_text(i) == "let" { return Some(self.pf().tok(i).lo); }
+            if self.tok_str(i) == "let" { return Some(self.tok_at(i).lo); }
         }
         None
     }
     /// The `;` token starting at or after `end`, when it is the next token.
     fn semi_after(&self, end: u32) -> Option<u32> {
         let i = self.tok_from(end);
-        let t = self.pf().tok(i);
-        (self.pf().tok_text(i) == ";").then_some(t.hi)
+        let t = self.tok_at(i);
+        (self.tok_str(i) == ";").then_some(t.hi)
     }
 
     fn stmt_ranges(&self, block: BlockId) -> Vec<StmtRange> {
@@ -81,16 +113,14 @@ impl<'a> FileView<'a> {
         for (index, stmt) in ast.stmts(block).iter().enumerate() {
             let range = match *stmt {
                 Stmt::Expr(semi, e) => {
-                    let ex = ast.expr(e);
-                    let hi = if semi { self.semi_after(ex.hi) } else { Some(ex.hi) };
-                    hi.map(|hi| (ex.lo, hi))
+                    let (lo, hi) = ast.expr_span(e);
+                    if semi { self.semi_after(hi).map(|end| (lo, end)) } else { Some((lo, hi)) }
                 }
                 Stmt::Let(row) => {
                     let l = ast.row(row);
                     match (l.init.get(), ast.pat(l.pat)) {
                         (Some(init), Pat::Ident { name, .. }) => {
-                            let ex = ast.expr(init);
-                            self.let_keyword_before(name.lo).and_then(|lo| self.semi_after(ex.hi).map(|hi| (lo, hi)))
+                            self.let_keyword_before(name.lo).and_then(|lo| self.semi_after(ast.expr_hi(init)).map(|hi| (lo, hi)))
                         }
                         _ => None,
                     }
@@ -132,23 +162,26 @@ impl<'a> FileView<'a> {
     }
     /// The expression whose extent is exactly `span`.
     fn expr_at(&self, span: Span) -> Option<(ExprId, crate::ast::Expr)> {
-        self.exprs().find(|(_, e)| e.lo == span.lo && e.hi == span.hi)
+        self.exprs().find(|(id, e)| e.lo == span.lo && self.ast().expr_hi(*id) == span.hi)
     }
     /// A place expression with no side effects to reorder: paths, fields, derefs, literal indices.
     fn is_plain(&self, e: ExprId) -> bool {
         let ast = self.ast();
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Path(_) => true,
             ExprKind::Paren(x) | ExprKind::Field(x, _) | ExprKind::TupleField(x, _) | ExprKind::Unary(UnOp::Deref, x) => self.is_plain(x),
-            ExprKind::Index(x, i) => self.is_plain(x) && matches!(ast.expr(i).kind, ExprKind::Lit(_) | ExprKind::Path(_)),
+            ExprKind::Index(x, i) => self.is_plain(x) && matches!(ast.expr(i).kind(), ExprKind::Lit(_) | ExprKind::Path(_)),
             ExprKind::AddrOf(false, _, x) => self.is_plain(x),
             _ => false,
         }
     }
     /// Expressions strictly containing `span` that lie inside `outer`, outermost last.
-    fn ancestors(&self, span: Span, outer: (u32, u32)) -> Vec<crate::ast::Expr> {
-        self.exprs().map(|(_, e)| e)
-            .filter(|e| e.lo <= span.lo && span.hi <= e.hi && (e.lo, e.hi) != (span.lo, span.hi) && outer.0 <= e.lo && e.hi <= outer.1)
+    fn ancestors(&self, span: Span, outer: (u32, u32)) -> Vec<(ExprId, crate::ast::Expr)> {
+        self.exprs()
+            .filter(|(id, e)| {
+                let hi = self.ast().expr_hi(*id);
+                e.lo <= span.lo && span.hi <= hi && (e.lo, hi) != (span.lo, span.hi) && outer.0 <= e.lo && hi <= outer.1
+            })
             .collect()
     }
     fn indent_at(&self, pos: u32) -> String {
@@ -160,9 +193,9 @@ impl<'a> FileView<'a> {
     /// Whether `name` is used as a single-segment path inside `range`.
     fn mentions(&self, range: (u32, u32), name: &str) -> bool {
         let ast = self.ast();
-        self.exprs().any(|(_, e)| {
-            range.0 <= e.lo && e.hi <= range.1
-                && matches!(e.kind, ExprKind::Path(p) if { let s = ast.segs(p.segs); s.len() == 1 && self.pf().text(s[0].name) == name })
+        self.exprs().any(|(id, e)| {
+            range.0 <= e.lo && ast.expr_hi(id) <= range.1
+                && matches!(e.kind(), ExprKind::Path(p) if { let s = ast.segs(p.segs); s.len() == 1 && self.pf().seg_text(s[0]) == name })
         })
     }
 }
@@ -170,11 +203,11 @@ impl<'a> FileView<'a> {
 /// Plan the rewrites of `records` (one `PlannedRewrite` per file).
 pub fn plan(prog: &Program, records: &[FvRecordRaw]) -> Vec<PlannedRewrite> {
     let mut files: Vec<u32> = records.iter().map(|r| r.span.file).collect();
-    files.sort();
+    files.sort_unstable();
     files.dedup();
     let mut out = Vec::new();
     for file in files {
-        let view = FileView { prog, file };
+        let view = FileView::new(prog, file);
         let mut recs: Vec<&FvRecordRaw> = records.iter().filter(|r| r.span.file == file).collect();
         recs.sort_by_key(|r| (r.span.lo, r.access.lo));
         recs.dedup_by_key(|r| (r.span.lo, r.access.lo));
@@ -210,22 +243,23 @@ fn rewrite_one(v: &FileView<'_>, r: &FvRecordRaw, n: usize) -> Result<(Vec<Edit>
 
     // extended two-phase borrows: hoist the argument that holds the access
     if let Some(prev) = &r.hoist {
-        let (_, arg) = v.expr_at(r.span).ok_or("the argument is not an expression")?;
+        let (arg_id, arg) = v.expr_at(r.span).ok_or("the argument is not an expression")?;
         for p in prev {
             let (e, _) = v.expr_at(*p).ok_or("an earlier argument is not an expression")?;
             if !v.is_plain(e) { return Err("the argument cannot be evaluated before the call (earlier arguments are not plain places)"); }
         }
         // evaluated unconditionally and once before the call: only calls, parentheses and
         // reference/field forms between the statement and the argument
-        let allowed = |e: &crate::ast::Expr| matches!(e.kind, ExprKind::Call(..) | ExprKind::MethodCall(..) | ExprKind::Paren(_) | ExprKind::AddrOf(..)
+        let allowed = |e: &crate::ast::Expr| matches!(e.kind(), ExprKind::Call(..) | ExprKind::MethodCall(..) | ExprKind::Paren(_) | ExprKind::AddrOf(..)
             | ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Unary(UnOp::Deref, _) | ExprKind::Assign(..));
-        if !v.ancestors(r.span, (stmt.lo, stmt.hi)).iter().all(allowed) {
+        if !v.ancestors(r.span, (stmt.lo, stmt.hi)).iter().all(|(_, e)| allowed(e)) {
             return Err("the argument is evaluated conditionally (closure, branch, loop or short-circuit around it)");
         }
-        let text = v.text(arg.lo, arg.hi);
+        let arg_hi = ast.expr_hi(arg_id);
+        let text = v.text(arg.lo, arg_hi);
         return Ok((vec![
             Edit { lo: stmt.lo, hi: stmt.lo, text: format!("let {tmp} = {text};\n{indent}") },
-            Edit { lo: arg.lo, hi: arg.hi, text: tmp },
+            Edit { lo: arg.lo, hi: arg_hi, text: tmp },
         ], "the argument is evaluated into a local before the statement".to_string()));
     }
 
@@ -233,9 +267,10 @@ fn rewrite_one(v: &FileView<'_>, r: &FvRecordRaw, n: usize) -> Result<(Vec<Edit>
     let (borrow_id, _) = v.expr_at(r.span).ok_or("the borrow is not an expression")?;
     let borrow_id = v.unparen(borrow_id);
     let borrow = *ast.expr(borrow_id);
-    let (place_id, place) = match borrow.kind { ExprKind::AddrOf(false, _, x) => (x, *ast.expr(x)), _ => (borrow_id, borrow) };
+    let (place_id, place) = match borrow.kind() { ExprKind::AddrOf(false, _, x) => (x, *ast.expr(x)), _ => (borrow_id, borrow) };
     if !v.is_plain(place_id) { return Err("the place is not a plain place path"); }
-    let place_text = v.text(place.lo, place.hi);
+    let place_hi = ast.expr_hi(place_id);
+    let place_text = v.text(place.lo, place_hi);
 
     // `let r = &[mut] P;` .. <conflicting statement> .. uses of `r`: borrow again after the conflict
     let stmts = ast.stmts(stmt.block);
@@ -244,12 +279,12 @@ fn rewrite_one(v: &FileView<'_>, r: &FvRecordRaw, n: usize) -> Result<(Vec<Edit>
         if let (Some(init), Pat::Ident { by_ref: false, mutbl: false, name, sub }) = (l.init.get(), ast.pat(l.pat)) {
             if sub.is_none() {
                 let init_e = ast.expr(init);
-                if init_e.lo <= r.span.lo && r.span.hi <= init_e.hi && matches!(init_e.kind, ExprKind::AddrOf(false, _, x) if v.is_plain(x)) {
+                if init_e.lo <= r.span.lo && r.span.hi <= ast.expr_hi(init) && matches!(init_e.kind(), ExprKind::AddrOf(false, _, x) if v.is_plain(x)) {
                     let bound = v.pf().text(*name).to_string();
                     let access = v.stmt_ranges(stmt.block).into_iter().find(|s| s.index > stmt.index && s.lo <= r.access.lo && r.access.hi <= s.hi)
                         .ok_or("the conflicting statement is not later in the same block")?;
                     if v.mentions((access.lo, access.hi), &bound) { return Err("the conflicting statement uses the borrow"); }
-                    let init_text = v.text(init_e.lo, init_e.hi);
+                    let init_text = v.text(init_e.lo, ast.expr_hi(init));
                     let indent = v.indent_at(access.lo);
                     return Ok((vec![Edit { lo: access.hi, hi: access.hi, text: format!("\n{indent}let {bound} = {init_text};") }],
                         format!("`{place_text}` borrowed again after the conflicting statement")));
@@ -260,11 +295,11 @@ fn rewrite_one(v: &FileView<'_>, r: &FvRecordRaw, n: usize) -> Result<(Vec<Edit>
     }
     if !r.default { return Err("the place has no Default (needs the split-into-free-fn rewrite)"); }
     // the place occurs once in the statement, inside the borrow
-    let occurrences = v.exprs().filter(|(id, e)| stmt.lo <= e.lo && e.hi <= stmt.hi && !matches!(e.kind, ExprKind::Paren(_)) && v.is_plain(*id) && v.same_place(*id, place_id)).count();
+    let occurrences = v.exprs().filter(|(id, e)| stmt.lo <= e.lo && ast.expr_hi(*id) <= stmt.hi && !matches!(e.kind(), ExprKind::Paren(_)) && v.is_plain(*id) && v.same_place(*id, place_id)).count();
     if occurrences != 1 { return Err("the place occurs more than once in the statement"); }
     Ok((vec![
         Edit { lo: stmt.lo, hi: stmt.lo, text: format!("let mut {tmp} = std::mem::take(&mut {place_text});\n{indent}") },
-        Edit { lo: place.lo, hi: place.hi, text: tmp.clone() },
+        Edit { lo: place.lo, hi: place_hi, text: tmp.clone() },
         Edit { lo: stmt.hi, hi: stmt.hi, text: format!("\n{indent}{place_text} = {tmp};") },
     ], format!("`{place_text}` moved out around the statement (mem::take)")))
 }
@@ -285,7 +320,7 @@ pub fn plan_relaxed(prog: &Program, records: &[super::RelaxedRecord]) -> Vec<cra
                     let (l, c) = prog.files[span.file as usize].line_col(span.lo);
                     format!("{}:{}:{}", prog.file_paths[span.file as usize], l, c)
                 };
-                let view = FileView { prog, file: p.loan.file };
+                let view = FileView::new(prog, p.loan.file);
                 let planned = match p.lookup {
                     Some(lookup) if lookup.call.file == p.loan.file => relookup(&view, lookup),
                     Some(_) => Err("the lookup is in another file"),
@@ -306,7 +341,7 @@ pub fn plan_relaxed(prog: &Program, records: &[super::RelaxedRecord]) -> Vec<cra
                     let (l, c) = prog.files[span.file as usize].line_col(span.lo);
                     format!("{}:{}:{}", prog.file_paths[span.file as usize], l, c)
                 };
-                let view = FileView { prog, file: d.second.file };
+                let view = FileView::new(prog, d.second.file);
                 let planned = if d.first.file != d.second.file { Err("the borrows are in different files") } else { disjoint_rewrite(&view, d) };
                 let (fix, how) = match planned {
                     Ok((edits, what)) => (Some((prog.file_paths[d.second.file as usize].clone(), edits)), format!("will write: {what}")),
@@ -335,9 +370,9 @@ fn disjoint_rewrite(v: &FileView<'_>, d: &super::DisjointRecord) -> Result<(Vec<
     if d.second.hi > v.pf().src_len || d.first.hi > v.pf().src_len { return Err("inside a macro expansion"); }
     // `let name = &mut base[index];` holding the index expression at `span`
     let borrow_let = |span: Span| -> Result<(StmtRange, String, ExprId, ExprId), &'static str> {
-        let (index_id, index) = v.exprs().find(|(_, e)| e.lo == span.lo && e.hi == span.hi && matches!(e.kind, ExprKind::Index(..)))
+        let (index_id, index) = v.exprs().find(|(id, e)| e.lo == span.lo && ast.expr_hi(*id) == span.hi && matches!(e.kind(), ExprKind::Index(..)))
             .ok_or("the borrow is not an index expression")?;
-        let ExprKind::Index(base, i) = index.kind else { unreachable!() };
+        let ExprKind::Index(base, i) = index.kind() else { unreachable!() };
         let stmt = v.enclosing_stmt(span).ok_or("the borrow is not inside a plain statement")?;
         let Stmt::Let(row) = ast.stmts(stmt.block)[stmt.index] else { return Err("the borrow is not a `let`") };
         let l = ast.row(row);
@@ -345,7 +380,7 @@ fn disjoint_rewrite(v: &FileView<'_>, d: &super::DisjointRecord) -> Result<(Vec<
             return Err("the `let` is not `let <name> = ..;`");
         };
         if sub.is_some() { return Err("the `let` is not `let <name> = ..;`"); }
-        if !matches!(ast.expr(v.unparen(init)).kind, ExprKind::AddrOf(false, true, x) if v.unparen(x) == index_id) { return Err("the `let` does not bind `&mut base[index]`"); }
+        if !matches!(ast.expr(v.unparen(init)).kind(), ExprKind::AddrOf(false, true, x) if v.unparen(x) == index_id) { return Err("the `let` does not bind `&mut base[index]`"); }
         let name = format!("{}{}", if mutbl { "mut " } else { "" }, v.pf().text(name));
         Ok((stmt, name, base, i))
     };
@@ -354,7 +389,7 @@ fn disjoint_rewrite(v: &FileView<'_>, d: &super::DisjointRecord) -> Result<(Vec<
     if s1.block.0 != s2.block.0 || s2.index != s1.index + 1 { return Err("the two borrows are not consecutive `let`s"); }
     if !v.simple_place(base1) || !v.same_place(base1, base2) { return Err("the container is not the same plain place"); }
     if !v.simple_index(i1) || !v.simple_index(i2) { return Err("an index is not a side-effect-free expression"); }
-    let text = |e: ExprId| { let x = ast.expr(e); v.text(x.lo, x.hi) };
+    let text = |e: ExprId| { let (lo, hi) = ast.expr_span(e); v.text(lo, hi) };
     let base = text(base1);
     let call = format!("let [{a}, {b}] = {base}.get_disjoint_mut([{}, {}]).unwrap();", text(i1), text(i2));
     Ok((vec![Edit { lo: s1.lo, hi: s2.hi, text: call }], format!("`{base}.get_disjoint_mut([..]).unwrap()` borrows both elements")))
@@ -372,21 +407,22 @@ fn relookup(v: &FileView<'_>, lookup: super::Lookup) -> Result<(Vec<Edit>, Strin
     let (call_id, _) = v.expr_at(lookup.call)
         .ok_or("the lookup is not a method call expression")?;
     let call_id = v.unparen(call_id);
-    let ExprKind::MethodCall(recv, row) = ast.expr(call_id).kind else { return Err("the lookup is not a method call") };
+    let ExprKind::MethodCall(recv, row) = ast.expr(call_id).kind() else { return Err("the lookup is not a method call") };
     let row = ast.row(row);
     let args = ast.list(row.args);
     if args.len() != 1 || !v.simple_place(recv) || !v.simple_key(args[0]) { return Err("the map or the key is not a plain place"); }
     let method = if lookup.mutable { "get_mut" } else { "get" };
-    if v.pf().text(row.name) != method { return Err("the lookup is written through another method"); }
-    let (r, k) = (v.text(ast.expr(recv).lo, ast.expr(recv).hi), v.text(ast.expr(args[0]).lo, ast.expr(args[0]).hi));
+    if v.pf().seg_text(row.seg) != method { return Err("the lookup is written through another method"); }
+    let (r, k) = (v.text(ast.expr(recv).lo, ast.expr_hi(recv)), v.text(ast.expr(args[0]).lo, ast.expr_hi(args[0])));
     let contains = format!("{r}.contains_key({k})");
     let again = |name: &str, mutbl: bool| format!("let {}{name} = {r}.{method}({k}).unwrap();", if mutbl { "mut " } else { "" });
     // `Some(name)` / `Some(mut name)` with a by-value binding
     let some_binding = |pat: crate::ast::PatId| -> Option<(String, bool)> {
-        let crate::ast::Pat::TupleStruct(path, ps) = *ast.pat(pat) else { return None };
-        let segs = ast.segs(path.segs);
-        if v.pf().text(segs.last()?.name) != "Some" { return None; }
-        let [p] = ast.list(ps) else { return None };
+        let crate::ast::Pat::TupleStruct(r) = *ast.pat(pat) else { return None };
+        let row = ast.row(r);
+        let segs = ast.segs(row.path.segs);
+        if v.pf().seg_text(*segs.last()?) != "Some" { return None; }
+        let [p] = ast.list(row.fields) else { return None };
         match *ast.pat(*p) {
             crate::ast::Pat::Ident { by_ref: false, mutbl, name, sub } if sub.is_none() => Some((v.pf().text(name).to_string(), mutbl)),
             _ => None,
@@ -397,15 +433,15 @@ fn relookup(v: &FileView<'_>, lookup: super::Lookup) -> Result<(Vec<Edit>, Strin
     let is_none = |pat: crate::ast::PatId| match *ast.pat(pat) {
         crate::ast::Pat::Wild => true,
         crate::ast::Pat::Ident { by_ref: false, mutbl: false, name, sub } if sub.is_none() => v.pf().text(name) == "None",
-        crate::ast::Pat::Path(path) => ast.segs(path.segs).last().is_some_and(|s| v.pf().text(s.name) == "None"),
+        crate::ast::Pat::Path(path) => ast.segs(path.segs).last().is_some_and(|s| v.pf().seg_text(*s) == "None"),
         _ => false,
     };
     for (id, e) in v.exprs() {
-        match e.kind {
+        match e.kind() {
             // `if let Some(v) = <call> { .. }`: the `let` is the whole condition
             ExprKind::Let(pat, scrut) if v.unparen(scrut) == call_id => {
                 let (name, mutbl) = some_binding(pat).ok_or("the pattern is not `Some(<binding>)`")?;
-                let (_, then) = v.exprs().find_map(|(_, x)| match x.kind { ExprKind::If(c, t, _) if c == id => Some((c, t)), _ => None })
+                let (_, then) = v.exprs().find_map(|(_, x)| match x.kind() { ExprKind::If(c, t, _) if c == id => Some((c, t)), _ => None })
                     .ok_or("the `let` is not the whole condition of an `if`")?;
                 let open = ast.block(then).lo;
                 if v.pf().bytes(open, open + 1) != b"{" { return Err("the block does not start at its brace"); }
@@ -414,7 +450,7 @@ fn relookup(v: &FileView<'_>, lookup: super::Lookup) -> Result<(Vec<Edit>, Strin
                 let first_lo = v.pf().tok(first).lo;
                 let lead = if v.pf().line_col(first_lo).0 > v.pf().line_col(open).0 { format!("\n{}", v.indent_at(first_lo)) } else { " ".to_string() };
                 return Ok((vec![
-                    Edit { lo: e.lo, hi: e.hi, text: contains.clone() },
+                    Edit { lo: e.lo, hi: ast.expr_hi(id), text: contains.clone() },
                     Edit { lo: open + 1, hi: open + 1, text: format!("{lead}{}", again(&name, mutbl)) },
                 ], format!("`{contains}` before a second `{method}` on the hit path (re-lookup)")));
             }
@@ -426,13 +462,13 @@ fn relookup(v: &FileView<'_>, lookup: super::Lookup) -> Result<(Vec<Edit>, Strin
                     else { return Err("the arms are not `Some(<binding>)` and `None`") };
                 let (name, mutbl) = some_binding(hit.pat).unwrap();
                 // the match is a whole expression (not the receiver of `.`, `?` or `[`)
-                let next = v.tok_from(e.hi);
+                let next = v.tok_from(ast.expr_hi(id));
                 if matches!(v.pf().tok_text(next), "." | "?" | "[") { return Err("the match is used as a receiver"); }
-                let body = |a: &crate::ast::Arm| { let b = ast.expr(a.body); v.text(b.lo, b.hi) };
+                let body = |a: &crate::ast::Arm| { let (lo, hi) = ast.expr_span(a.body); v.text(lo, hi) };
                 // a block arm is the `else` block itself
-                let miss_block = matches!(ast.expr(miss.body).kind, ExprKind::Block(_, l) if l.get().is_none());
+                let miss_block = matches!(ast.expr(miss.body).kind(), ExprKind::Block(_, l) if l.get().is_none());
                 let otherwise = if miss_block { body(miss) } else { format!("{{ {} }}", body(miss)) };
-                return Ok((vec![Edit { lo: e.lo, hi: e.hi,
+                return Ok((vec![Edit { lo: e.lo, hi: ast.expr_hi(id),
                     text: format!("if {contains} {{ {} {} }} else {otherwise}", again(&name, mutbl), body(hit)) }],
                     format!("`{contains}` before a second `{method}` on the hit path (re-lookup)")));
             }
@@ -444,13 +480,13 @@ fn relookup(v: &FileView<'_>, lookup: super::Lookup) -> Result<(Vec<Edit>, Strin
 
 impl FileView<'_> {
     fn unparen(&self, mut e: ExprId) -> ExprId {
-        while let ExprKind::Paren(x) = self.ast().expr(e).kind { e = x; }
+        while let ExprKind::Paren(x) = self.ast().expr(e).kind() { e = x; }
         e
     }
     /// A place written as a path with fields (`map`, `self.cache.map`): evaluated again it is the
     /// same place, with no call (no index, no explicit deref).
     fn simple_place(&self, e: ExprId) -> bool {
-        match self.ast().expr(e).kind {
+        match self.ast().expr(e).kind() {
             ExprKind::Path(p) => self.ast().qself(&p).is_none(),
             ExprKind::Field(x, _) | ExprKind::TupleField(x, _) | ExprKind::Paren(x) => self.simple_place(x),
             _ => false,
@@ -458,7 +494,7 @@ impl FileView<'_> {
     }
     /// An index without side effects: a simple place, a literal, `+` / `-` of those.
     fn simple_index(&self, e: ExprId) -> bool {
-        match self.ast().expr(e).kind {
+        match self.ast().expr(e).kind() {
             ExprKind::Lit(_) => true,
             ExprKind::Paren(x) => self.simple_index(x),
             ExprKind::Binary(crate::ast::BinOp::Add | crate::ast::BinOp::Sub, x, y) => self.simple_index(x) && self.simple_index(y),
@@ -467,7 +503,7 @@ impl FileView<'_> {
     }
     /// A lookup key: a simple place or a literal, possibly borrowed (`&k`, `&self.id`, `&3`, `"a"`).
     fn simple_key(&self, e: ExprId) -> bool {
-        match self.ast().expr(e).kind {
+        match self.ast().expr(e).kind() {
             ExprKind::Lit(_) => true,
             ExprKind::AddrOf(false, false, x) | ExprKind::Paren(x) => self.simple_key(x),
             _ => self.simple_place(e),
@@ -483,12 +519,12 @@ impl FileView<'_> {
     fn same_place(&self, a: ExprId, b: ExprId) -> bool {
         let ast = self.ast();
         let (ea, eb) = (ast.expr(a), ast.expr(b));
-        match (ea.kind, eb.kind) {
+        match (ea.kind(), eb.kind()) {
             (ExprKind::Paren(x), _) => self.same_place(x, b),
             (_, ExprKind::Paren(y)) => self.same_place(a, y),
             (ExprKind::Path(p), ExprKind::Path(q)) => {
                 let (sp, sq) = (ast.segs(p.segs), ast.segs(q.segs));
-                sp.len() == sq.len() && sp.iter().zip(sq).all(|(x, y)| self.pf().text(x.name) == self.pf().text(y.name))
+                sp.len() == sq.len() && sp.iter().zip(sq).all(|(x, y)| self.pf().seg_text(*x) == self.pf().seg_text(*y))
             }
             (ExprKind::Field(x, n), ExprKind::Field(y, m)) => self.pf().text(n) == self.pf().text(m) && self.same_place(x, y),
             (ExprKind::TupleField(x, i), ExprKind::TupleField(y, j)) => i == j && self.same_place(x, y),
@@ -502,8 +538,8 @@ impl FileView<'_> {
     fn same_index(&self, a: ExprId, b: ExprId) -> bool {
         let ast = self.ast();
         let (ea, eb) = (ast.expr(a), ast.expr(b));
-        match (ea.kind, eb.kind) {
-            (ExprKind::Lit(ka), ExprKind::Lit(kb)) => ka == kb && self.pf().bytes(ea.lo, ea.hi) == self.pf().bytes(eb.lo, eb.hi),
+        match (ea.kind(), eb.kind()) {
+            (ExprKind::Lit(ka), ExprKind::Lit(kb)) => ka == kb && self.pf().bytes(ea.lo, ast.expr_hi(a)) == self.pf().bytes(eb.lo, ast.expr_hi(b)),
             (ExprKind::Path(_), ExprKind::Path(_)) => self.same_place(a, b),
             _ => false,
         }

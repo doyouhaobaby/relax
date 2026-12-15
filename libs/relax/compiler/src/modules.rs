@@ -179,8 +179,8 @@ pub(crate) fn const_body_refusal(prog: &crate::program::Program, tcx: &crate::tc
         if !out.is_empty() {
             return out;
         }
-        let errors = match (def.kind, prog.def_id_to_node_id.get(&d)) {
-            (DefKind::AnonConst, Some((_, relax_front::def_collector::NodeId::AnonConst(expr)))) => crate::borrowck::check_anon_const(&cx, prog, tcx, &body, *expr),
+        let errors = match (def.kind, prog.def_node(d)) {
+            (DefKind::AnonConst, Some((_, relax_front::def_collector::NodeId::AnonConst(expr)))) => crate::borrowck::check_anon_const(&cx, prog, tcx, &body, expr),
             (DefKind::AnonConst, _) => Vec::new(),
             _ => {
                 let v = crate::borrowck::check_body(&cx, prog, tcx, &body);
@@ -227,7 +227,7 @@ pub(crate) fn sandbox_check(prog: &crate::program::Program, tcx: &crate::tcx::Tc
 }
 
 fn site_of(prog: &crate::program::Program, f: u32, pos: u32) -> String {
-    let (l, c) = prog.files[f as usize].line_col(pos);
+    let (l, c) = prog.files[f as usize].error_line_col(pos);
     format!("{}:{}:{}", prog.file_paths[f as usize], l, c)
 }
 
@@ -276,7 +276,7 @@ fn sandbox_syntax(prog: &crate::program::Program, krate: u32) -> Vec<String> {
             }
         }
         for e in trees.iter().flat_map(|t| &t.exprs) {
-            match &e.kind {
+            match &e.kind() {
                 ExprKind::Unsafe(_) => out.push(format!("{}: `unsafe` is not allowed in a sandboxed module -- use safe code and the host's API", at(f, e.lo))),
                 ExprKind::Mac(m) if ast.row(*m).args != crate::ast::NO_MAC_ARGS && ast.mac_arg(ast.row(*m).args).asm.is_some() => {
                     out.push(format!("{}: `asm!` is not allowed in a sandboxed module", at(f, e.lo)))
@@ -323,8 +323,8 @@ fn sandbox_paths(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, bodies: 
             // an associated item is named through its impl's self type (`std::time::Instant::now`)
             let def = prog.def(d);
             let path = if def.parent.0 != u32::MAX && (def.parent.0 as usize) < prog.defs.len() && prog.def(def.parent).kind == DefKind::Impl {
-                match tcx.impl_self.get(&def.parent) {
-                    Some(&st) => format!("{}::{}", crate::typeck::type_name(prog, tcx, st), prog.syms.str(def.name)),
+                match tcx.impl_self(prog, def.parent) {
+                    Some(st) => format!("{}::{}", crate::typeck::type_name(prog, tcx, st), prog.syms.str(def.name)),
                     None => prog.def_path(d),
                 }
             } else {
@@ -357,10 +357,8 @@ pub(crate) struct NewCrate {
 /// What a new crate depends on.
 #[derive(Clone, Copy)]
 pub(crate) enum Dep {
-    /// a crate of the program (std crates included)
+    /// a crate of the program (std crates included, and the crates a domain load added before)
     Existing(u32),
-    /// a crate of the same batch (an earlier one)
-    New(usize),
 }
 
 /// What `add_crates` put in the program.
@@ -395,6 +393,7 @@ pub(crate) unsafe fn add_crates(up: *mut Unit, new: &[NewCrate], tolerant: bool,
         let _fw = jit::front_write();
         crate::run::preserve_collected_boot(u);
         u.tcx.collect_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        u.publish_owner_verdicts();
         // parsed on this thread (no parse workers for one small crate)
         let single_before = crate::preload::SINGLE.with(|s| s.replace(true));
         let mut failed = None;
@@ -403,10 +402,7 @@ pub(crate) unsafe fn add_crates(up: *mut Unit, new: &[NewCrate], tolerant: bool,
                 Some(done as u64), Some(new.len() as u64), &nc.name); }
             let mut dep_list = Vec::new();
             for (n, d) in &nc.deps {
-                let k = match d {
-                    Dep::Existing(k) => *k,
-                    Dep::New(i) => crates[*i],
-                };
+                let Dep::Existing(k) = *d;
                 dep_list.push((u.prog.syms.intern(n), k));
             }
             let first = u.prog.crates.len();
@@ -454,7 +450,7 @@ pub(crate) unsafe fn add_crates(up: *mut Unit, new: &[NewCrate], tolerant: bool,
     for i in u.prog.open_reportable_imports(i0) {
         let im = &u.prog.imports[i];
         {
-            let (l, c) = u.prog.files[im.file as usize].line_col(im.pos);
+            let (l, c) = u.prog.files[im.file as usize].error_line_col(im.pos);
             errs.push(format!("{}:{}:{}: unresolved import -- name a crate the module depends on", u.prog.file_paths[im.file as usize], l, c));
         }
     }
@@ -469,6 +465,7 @@ pub(crate) unsafe fn add_crates(up: *mut Unit, new: &[NewCrate], tolerant: bool,
         // collect_added also drains diagnostics queued by background checks of the host.
         // As for resolve_imports above, only errors in this module's files refuse its load.
         errs.extend(u.tcx.collect_added(&u.prog, &defs, true).into_iter().filter(|e| mine.iter().any(|p| e.starts_with(p.as_str()))));
+        u.publish_owner_verdicts();
     }
     marks.push(("collect", std::time::Instant::now()));
     if tr {
@@ -591,6 +588,7 @@ unsafe fn drop_defs_held(up: *mut Unit, defs: &[DefId]) {
     let impls: Vec<DefId> = defs.iter().copied().filter(|d| u.prog.def(*d).kind == DefKind::Impl).collect();
     u.prog.unbind_defs(defs);
     u.tcx.uncollect_impls(&impls);
+    u.publish_owner_verdicts();
     u.prog.reclaim_caches();
 }
 
@@ -633,6 +631,167 @@ unsafe fn load(up: *mut Unit, name: &str, path: &str, deps: &[String], sandbox: 
     Ok((krate, root_file, defs))
 }
 
+/// A trusted crate an embedder added to its running unit (`load_trusted_crate`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedModuleHandle {
+    /// Its number among the unit's trusted loads (never reused).
+    pub handle: u64,
+    /// Its crate index.
+    pub krate: u32,
+    /// Its root fns without generics: the roots an ahead-of-time compile starts from.
+    pub root_defs: Vec<DefId>,
+}
+
+static TRUSTED_LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Runs Relax's compile-time safe-Rust sandbox checks (expanded AST syntax refusal, resolved
+/// std-path allow-list, and const-body checks) on crate `krate` of an already-collected
+/// `Program`/`Tcx`. Returns one diagnostic per violation (empty means safe-sandbox compliant).
+pub fn verify_crate_sandbox(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, krate: u32) -> Vec<String> {
+    let mut errs = sandbox_syntax(prog, krate);
+    if !errs.is_empty() {
+        return errs;
+    }
+    let defs: Vec<DefId> = (0..prog.defs.len() as u32)
+        .map(DefId)
+        .filter(|&d| prog.def(d).krate == krate)
+        .collect();
+    let mut bodies: Vec<crate::typeck::Body> = Vec::new();
+    for &d in &defs {
+        if !matches!(prog.def(d).kind, DefKind::Fn | DefKind::AssocFn | DefKind::Const | DefKind::Static | DefKind::AssocConst) {
+            continue;
+        }
+        if let Some(a) = owner_identity_args(prog, tcx, d) {
+            let b = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::typeck::checked_body(
+                    &crate::tcx::EvalCx::new(prog, tcx, crate::tcx::TypingEnv::fully_monomorphized(prog), &crate::tcx::EvalState::new()),
+                    prog,
+                    tcx,
+                    d,
+                    &a,
+                )
+            }));
+            match b {
+                Ok(b) => {
+                    for e in &b.errors {
+                        if !errs.contains(e) {
+                            errs.push(e.clone());
+                        }
+                    }
+                    bodies.push(b);
+                }
+                Err(_) => errs.push(format!("internal compiler error type-checking {} -- Relax bug, report it", prog.def_path(d))),
+            }
+        }
+    }
+    if errs.is_empty() {
+        errs.extend(sandbox_paths(prog, tcx, &bodies.iter().collect::<Vec<_>>()));
+    }
+    if errs.is_empty() {
+        let anons = crate::borrowck::body::signature_anon_consts(prog, tcx, krate);
+        for (def, args) in bodies
+            .iter()
+            .filter(|b| matches!(prog.def(b.def).kind, DefKind::Const | DefKind::Static | DefKind::AssocConst))
+            .map(|b| (b.def, b.args.to_vec()))
+            .chain(anons.into_iter().map(|d| (d, Vec::new())))
+        {
+            for e in const_body_refusal(prog, tcx, def, &args) {
+                if !errs.contains(&e) {
+                    errs.push(e);
+                }
+            }
+        }
+    }
+    errs
+}
+
+/// Adds crate `name` (root file `path`, depending on the running program's crates `deps` besides
+/// std) to unit `up` in **safe-Rust sandbox mode**: Relax's compile-time refusal forbids `unsafe`,
+/// `extern`, raw pointers, `static mut`, `union`, `asm!`, forbidden attributes, and denied std
+/// paths (after macro expansion and name resolution). On any violation nothing stays reachable;
+/// on success the caller precompiles its roots at O3 (`jit::precompile_o3_from`).
+///
+/// # Safety
+/// `up` is a live unit; called off the owner thread.
+pub unsafe fn load_sandboxed_driver_crate(up: *mut Unit, name: &str, path: &str, deps: &[String]) -> Result<TrustedModuleHandle, String> {
+    let _kept = crate::zone_alloc::kept();
+    let r = crate::owner::call(crate::owner::Class::Program, || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(u32, Vec<DefId>), Vec<String>> {
+            let (krate, _root_file, defs) = front(up, name, path, deps, true)?;
+            note_module_crate(krate);
+            let u = &*up;
+            Ok((krate, root_fns(u, &defs)))
+        }))
+    });
+    match r {
+        Ok(Ok((krate, root_defs))) => Ok(TrustedModuleHandle { handle: TRUSTED_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), krate, root_defs }),
+        Ok(Err(errs)) => Err(errs.join("\n")),
+        Err(p) => {
+            let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".to_string());
+            Err(format!("internal compiler error loading {name}: {msg}{} -- Relax bug, report it", jit::take_ice_location()))
+        }
+    }
+}
+
+/// Adds crate `name` (root file `path`, depending on the running program's crates `deps` besides
+/// std) to unit `up` as trusted host code, the way `--allow-host-modules` loads a module: no
+/// sandbox, so `unsafe`, raw pointers and the host's functions are allowed. It is parsed,
+/// resolved, collected and type-checked (an error refuses it and leaves nothing of it reachable);
+/// its code is not built here: the caller compiles its roots (`jit::precompile_o3_from`), and its
+/// code goes to the crate's own code group, made unreachable by `unload_trusted_crate`. The
+/// sandboxed module loads (`__relax_module_load_src`) are unchanged.
+///
+/// # Safety
+/// `up` is a live unit; called off the owner thread.
+pub unsafe fn load_trusted_crate(up: *mut Unit, name: &str, path: &str, deps: &[String]) -> Result<TrustedModuleHandle, String> {
+    let _kept = crate::zone_alloc::kept();
+    let r = crate::owner::call(crate::owner::Class::Program, || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(u32, Vec<DefId>), Vec<String>> {
+            let (krate, _root_file, defs) = front(up, name, path, deps, false)?;
+            note_module_crate(krate);
+            let u = &*up;
+            Ok((krate, root_fns(u, &defs)))
+        }))
+    });
+    match r {
+        Ok(Ok((krate, root_defs))) => Ok(TrustedModuleHandle { handle: TRUSTED_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), krate, root_defs }),
+        Ok(Err(errs)) => Err(errs.join("\n")),
+        Err(p) => {
+            let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".to_string());
+            Err(format!("internal compiler error loading {name}: {msg}{} -- Relax bug, report it", jit::take_ice_location()))
+        }
+    }
+}
+
+/// Takes the trusted crate of `handle` out of unit `up`: its code never runs again (a stored fn
+/// pointer, a return into it, a frame still in it is a stale access: invalid.rs) and its
+/// definitions leave the program. Nothing else's code is touched.
+///
+/// # Safety
+/// `up` is a live unit; called off the owner thread, with no thread in the crate's code.
+pub unsafe fn unload_trusted_crate(up: *mut Unit, handle: TrustedModuleHandle) {
+    let _kept = crate::zone_alloc::kept();
+    let krate = handle.krate;
+    crate::owner::call(crate::owner::Class::Program, || {
+        let u = &mut *up;
+        let name = u.prog.syms.str(u.prog.crates[krate as usize].name).to_string();
+        crate::invalid::invalidate(
+            u,
+            |g| matches!(g, crate::invalid::Group::Module { krate: k, .. } if k == krate),
+            0,
+            "unloaded module",
+            Some(&name),
+            &format!("unload of trusted crate `{}`: its code never runs again", name),
+        );
+        let mut defs: Vec<DefId> = (0..u.prog.defs.len()).filter(|&i| u.prog.defs[i].krate == krate).map(|i| DefId(i as u32)).collect();
+        defs.extend(handle.root_defs.iter().copied());
+        defs.sort_unstable_by_key(|d| d.0);
+        defs.dedup();
+        let _fw = jit::front_write();
+        drop_defs_held(up, &defs);
+    });
+}
+
 /// Why `load_in_module` loaded nothing.
 pub(crate) enum InModuleErr {
     /// the front end is read now (type checks, lowering off the owner): nothing was changed, and
@@ -661,6 +820,7 @@ pub(crate) unsafe fn load_in_module(up: *mut Unit, parent: u32, name: &str, v: c
     let child = {
         crate::run::preserve_collected_boot(u);
         u.tcx.collect_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        u.publish_owner_verdicts();
         let r = u.prog.add_child_module(parent, name, v);
         if r.is_ok() {
             u.prog.resolve_imports_added(i0, d0);
@@ -701,7 +861,7 @@ pub(crate) unsafe fn load_in_module(up: *mut Unit, parent: u32, name: &str, v: c
     let mut errs: Vec<String> = u.prog.errors[e0..].iter().filter(|e| e.starts_with(path.as_str())).cloned().collect();
     for im in u.prog.imports.iter().skip(i0) {
         if !im.done {
-            let (l, c) = u.prog.files[im.file as usize].line_col(im.pos);
+            let (l, c) = u.prog.files[im.file as usize].error_line_col(im.pos);
             errs.push(format!("{}:{}:{}: unresolved import", u.prog.file_paths[im.file as usize], l, c));
         }
     }
@@ -714,6 +874,7 @@ pub(crate) unsafe fn load_in_module(up: *mut Unit, parent: u32, name: &str, v: c
         // signatures, and a cold start under a loop of them did not reach its present.)
         let visible = u.prog.crates_seeing_files(f0 as u32..u.prog.files.len() as u32);
         errs.extend(u.tcx.collect_loaded(&u.prog, &defs, &visible).into_iter().filter(|e| e.starts_with(path.as_str())));
+        u.publish_owner_verdicts();
     }
     if !errs.is_empty() {
         return fail(up, fw.take(), errs);
@@ -820,8 +981,8 @@ pub(crate) fn check_orphans(u: &Unit, krate: u32, defs: &[DefId]) -> Vec<String>
     let mut errs = Vec::new();
     for &d in defs {
         if u.prog.def(d).krate != krate || u.prog.def(d).kind != DefKind::Impl { continue; }
-        let Some(&st) = u.tcx.impl_self.get(&d) else { continue };
-        let trait_local = u.tcx.impl_trait.get(&d).map(|&td| u.prog.def(td).krate == krate);
+        let Some(st) = u.tcx.impl_self(&u.prog, d) else { continue };
+        let trait_local = u.tcx.impl_trait(&u.prog, d).map(|td| u.prog.def(td).krate == krate);
         if trait_local != Some(true) && !mentions_crate(u, st, krate, 0) {
             let def = u.prog.def(d);
             let pf = &u.prog.files[def.file as usize];
@@ -929,7 +1090,7 @@ fn wrapper_source(u: &Unit, krate: u32, modname: &str, idx: u32, defs: &[DefId])
         let mut args = Vec::new();
         let mut post = String::new();
         let mut ok = true;
-        for (k, &t) in sig.params.iter().enumerate() {
+        for (k, &t) in sig.params(&u.tcx.tys).iter().enumerate() {
             let a = format!("a{}", k);
             match classify_param(u, krate, t) {
                 Some(Pass::Plain(ts)) => {
@@ -1021,6 +1182,21 @@ fn wrapper_source(u: &Unit, krate: u32, modname: &str, idx: u32, defs: &[DefId])
     (src, skipped)
 }
 
+/// Publish complete source under its digest. Concurrent writers of the same name
+/// supply identical bytes; a reader that already opened the file keeps its copy.
+fn stage_module_source(source: &[u8]) -> Result<std::path::PathBuf, String> {
+    let dir = crate::dirs::modules_dir();
+    crate::pack::ensure_private_dir(&dir)?;
+    let name = format!("{}.rs", relax_base::sha256::sha256_hex(source));
+    let path = dir.join(&name);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == source.len() as u64)
+        && std::fs::read(&path).is_ok_and(|stored| stored == source)
+    {
+        return Ok(path);
+    }
+    crate::pack::write_atomic(&dir, &name, source).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Loads a sandboxed module (on the owner thread): its code runs only as twins in its own arena;
 /// the host calls it through a generated wrapper crate. Ok: (module crate, root file, its
 /// defs and the wrapper's, wrapper crate, arena, unsupported exports).
@@ -1050,13 +1226,10 @@ unsafe fn load_sandboxed(up: *mut Unit, idx: u32, name: &str, path: &str, deps: 
         Err(e) => return Err(fail(up, &defs, vec![e])),
     };
     let (src, skipped) = wrapper_source(&*up, krate, name, idx, &defs);
-    let dir = std::env::temp_dir().join(format!("relax-modules-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let wpath = dir.join(format!("__sbw_{}_{}.rs", name, idx));
-    if let Err(e) = std::fs::write(&wpath, &src) {
+    let wpath = stage_module_source(src.as_bytes()).map_err(|e| {
         crate::sandbox::free_arena(&*up, &arena);
-        return Err(fail(up, &defs, vec![format!("cannot write the module wrapper: {}", e)]));
-    }
+        fail(up, &defs, vec![format!("cannot write the module wrapper: {}", e)])
+    })?;
     let wname = format!("__sbw_{}_{}", name, idx);
     let mut wdeps: Vec<String> = vec![name.to_string()];
     wdeps.extend(deps.iter().cloned());
@@ -1119,7 +1292,7 @@ fn export(u: &mut Unit, m: &Module, name: &str) -> Result<(DefId, String), Strin
     if sig.n_generics != 0 {
         return Err(format!("`{}` of module `{}` is generic: exports are concrete fns", name, m.name));
     }
-    let t = u.tcx.tys.intern(TyKind::FnPtr(u.tcx.tys.mk_list(&sig.params), sig.ret, sig.header, 0));
+    let t = u.tcx.tys.intern(TyKind::FnPtr(sig.params, sig.ret, sig.header, 0));
     Ok((d, crate::typeck::type_name(&u.prog, &u.tcx, t)))
 }
 
@@ -1138,8 +1311,7 @@ unsafe fn ensure_export(up: *mut Unit, idx: usize, m: &mut Module, name: &str) -
     let (src, skipped) = wrapper_source(u, m.krate, &m.name, idx as u32, &[d]);
     if !skipped.is_empty() { return Err(skipped.join("\n")); }
     let wname = format!("__sbw_{}_{}_extra{}", m.name, idx, m.extra_exports.len());
-    let path = std::env::temp_dir().join(format!("relax-modules-{}", std::process::id())).join(format!("{}.rs", wname));
-    std::fs::write(&path, src).map_err(|e| format!("cannot write module wrapper: {}", e))?;
+    let path = stage_module_source(src.as_bytes()).map_err(|e| format!("cannot write module wrapper: {}", e))?;
     let mut deps = vec![m.name.clone()];
     deps.extend(u.prog.crates[m.krate as usize].deps.iter().map(|(n, _)| u.prog.syms.str(*n).to_string()));
     let (wk, _, defs) = front(up, &wname, &path.to_string_lossy(), &deps, false).map_err(|e| e.join("\n"))?;
@@ -1261,20 +1433,17 @@ fn load_src_inner(name: *const u8, nlen: usize, path: *const u8, plen: usize, sr
             String::from_utf8_lossy(bytes(deps, dlen)).lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>(),
         )
     };
-    // text: written to a file of this process's module directory, then named as the caller says
+    // Staged source keeps the caller's spelling in diagnostics and source positions.
     let shown = path.clone();
     let mut temp: Option<String> = None;
     if slen != usize::MAX {
-        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!("relax-modules-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let ext = "rs";
-        let f = dir.join(format!("{}-{}.{}", name, N.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ext));
-        if let Err(e) = std::fs::write(&f, unsafe { bytes(src, slen) }) {
-            set_error(format!("{}: cannot stage the module text: {}", shown, e));
-            return 0;
-        }
-        path = f.to_string_lossy().into_owned();
+        path = match stage_module_source(unsafe { bytes(src, slen) }) {
+            Ok(file) => file.to_string_lossy().into_owned(),
+            Err(e) => {
+                set_error(format!("{}: cannot stage the module text: {}", shown, e));
+                return 0;
+            }
+        };
         temp = Some(path.clone());
     }
     let up = jit::current_unit();
@@ -1428,6 +1597,7 @@ pub extern "C" fn __relax_module_unload(h: u64) {
             let impls: Vec<DefId> = defs.iter().copied().filter(|d| u.prog.def(*d).kind == DefKind::Impl).collect();
             u.prog.unbind_defs(&defs);
             u.tcx.uncollect_impls(&impls);
+            u.publish_owner_verdicts();
             unsafe {
                 u.prog.reclaim_caches();
             }

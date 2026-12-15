@@ -65,11 +65,11 @@ fn finish((rx, at): (Receiver<String>, Instant)) -> String {
     }
 }
 
-pub(crate) fn app() -> String {
+pub fn app() -> String {
     std::env::var("RELAX_PACKAGE").unwrap_or_else(|_| super::APP.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
-pub(crate) fn objects(text: &str) -> impl Iterator<Item = Value> + '_ {
+pub fn objects(text: &str) -> impl Iterator<Item = Value> + '_ {
     text.lines().filter_map(|s| makepad_strict_json::parse(s.as_bytes()).ok())
 }
 
@@ -77,19 +77,19 @@ fn string<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-pub(crate) fn hal_shell() -> Option<Value> {
+pub fn hal_shell() -> Option<Value> {
     // The HAL publishes a native ledger under a short lock; this never enters the owner or
     // the app. The watchdog can poll it without creating a helper on every 100 ms check.
     objects(&answer("hal shell")).find(|v| v.get("backend").is_some())
 }
 
-pub(crate) fn all_hidden(shell: &Value) -> bool {
+pub fn all_hidden(shell: &Value) -> bool {
     shell.get("windows").and_then(Value::as_arr).is_some_and(|windows| {
         !windows.is_empty() && windows.iter().all(|w| w.get("hidden").and_then(Value::as_bool) == Some(true))
     })
 }
 
-pub(crate) fn awaiting_decision() -> bool {
+pub fn awaiting_decision() -> bool {
     let view = start(|| answer("session view"));
     let panics = start(|| answer("panics"));
     let view = finish(view);
@@ -99,7 +99,7 @@ pub(crate) fn awaiting_decision() -> bool {
 }
 
 /// FIRST_PRESENT_NS uses the JIT clock; convert its age to the executable-entry clock.
-pub(crate) fn first_present_ms() -> Option<f64> {
+pub fn first_present_ms() -> Option<f64> {
     let ns = crate::jit::FIRST_PRESENT_NS.load(Acquire);
     (ns != 0).then(|| (crate::clock::ms_since_process_start()
         - crate::clock::wall_ns().saturating_sub(ns) as f64 / 1e6).max(0.0))
@@ -194,7 +194,7 @@ pub fn capture(why: &str) -> Snapshot {
     // Keep every bounded ring, including stall samples. Their naming has a 3 s owner queue
     // wait, so it starts beside the sections and gets a bounded remaining wait after them.
     let rec_path = recording.display().to_string();
-    let (rec, _) = start(move || match super::flightrec::save(0, super::flightrec::Why::Asked, Some(&rec_path), true) {
+    let (rec, _) = start(move || match super::hooks::record(0, super::flightrec::Why::Asked, Some(&rec_path), true) {
         Ok(_) => String::new(), Err(e) => format!("{e}\n"),
     });
     let pending: Vec<_> = COMMANDS.iter().map(|&cmd| (cmd, start(move || answer(cmd)))).collect();
@@ -223,7 +223,7 @@ pub fn capture(why: &str) -> Snapshot {
 fn prune(dir: &Path) {
     let Ok(files) = std::fs::read_dir(dir) else { return };
     let mut reports: Vec<_> = files.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|s| s == "txt")).collect();
-    reports.sort();
+    reports.sort_unstable();
     let old = reports.len().saturating_sub(40);
     for path in reports.into_iter().take(old) {
         let _ = std::fs::remove_file(path.with_extension("mkpf"));
@@ -235,7 +235,7 @@ fn prune(dir: &Path) {
 /// where it outlives the run's temporary directory (a devhub lease's, deleted when the lease
 /// ends); the newest 20 of each kind are kept. (The terminal session's log: unix only.)
 #[cfg(unix)]
-pub(crate) fn keep_file(src: &Path, what: &str) -> std::io::Result<PathBuf> {
+pub fn keep_file(src: &Path, what: &str) -> std::io::Result<PathBuf> {
     let dir = makepad_remote::hot::home().join("captures");
     std::fs::create_dir_all(&dir)?;
     let at = stamp(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
@@ -245,7 +245,7 @@ pub(crate) fn keep_file(src: &Path, what: &str) -> std::io::Result<PathBuf> {
     std::fs::copy(src, &path)?;
     if let Ok(files) = std::fs::read_dir(&dir) {
         let mut kept: Vec<_> = files.flatten().map(|f| f.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(&suffix))).collect();
-        kept.sort();
+        kept.sort_unstable();
         let old = kept.len().saturating_sub(20);
         for p in kept.into_iter().take(old) {
             let _ = std::fs::remove_file(p);

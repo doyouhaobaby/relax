@@ -326,7 +326,7 @@ impl Cx<'_> {
     fn is_rest_assignee(&self, x: ast::ExprId) -> bool {
         let ast = self.ast();
         let x = super::strip_paren(ast, x);
-        matches!(ast.expr(x).kind, A::Range(ast::OptExprId::NONE, ast::OptExprId::NONE, false))
+        matches!(ast.expr(x).kind(), A::Range(ast::OptExprId::NONE, ast::OptExprId::NONE, false))
     }
 
     /// The pattern the assignee `a` of type `ty` destructures with; each plain assignee becomes a
@@ -335,7 +335,12 @@ impl Cx<'_> {
         let (ast, tcx, prog) = (self.ast(), self.tcx(), self.prog());
         let span = self.espan(a);
         let node = |kind| Pat { ty, span, extra: None, kind };
-        match ast.expr(a).kind {
+        match ast.expr(a).kind() {
+            // `(..)`: the empty tuple pattern with a rest, not an assignment to `..`
+            A::Paren(x) if self.is_rest_assignee(x) => match *tcx.tys.kind(ty) {
+                TyKind::Tuple(_) => Ok(node(PatKind::Leaf { subpatterns: Vec::new() })),
+                _ => self.unresolved(span, "tuple assignee of a non-tuple type"),
+            },
             A::Paren(x) => self.assignee_pat(x, ty, scope, leaves),
             A::Underscore => Ok(node(PatKind::Wild)),
             A::Tuple(elems) => {
@@ -423,7 +428,7 @@ impl Cx<'_> {
                 let TyKind::Adt(adt, gargs, _) = *tcx.tys.kind(ty) else { return self.unresolved(span, "struct assignee of a non-ADT type") };
                 let variant = if prog.def(d).kind == DefKind::Variant { prog.def(d).sub } else { 0 };
                 let mut subpatterns = Vec::new();
-                for f in ast.list(ast.row(row).fields) {
+                for f in ast.list(ast.row(row).fields()) {
                     let Some(fi) = self.field_index(adt, variant, f.name) else { return self.unresolved(span, "unknown field in a struct assignee") };
                     let ft = self.field_type(adt, variant, fi, gargs);
                     let pattern = self.assignee_pat(f.expr, ft, scope, leaves)?;
@@ -573,7 +578,7 @@ impl Cx<'_> {
     pub(super) fn mac_expr(&mut self, e: ast::ExprId, m: ast::MacCall, expr_ty: TyId) -> BuildResult<Expr> {
         let (ast, file) = (self.ast(), self.file());
         let span = self.espan(e);
-        let name = ast.segs(m.path.segs).last().map(|s| file.text(s.name)).unwrap_or("");
+        let name = ast.segs(m.path.segs).last().map(|s| file.seg_text(*s)).unwrap_or("");
         if name == "cfg" {
             // rustc_builtin_macros cfg.rs expand_cfg: the literal the crate's cfg gives. Const
             // evaluation runs this body (array lengths, `const _: () = assert!(cfg!(..))`); MIR
@@ -651,7 +656,7 @@ impl Cx<'_> {
             stmts.push(this.thir.alloc_stmt(Stmt { kind: StmtKind::Expr { scope: stmt_scope, expr: borrow } }));
         };
         for &x in args {
-            if matches!(ast.expr(super::strip_paren(ast, x)).kind, A::Lit(_)) {
+            if matches!(ast.expr(super::strip_paren(ast, x)).kind(), A::Lit(_)) {
                 continue;
             }
             let arg_ty = self.ety_adjusted(x)?;

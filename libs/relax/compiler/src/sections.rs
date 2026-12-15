@@ -108,7 +108,7 @@ impl Unit {
     /// The output section static `d` is placed in (`None` with it), or foreign static `d` bounds
     /// (`Some(end)`). A wasm32 program has none: its link sections are custom sections, not memory.
     pub(crate) fn section_place(&self, d: DefId) -> Option<(String, Option<bool>)> {
-        if self.prog.ptr_bytes == 4 {
+        if self.prog.ptr_bytes == 4 || self.aot_target {
             return None;
         }
         let def = self.prog.def(d);
@@ -123,6 +123,25 @@ impl Unit {
     /// own static memory, read like a static (lowering, `static_addr`).
     pub(crate) fn is_section_bound(&self, d: DefId) -> bool {
         self.prog.def(d).kind == DefKind::ForeignStatic && matches!(self.section_place(d), Some((_, Some(_))))
+    }
+}
+
+/// Tests: runs on the owner in `lay_out` right before a section's spans are published, so readers
+/// off the owner can be lined up against that insert burst (static_race_tests.rs).
+#[cfg(test)]
+static SECTIONS_INSERT_HOOK: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_sections_insert_hook(hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+    *SECTIONS_INSERT_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+#[cfg(test)]
+fn sections_before_insert_hook() {
+    let hook = SECTIONS_INSERT_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(f) = hook {
+        f();
     }
 }
 
@@ -204,12 +223,14 @@ fn lay_out(u: &mut Unit, group: &str) -> (u64, u64) {
         }
     }
     crate::zone_alloc::kept_with(|| {
-        for &(d, _, off, len) in &laid {
+        for &(d, _, off, _) in &laid {
             u.statics.insert(d, base + off);
-            u.static_spans.insert(base + off, (d, len));
         }
         u.sections.insert(group.to_string(), Section { start: base, end: base + size, members: laid.iter().map(|m| m.0).collect() });
     });
+    #[cfg(test)]
+    sections_before_insert_hook();
+    u.syms.insert_static_spans(laid.iter().map(|&(d, _, off, len)| (base + off, d, len)));
     for &(d, t, off, len) in &laid {
         u.init_static(d, t, base + off, len);
     }
@@ -233,10 +254,11 @@ fn loader_table(u: &mut Unit, d: DefId, p: usize) -> Option<bool> {
     // Entry's every field, as the offsets below list them: this stops building when a field is
     // added to Entry and not here (a missed field reads every program's table as laid out otherwise)
     fn _listed(e: &Entry) {
-        let Entry { kind: _, module: _, key: _, sig: _, shim: _, slots: _, size: _, align: _, offsets: _, enum_layout: _, drop: _, addr: _ } = e;
+        let Entry { kind: _, run: _, module: _, key: _, sig: _, shim: _, slots: _, size: _, align: _, offsets: _, enum_layout: _, drop: _, addr: _ } = e;
     }
     let rustc = [
         std::mem::offset_of!(Entry, kind),
+        std::mem::offset_of!(Entry, run),
         std::mem::offset_of!(Entry, module),
         std::mem::offset_of!(Entry, key),
         std::mem::offset_of!(Entry, sig),
@@ -384,6 +406,38 @@ fn plain_ctor(u: &Unit, t: crate::types::TyId) -> bool {
     }
 }
 
+/// Def `i` is a static with a `#[link_section]`.
+fn has_section(defs: &[crate::program::Def], files: &[std::sync::Arc<ParsedFile>], i: usize) -> bool {
+    let def = &defs[i];
+    def.kind == DefKind::Static && files.get(def.file as usize).is_some_and(|f| item_section(f, def.item).is_some())
+}
+
+/// The statics with a `#[link_section]` among the program's defs, found once (on several
+/// threads: a large program has hundreds of thousands of defs, a few of them such statics) and
+/// kept in the program with the count of defs scanned, in def order.
+pub(crate) fn section_statics(prog: &crate::program::Program) -> &(usize, Vec<DefId>) {
+    prog.section_statics.get_or_init(|| {
+        let workers = if prog.defs.len() >= 1 << 16 { crate::cache::image_workers() } else { 1 };
+        scan_section_statics(prog, workers)
+    })
+}
+
+/// section_statics' scan of all the program's defs, on `workers` threads.
+fn scan_section_statics(prog: &crate::program::Program, workers: usize) -> (usize, Vec<DefId>) {
+    let (defs, files) = (&prog.defs[..], &prog.files[..]);
+    let n = defs.len();
+    let scan = move |lo: usize, hi: usize| (lo..hi).filter(|&i| has_section(defs, files, i)).map(|i| DefId(i as u32)).collect::<Vec<_>>();
+    if workers <= 1 || n == 0 {
+        return (n, scan(0, n));
+    }
+    let per = n.div_ceil(workers);
+    let out = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..n).step_by(per).map(|lo| scope.spawn(move || scan(lo, (lo + per).min(n)))).collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    (n, out)
+}
+
 /// The def paths of the constructor tables the program crate `root` links (`constructors`).
 pub(crate) unsafe fn constructor_paths(up: *mut Unit, root: u32) -> Result<Vec<String>, String> {
     let list = crate::owner::call(crate::owner::Class::Program, || constructors(&mut *up, root))?;
@@ -407,17 +461,27 @@ fn constructors(u: &mut Unit, root: u32) -> Result<Vec<(DefId, u64)>, String> {
         linked[k as usize] = true;
         next.extend(c.deps.iter().map(|d| d.1));
     }
-    let current: std::collections::HashSet<u32> = u.prog.mods.iter().map(|m| m.file).collect();
+    // the statics with a section: the boot's defs scanned once (section_statics), then those
+    // added since (a live edit's)
+    let n = u.prog.defs.len();
+    let (boot_n, cached) = section_statics(&u.prog);
+    let scan_from = (*boot_n).min(n);
+    let candidates: Vec<DefId> = cached.iter().copied().filter(|d| (d.0 as usize) < scan_from)
+        .chain((scan_from..n).filter(|&i| has_section(&u.prog.defs[..], &u.prog.files, i)).map(|i| DefId(i as u32)))
+        .collect();
+    // (the modules' files: a def of a file an edit replaced is not the program's any more)
+    let current: std::collections::HashSet<u32> = if candidates.len() > 16 { u.prog.mods.iter().map(|m| m.file).collect() } else { Default::default() };
+    let is_current = |file: u32| if candidates.len() > 16 { current.contains(&file) } else { u.prog.mods.iter().any(|m| m.file == file) };
     let mut found: Vec<(u32, String, DefId)> = Vec::new();
     let mut refused = Vec::new();
-    for (i, def) in u.prog.defs.iter().enumerate() {
-        if def.kind != DefKind::Static || !current.contains(&def.file) || !linked.get(def.krate as usize).copied().unwrap_or(false) {
+    for &d in &candidates {
+        let def = &u.prog.defs[d.0 as usize];
+        if def.kind != DefKind::Static || !is_current(def.file) || !linked.get(def.krate as usize).copied().unwrap_or(false) {
             continue;
         }
         let f = &u.prog.files[def.file as usize];
         let Some(name) = item_section(f, def.item) else { continue };
         let Some(how) = startup_of(&name) else { continue };
-        let d = DefId(i as u32);
         let at = u.pos_str(def.file, f.ast.item(def.item).lo);
         match how {
             Startup::Refuse(why) => refused.push(format!("{}: static `{}` is in `{}`, {}: Relax does not run it -- run the program natively (cargo)", at, u.prog.def_path(d), name, why)),
@@ -470,6 +534,47 @@ pub(crate) unsafe fn run_constructors(up: *mut Unit, root: u32, domain: Option<u
 mod tests {
     use crate::program::{DefId, DefKind};
 
+    /// The boot's scan of the statics with a section (several threads) finds exactly what a
+    /// scan of every def finds, and `constructors` still finds a constructor table defined after
+    /// that scan (a live edit's def, past the scanned count).
+    #[test]
+    fn sections_constructors_cached_and_live_edit_sound() {
+        isolated_test!(sections_constructors_cached_and_live_edit_sound);
+        crate::borrowck::lazy::disable_gandalf();
+        if std::env::var_os("RELAX_STD").is_none() {
+            std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+        }
+        // a terminator table: refused (named in the error) without evaluating it
+        let term = if cfg!(target_vendor = "apple") { "__DATA,__mod_term_func" } else if cfg!(windows) { ".CRT$XTU" } else { ".fini_array" };
+        let dir = std::env::temp_dir().join(format!("relax-section-ctors-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("main.rs");
+        std::fs::write(&path, format!("#[used]\n#[link_section = \"__DATA,__relax_t\"]\npub static PLAIN: u64 = 7;\n\
+            extern \"C\" fn bye() {{}}\n#[used]\n#[link_section = \"{term}\"]\npub static TERM: extern \"C\" fn() = bye;\nfn main() {{}}\n")).unwrap();
+        let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(crate::Session::default()), path.to_str().unwrap(), "section_ctors", false).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let find = |name: &str| (0..prog.defs.len()).map(|i| DefId(i as u32)).find(|&d| prog.def(d).krate == krate && prog.def(d).kind == DefKind::Static && prog.name(d) == name).unwrap();
+        let (plain, term_def) = (find("PLAIN"), find("TERM"));
+        let every: Vec<DefId> = (0..prog.defs.len()).filter(|&i| super::has_section(&prog.defs[..], &prog.files, i)).map(|i| DefId(i as u32)).collect();
+        assert!(every.contains(&plain) && every.contains(&term_def), "both statics have a section");
+        for workers in [1, 3, 8] {
+            assert_eq!(super::scan_section_statics(&prog, workers), (prog.defs.len(), every.clone()), "the scan on {workers} threads, across crates");
+        }
+        // the boot scanned the defs before TERM: TERM stands in for a def a live edit added
+        let boot_n = term_def.0 as usize;
+        let boot: Vec<DefId> = every.iter().copied().filter(|d| (d.0 as usize) < boot_n).collect();
+        assert!(prog.section_statics.set((boot_n, boot)).is_ok());
+        let mut tcx = crate::tcx::Tcx::new();
+        tcx.collect(&prog);
+        assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+        let mut u = crate::jit::Unit::new(prog, tcx, core);
+        let err = super::constructors(&mut u, krate).expect_err("the terminator table is refused");
+        assert!(err.contains("static `") && err.contains("TERM`") && err.contains("terminator table"), "{err}");
+        assert_eq!(super::section_statics(&u.prog).0, boot_n, "constructors kept the boot's scan");
+        // (process exit owns the runtime's teardown)
+        std::mem::forget(u);
+    }
+
     /// A provided crate's static in a link section is the loader's: the section's block, laid out
     /// when the program reads the section, leaves it out, and JIT code that names it is told why.
     /// A runner's test (makepad-run's confined_macros under makepad test) binds the CPU budget and
@@ -495,7 +600,7 @@ mod tests {
         let mut u = crate::jit::Unit::new(prog, tcx, core);
         // the crate provided as the loader provides the CPU budget (no op listed)
         unsafe extern "C" fn no_panic_text(_: *mut *const u8, _: *mut usize) {}
-        let fixture = crate::provided::ProvidedCrate { name: "provided_section".into(), shims: Default::default(), types: Default::default(), layouts: Default::default(), per_side: Default::default(), shared: Default::default(), last_panic: no_panic_text, source: 0, binding: 0, manifest: &[], table: Vec::new() };
+        let fixture = crate::provided::ProvidedCrate { name: "provided_section".into(), shims: Default::default(), op_tails: Default::default(), types: Default::default(), layouts: Default::default(), per_side: Default::default(), shared: Default::default(), loader: Default::default(), last_panic: no_panic_text, source: 0, binding: 0, manifest: &[], table: Vec::new() };
         u.provided.push((krate, fixture));
         let (group, bound) = u.section_place(entry).expect("ENTRY is in a link section");
         assert_eq!(bound, None);

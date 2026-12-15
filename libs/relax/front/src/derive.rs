@@ -95,8 +95,7 @@ impl<'a> Parser<'a> {
         for (variant, fields) in &groups {
             for f in fields {
                 let (Some(fname), Some(e)) = (f.name.get(), f.default.get()) else { continue };
-                let ex = self.ast.expr(e);
-                let (lo, hi) = (ex.lo, ex.hi);
+                let (lo, hi) = self.ast.expr_span(e);
                 let fname = String::from_utf8_lossy(self.bytes(fname.lo, fname.hi)).trim_start_matches("r#").to_string();
                 tg!(&mut g; #[allow(non_upper_case_globals)] const #word(&default_const_name(&name, variant.as_deref(), &fname)) :);
                 self.copy_bytes(&mut g, tok_lo, f.ty_span.0, f.ty_span.1);
@@ -795,7 +794,7 @@ fn gen_hash(g: &mut Gen, _ty: &str, is_enum: bool, shapes: &[Shape], h: &str, di
         if is_enum && shapes.len() > 1 {
             // deriving/hash.rs: the discriminant's value (explicit `= n` included) as the
             // discriminant type (`#[repr(u8)]` ..), then the variant's fields
-            tg!(g; let __sd = unsafe { #core() :: intrinsics_mem :: discriminant_value (self) } as #word(disc_ty) ;);
+            tg!(g; let __sd = #core() :: intrinsics_mem :: discriminant_value (self) as #word(disc_ty) ;);
             tg!(g; #core() :: hash :: Hash :: hash (& __sd , state) ;);
         }
         tg!(g; match self);
@@ -846,7 +845,7 @@ fn gen_ord(g: &mut Gen, _ty: &str, is_enum: bool, shapes: &[Shape], partial: boo
         // variants order by their discriminant values (explicit `= n` included), compared as
         // the discriminant type
         for (local, of) in [("__si", "self"), ("__oi", "other")] {
-            tg!(g; let #word(local) = unsafe { #core() :: intrinsics_mem :: discriminant_value (#word(of)) } as #word(disc_ty) ;);
+            tg!(g; let #word(local) = #core() :: intrinsics_mem :: discriminant_value (#word(of)) as #word(disc_ty) ;);
         }
         tg!(g; if __si != __oi { return #core() :: cmp :: #word(tr) :: #word(m) (& __si , & __oi) ; });
     }
@@ -926,13 +925,13 @@ impl Parser<'_> {
             Ty::Path(path) => {
                 let segments = self.ast.segs(path.segs);
                 if let Some(first) = segments.first() {
-                    let name = String::from_utf8_lossy(self.bytes(first.name.lo, first.name.hi));
+                    let name = String::from_utf8_lossy(self.seg_bytes(*first));
                     if names.contains(&name.to_string()) && segments.len() > 1 {
                         out.push(TypeParameter { ty, bound_generic_params: bound.clone() });
                     }
                 }
                 if path.has_qself() { self.find_type_parameters(self.ast.qself(&path).unwrap().ty, names, bound, out); }
-                for seg in segments { self.find_args_type_parameters(seg.args(), names, bound, out); }
+                for seg in segments { self.find_args_type_parameters(self.ast.seg_args(*seg), names, bound, out); }
             }
             Ty::Ref(_, _, t) | Ty::Ptr(_, t) | Ty::Slice(t) | Ty::Array(t, _) | Ty::Paren(t) => self.find_type_parameters(t, names, bound, out),
             Ty::Tuple(ts) => for &t in self.ast.list(ts) { self.find_type_parameters(t, names, bound, out); },
@@ -948,16 +947,25 @@ impl Parser<'_> {
         }
     }
     fn find_args_type_parameters(&self, args: GenericArgsId, names: &[String], bound: &mut Vec<GenericParam>, out: &mut Vec<TypeParameter>) {
-        match self.ast.gargs(args) {
-            Some(GenericArgs::Angle(args)) => for &arg in self.ast.list(*args) {
-                match arg {
-                    GenericArg::Type(t) => self.find_type_parameters(t, names, bound, out),
-                    GenericArg::Binding(_, args, t) => { self.find_args_type_parameters(args, names, bound, out); self.find_type_parameters(t, names, bound, out); }
-                    GenericArg::Constraint(_, args, bs) => { self.find_args_type_parameters(args, names, bound, out); self.find_bounds_type_parameters(bs, names, bound, out); },
+        match self.ast.gargs_kind(args) {
+            Some(GenericArgsKind::Angle(args)) => for &arg in self.ast.list(args) {
+                match arg.kind() {
+                    GenericArgKind::Type(t) => self.find_type_parameters(t, names, bound, out),
+                    GenericArgKind::Binding(row) => {
+                        let row = self.ast.row(row);
+                        self.find_args_type_parameters(row.args, names, bound, out);
+                        self.find_type_parameters(row.ty, names, bound, out);
+                    }
+                    GenericArgKind::Constraint(row) => {
+                        let row = self.ast.row(row);
+                        self.find_args_type_parameters(row.args, names, bound, out);
+                        self.find_bounds_type_parameters(row.bounds, names, bound, out);
+                    }
                     _ => {}
                 }
             },
-            Some(GenericArgs::Paren(ts, ret)) => {
+            Some(GenericArgsKind::Paren(row)) => {
+                let ParenArgsRow { inputs: ts, ret } = self.ast.row(row);
                 for &t in self.ast.list(*ts) { self.find_type_parameters(t, names, bound, out); }
                 if let Some(t) = &ret.get() { self.find_type_parameters(*t, names, bound, out); }
             }
@@ -968,7 +976,7 @@ impl Parser<'_> {
         for &b in self.ast.list(bs) {
             if let Bound::Trait { hrtb, path, .. } = b {
                 let len = bound.len(); bound.extend_from_slice(self.ast.list(hrtb));
-                for seg in self.ast.segs(path.segs) { self.find_args_type_parameters(seg.args(), names, bound, out); }
+                for seg in self.ast.segs(path.segs) { self.find_args_type_parameters(self.ast.seg_args(*seg), names, bound, out); }
                 bound.truncate(len);
             }
         }
@@ -1091,8 +1099,8 @@ impl Parser<'_> {
             for f in fields {
                 if let Ty::Path(p) = *self.ast.ty(f.ty) {
                     let segs = self.ast.segs(p.segs);
-                    if p.no_qself() && segs.len() == 1 && segs[0].args().is_none() {
-                        let n = String::from_utf8_lossy(self.bytes(segs[0].name.lo, segs[0].name.hi)).into_owned();
+                    if p.no_qself() && segs.len() == 1 && self.ast.seg_args(segs[0]).is_none() {
+                        let n = String::from_utf8_lossy(self.seg_bytes(segs[0])).into_owned();
                         if seen.contains(&n) { continue; } seen.push(n);
                     }
                 }
@@ -1188,7 +1196,7 @@ impl Parser<'_> {
             Ty::Tuple(ts) => ts.is_empty(),
             Ty::Path(p) if p.no_qself() && p.segs.len() == 1 => {
                 let seg = self.ast.segs(p.segs)[0];
-                seg.args().is_none() && matches!(self.bytes(seg.name.lo, seg.name.hi), b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"f16" | b"f32" | b"f64" | b"f128" | b"char" | b"bool")
+                self.ast.seg_args(seg).is_none() && matches!(self.seg_bytes(seg), b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"f16" | b"f32" | b"f64" | b"f128" | b"char" | b"bool")
             }
             _ => false,
         }
@@ -1250,7 +1258,7 @@ impl Parser<'_> {
             return out;
         }
         let mut discr = Gen::new(self.edition);
-        tg!(&mut discr; unsafe { #core() :: intrinsics_mem :: discriminant_value (self) == #core() :: intrinsics_mem :: discriminant_value (other) });
+        tg!(&mut discr; #core() :: intrinsics_mem :: discriminant_value (self) == #core() :: intrinsics_mem :: discriminant_value (other));
         if variants.iter().all(|v| v.2.is_empty()) { return discr; }
         tg!(&mut out; (#append(&discr)) && match (self , other) { #append(&arms) _ => true });
         out

@@ -217,11 +217,13 @@ fn run_page(st: &Style) -> String {
     p.section("Options:");
     p.row("--verbose", "Phase timings and info (also RELAX_VERBOSE=1)");
     p.row("--quiet", "Hide the compile-error stream");
+    p.row("--ahead", "While the program is idle, spare cores get what it can\nreach ready before it is called: its code, and an\noptimised build for the first call. A later launch\nlinks the cached code ahead too. Live edits work as\nbefore. Also RELAX_AHEAD_O3=1; RELAX_AHEAD_THREADS=n");
     p.row("--ahead=<level>", "Compile ahead of the calls: minimal (only what runs,\nfor editing), balanced (default: what the UI is\nabout to need), aot-max (a background pass over\neverything reachable, all workers) or aot-min (the\nsame pass slowly, in the OS background class); also\nRELAX_AHEAD");
     p.row("--check-first", "Borrow-check each function before it first runs (the\ndefault checks in the background and never waits)");
     p.row("--units <json>", "Use a saved unit graph instead of cargo");
     p.row("--agent", "Park panics for an agent; print events on stderr");
     p.row("--unattended", "Never park: a panic unwinds at once and a compile\nerror ends the run (scripts, CI); no live session,\nso a saved edit is not patched in");
+    p.row("--quit-after-present", "Quit once the startup went quiet after the first\nframe, as a SIGTERM would end it (the cache is\ncommitted): a warm-up run. Not on Windows");
     p.row("--heap[=<bytes>]", "Track the heap by stack from the start (inspect heap)");
     p.row("--cfg <spec>", "Set a cfg for the program (name or name=\"value\"), as RUSTFLAGS=--cfg");
     p.row("--no-asm", "Refuse the program's inline assembly (asm!,\nglobal_asm!, naked_asm!: an error naming the crate),\nfor sandboxed uses; also RELAX_NO_ASM=1");

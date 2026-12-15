@@ -2,6 +2,8 @@
 //! (mutable, not SSA, like wasm locals), explicit memory, explicit traps.
 //! Every instruction carries a source position for the PC -> source map.
 
+use relax_base::hints::RelaxHints;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Cls {
     /// 64-bit integer / pointer register
@@ -373,6 +375,11 @@ pub enum Cmp {
     K(Cond, bool, VReg, i64),
     /// `FCmp(cond, f64, _, a, b)`
     F(Cond, bool, VReg, VReg),
+    /// `a op b` overflows the signed type (Add, Sub or Mul at 32 or 64 bits): rustc's checked
+    /// arithmetic, branched on the op's own overflow flag. Made by
+    /// `regalloc::overflows_into_branches` for a `Term::BranchCmp` only, after every pass that
+    /// turns a compare back into an instruction (`inst`) or reads its condition (`cond`).
+    O(IOp, IntTy, VReg, VReg),
 }
 
 impl Cmp {
@@ -391,11 +398,13 @@ impl Cmp {
             Cmp::R(c, s, a, b) => Inst::ICmp(c, s, d, a, b),
             Cmp::K(c, s, a, k) => Inst::ICmpI(c, s, d, a, k),
             Cmp::F(c, w, a, b) => Inst::FCmp(c, w, d, a, b),
+            Cmp::O(..) => unreachable!("an overflow branch is made after every pass that makes a compare's instruction"),
         }
     }
     pub fn cond(self) -> Cond {
         match self {
             Cmp::R(c, ..) | Cmp::K(c, ..) | Cmp::F(c, ..) => c,
+            Cmp::O(..) => unreachable!("an overflow branch is made after every pass that reads a compare's condition"),
         }
     }
     /// The compare that is true exactly when this one is false (None: an ordered float compare,
@@ -406,6 +415,8 @@ impl Cmp {
             Cmp::K(c, s, a, k) => Some(Cmp::K(c.not(), s, a, k)),
             Cmp::F(c @ (Cond::Eq | Cond::Ne), w, a, b) => Some(Cmp::F(c.not(), w, a, b)),
             Cmp::F(..) => None,
+            // (no Cond says "does not overflow")
+            Cmp::O(..) => None,
         }
     }
     /// Whether it reads v.
@@ -417,7 +428,7 @@ impl Cmp {
     /// The registers it reads.
     pub fn uses(self, mut f: impl FnMut(VReg)) {
         match self {
-            Cmp::R(_, _, a, b) | Cmp::F(_, _, a, b) => {
+            Cmp::R(_, _, a, b) | Cmp::F(_, _, a, b) | Cmp::O(_, _, a, b) => {
                 f(a);
                 f(b);
             }
@@ -426,7 +437,7 @@ impl Cmp {
     }
     pub fn vregs_mut(&mut self, mut f: impl FnMut(&mut VReg)) {
         match self {
-            Cmp::R(_, _, a, b) | Cmp::F(_, _, a, b) => {
+            Cmp::R(_, _, a, b) | Cmp::F(_, _, a, b) | Cmp::O(_, _, a, b) => {
                 f(a);
                 f(b);
             }
@@ -537,6 +548,139 @@ impl SymClass {
     }
 }
 
+/// Whether `Inst::Addr` of a domain symbol may carry the symbol's value in the instruction itself
+/// (x64: `lea`'s signed disp32, `RelocKind::Imm32`; arm64: `movz` / `movk`,
+/// `RelocKind::A64MovzMovk`) instead of a pool word. The value is the symbol's offset in the
+/// domain block plus `s.off`; the embedder's blocks are under `DOMAIN_IMM_LIMIT` bytes (Relax:
+/// 256 MB), so with `s.off` in range the sum is below `i32::MAX`. A folded address before its
+/// symbol (`s.off < 0`: wrapping pointer arithmetic) or far past it takes the 64-bit pool word,
+/// whose add wraps. Decided by `s.off` alone, which every run that links a cached body shares.
+pub fn domain_off_fits_imm(s: Sym) -> bool {
+    (0..DOMAIN_IMM_LIMIT).contains(&s.off)
+}
+
+/// `domain_off_fits_imm`'s bound on a domain block and on the offset past a symbol.
+pub const DOMAIN_IMM_LIMIT: i64 = 1 << 30;
+
+/// The backends' domain-static test function: a leaf of `n` integer parameters over two domain
+/// symbols (ids 0 and 1). It returns `p0 + 2 p1 + .. + n p(n-1) + [s0] + [s1 - 8]`, the last
+/// address before its symbol, and stores that sum to [s1].
+#[cfg(test)]
+pub(crate) fn domain_leaf(n: usize) -> Func {
+    let mut f = Func::new("domain_leaf".into(), 0);
+    let params: Vec<VReg> = (0..n).map(|_| f.vreg(Cls::I)).collect();
+    f.params = params.clone();
+    f.rets.push(Cls::I);
+    f.block();
+    let word = IntTy { bits: 64, signed: false };
+    let mem = Mem::Int(8, false);
+    let mut insts = Vec::new();
+    let mut sum = params[0];
+    for (k, &p) in params.iter().enumerate().skip(1) {
+        let (scaled, next) = (f.vreg(Cls::I), f.vreg(Cls::I));
+        insts.push(Inst::IBinI(IOp::Mul, word, scaled, p, k as i64 + 1));
+        insts.push(Inst::IBin(IOp::Add, word, next, sum, scaled));
+        sum = next;
+    }
+    for s in [Sym::new(0), Sym::new(1).plus(-8)] {
+        let (at, value, next) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        insts.push(Inst::Addr(at, s));
+        insts.push(Inst::Load(mem, value, at, 0));
+        insts.push(Inst::IBin(IOp::Add, word, next, sum, value));
+        sum = next;
+    }
+    let at = f.vreg(Cls::I);
+    insts.push(Inst::Addr(at, Sym::new(1)));
+    insts.push(Inst::Store(mem, at, 0, sum));
+    f.blocks[0].pos = vec![0; insts.len()];
+    f.blocks[0].insts = insts;
+    f.blocks[0].term = Term::Ret(vec![sum]);
+    f.verify().unwrap();
+    f
+}
+
+#[cfg(test)]
+pub(crate) mod domain_and_u32_tests {
+    use super::*;
+
+    // Both backends compile these exact operations; the reference values use dirty high
+    // halves for the parameters, with low words 1 and 2.
+    pub const XOR_CASES: &[(IOp, Option<i64>, u32)] = &[(IOp::Xor, None, 3), (IOp::Xor, Some(0x5555_5555), 0x5555_5554)];
+    pub const IMM_CASES: &[(IOp, Option<i64>, u32)] = &[
+        (IOp::Add, Some(5000), 5001), (IOp::Sub, Some(5000), 1u32.wrapping_sub(5000)),
+        (IOp::Add, Some(-2), u32::MAX), (IOp::Sub, Some(-2), 3),
+        (IOp::Mul, Some(4), 4), (IOp::Mul, Some(3), 3), (IOp::Mul, Some(7), 7),
+        (IOp::Mul, Some(1 << 32), 0), (IOp::Mul, Some((1 << 32) + 1), 1),
+        (IOp::Or, Some(0xaaaa_aaaa), 0xaaaa_aaab), (IOp::Xor, Some(0x5555_5555), 0x5555_5554),
+        (IOp::And, Some(-2), 0), (IOp::Xor, Some(0x0123_4567), 0x0123_4566),
+    ];
+
+    pub fn cast_after_alu(op: IOp, imm: Option<i64>) -> (Func, VReg) {
+        let mut f = Func::new("cast_after_alu".into(), 0);
+        let [a, b, t, out] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params.extend([a, b]);
+        f.rets.push(Cls::I);
+        f.block();
+        let alu = match imm { Some(k) => Inst::IBinI(op, U32, t, a, k), None => Inst::IBin(op, U32, t, a, b) };
+        f.blocks[0].insts = vec![alu, Inst::Conv(Conv::IntToInt(U32), out, t)];
+        f.blocks[0].pos = vec![0; 2];
+        f.blocks[0].term = Term::Ret(vec![out]);
+        f.verify().unwrap();
+        (f, t)
+    }
+
+    // The local is observable across a call. Each trip uses domain symbols on both sides
+    // of the call; their offset relocations identify the two address instructions.
+    pub fn domain_call_loop() -> Func {
+        let mut f = Func::new("domain_call_loop".into(), 0);
+        let [n, local, a, v, b, out] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params.push(n);
+        f.rets.push(Cls::I);
+        let slot = f.slot(16, 16);
+        let mem = Mem::Int(8, false);
+        for _ in 0..3 { f.block(); }
+        f.blocks[0].insts = vec![Inst::SlotAddr(local, slot)];
+        f.blocks[0].term = Term::Jump(1);
+        f.blocks[1].insts = vec![
+            Inst::Addr(a, Sym::new(0)), Inst::Load(mem, v, a, 0), Inst::Store(mem, local, 0, v),
+            Inst::Call(Callee::Host(Sym::new(2)), vec![local], vec![]),
+            Inst::Addr(b, Sym::new(1)), Inst::Load(mem, out, local, 0), Inst::Store(mem, b, 0, out),
+            Inst::IBinI(IOp::Sub, U64, n, n, 1),
+        ];
+        f.blocks[1].term = Term::Branch(n, 1, 2);
+        f.blocks[2].term = Term::Ret(vec![out]);
+        for b in &mut f.blocks { b.pos.resize(b.insts.len(), 0); }
+        f.verify().unwrap();
+        f
+    }
+
+    // The test runner compiles these Rust frames under Relax. Panic through the ordinary
+    // domain-using caller into the catcher (only the catcher needs a landing pad).
+    #[repr(align(16))]
+    struct AlignedSlot([u64; 2]);
+
+    #[inline(never)]
+    fn raise(slot: &mut AlignedSlot) {
+        slot.0.swap(0, 1);
+        std::panic::resume_unwind(Box::new((slot.0, slot as *const _ as usize & 15)));
+    }
+
+    #[inline(never)]
+    fn domain_frame(callback: fn(&mut AlignedSlot)) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FIRST: AtomicU64 = AtomicU64::new(13);
+        static SECOND: AtomicU64 = AtomicU64::new(31);
+        let mut slot = AlignedSlot([FIRST.load(Ordering::Relaxed), SECOND.load(Ordering::Relaxed)]);
+        callback(&mut slot);
+        slot.0[0] ^ slot.0[1]
+    }
+
+    pub extern "C" fn catch_domain_frame() -> usize {
+        let res = std::panic::catch_unwind(|| domain_frame(std::hint::black_box(raise)));
+        usize::from(res.err().and_then(|e| e.downcast::<([u64; 2], usize)>().ok()).is_some_and(|p| *p == ([31, 13], 0)))
+    }
+}
+
 /// How one relocated field of a function's code is encoded (`RelocAt::kind`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RelocKind {
@@ -550,6 +694,8 @@ pub enum RelocKind {
     A64AddLo12,
     /// arm64 ldr x (unsigned offset, scale 8) at `at`: (value & 0xfff) / 8 (value 8-aligned)
     A64LdrLo12X,
+    /// arm64 ldr x (unsigned offset, scale 8): the entire byte offset must fit in imm12 * 8
+    A64LdrUImm12X,
     /// the 4 bytes at `at` = value (must fit in 32 bits)
     Imm32,
     /// arm64 movz at `at` and movk (lsl 16) at `at + 4`: the low 32 bits of value (must fit)
@@ -563,6 +709,9 @@ pub enum RelocKind {
     X64Branch32,
     /// arm64 `b`/`bl` at `at`: (value - pc) / 4 in imm26 (+-128 MB); out of reach: a veneer
     A64Branch26,
+    /// An embedder note with no code effect. `at` is zero and `target` names a symbol from
+    /// `Func::notes`. Relax uses these notes for the call sites of its real-time reach.
+    Note,
 }
 
 /// Reach of a pc-relative branch field from the branch's own pc (`RelocKind::X64Branch32`: from
@@ -729,6 +878,15 @@ impl SlotsPtr {
     pub fn callable(&self, id: u32) -> u64 {
         if self.0.is_null() { 0 } else { unsafe { (*self.0).callable(id) } }
     }
+    /// The slot's replaceable target word (SlotTable::body).
+    pub fn body(&self, id: u32) -> u64 {
+        if self.0.is_null() { 0 } else { unsafe { (*self.0).body(id) } }
+    }
+    /// The table word names an entry wrapper and a second word the body (a live test session's
+    /// reach marks): a call through the body word goes past the wrapper (`Reloc::Body`).
+    pub fn wrapped(&self) -> bool {
+        !self.0.is_null() && unsafe { (*self.0).table_stride() } > 8
+    }
 }
 
 /// Writes every relocated field of `code`, to run at address `base`. Backends emit the fields
@@ -744,6 +902,9 @@ pub fn link(code: &mut [u8], base: u64, relocs: &[RelocAt], value: &dyn Fn(Reloc
 /// (None: no veneer, the link fails).
 pub fn link_with(code: &mut [u8], base: u64, relocs: &[RelocAt], value: &dyn Fn(Reloc) -> u64, veneer: &dyn Fn(RelocKind, u64, u64) -> Option<u64>) -> Result<(), String> {
     for r in relocs {
+        if r.kind == RelocKind::Note {
+            continue;
+        }
         let at = r.at as usize;
         let mut v = value(r.target);
         if matches!(r.kind, RelocKind::X64Branch32 | RelocKind::A64Branch26) {
@@ -755,11 +916,21 @@ pub fn link_with(code: &mut [u8], base: u64, relocs: &[RelocAt], value: &dyn Fn(
                 };
             }
         }
+        patch_resolved(code, base, &[(r.at, r.kind, v)])?;
+    }
+    Ok(())
+}
+
+/// Writes fields whose final values (including in-range branch veneers) the linker has resolved.
+pub fn patch_resolved(code: &mut [u8], base: u64, relocs: &[(u32, RelocKind, u64)]) -> Result<(), String> {
+    for &(off, kind, v) in relocs {
+        let at = off as usize;
         let rd32 = |c: &[u8], o: usize| -> Result<u32, String> {
             c.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or_else(|| format!("relocation at {} past the code", o))
         };
         let wr32 = |c: &mut [u8], o: usize, w: u32| c[o..o + 4].copy_from_slice(&w.to_le_bytes());
-        match r.kind {
+        match kind {
+            RelocKind::Note => {}
             RelocKind::A64CoverageBit { bit, words } => {
                 if bit >= 64 || words == 0 || words >= 1 << 25 || at % 4 != 0 || at + words as usize * 4 > code.len() || rd32(code, at)? != 0xD503_201F {
                     return Err(format!("invalid coverage probe at {}", at));
@@ -807,6 +978,13 @@ pub fn link_with(code: &mut [u8], base: u64, relocs: &[RelocAt], value: &dyn Fn(
                 let w = rd32(code, at)? & !(0xFFF << 10);
                 wr32(code, at, w | (((v & 0xfff) >> 3) as u32) << 10);
             }
+            RelocKind::A64LdrUImm12X => {
+                if v & 7 != 0 || v >= 4096 * 8 {
+                    return Err(format!("ldr uimm12x offset {:#x} out of range or unaligned", v));
+                }
+                let w = rd32(code, at)? & !(0xFFF << 10);
+                wr32(code, at, w | ((v >> 3) as u32) << 10);
+            }
             RelocKind::Imm32 => {
                 if v > u32::MAX as u64 {
                     return Err(format!("imm32 value {:#x} does not fit", v));
@@ -840,8 +1018,14 @@ pub enum Reloc {
     /// a slot as a call target: its thunk (`SlotTable::thunk`), which jumps to the slot's current
     /// code (a direct branch the runtime keeps in step with the table word)
     Call(u32),
+    /// a slot's body word (`SlotTable::body`): a hot call site of O3 code calls through it
+    /// (`call [word]`), past the entry wrapper a live test session's table word names (its reach
+    /// mark). The embedder counts the slot as reached by the calling code. Without a wrapper it
+    /// is the table word.
+    Body(u32),
     /// the thread-local block key / cell offset (`Env::tls_key`, pre-scaled as the backend loads it;
-    /// x64 Windows: `x64::win_tls_key`)
+    /// x64 Windows: `x64::win_tls_key`; Linux under Relax also has a two-load key, `x64::TLS_TWO_LOAD`,
+    /// as Android under Relax has, `arm64::TLS_TWO_LOAD`)
     TlsKey,
     /// `Env::tls_slow`
     TlsSlow,
@@ -869,6 +1053,12 @@ pub enum Callee {
     /// call (side effects, memory, no motion); the register allocator keeps all other values out
     /// of its registers over it (`AsmBlock::regs`); the backend emits the bytes in place.
     Asm(Box<AsmBlock>),
+    /// Direct call to this native build's outlined part, with the Relax calling convention.
+    /// The joiner resolves it within the body. It may capture arguments, access memory and unwind.
+    /// `Some(id)` calls an outlined exit with the record as its only RIR argument. The backend
+    /// passes `id` in the next integer argument register, as the part's second parameter.
+    /// `None` is the whole-body stub: it forwards the host's arguments and passes no exit ID.
+    Part(Option<u32>),
 }
 
 /// The options of an inline assembly block (Reference [asm.options]) that the backend reads.
@@ -899,6 +1089,23 @@ pub struct AsmBlock {
     pub opts: u32,
 }
 
+impl AsmBlock {
+    /// The empty block rustc makes `black_box` of (rustc_codegen_llvm intrinsic.rs: an empty
+    /// `asm!` with the value's address as its input and a memory clobber; for a ZST the clobber
+    /// alone): it runs no instruction, but every pass sees a call that may read and write any
+    /// memory, the input's included, so none sees through it.
+    pub fn opaque(ins: Vec<crate::asm::PReg>) -> AsmBlock {
+        let regs = ins.iter().fold(0u64, |m, r| m | 1 << r.bit());
+        AsmBlock { code: Vec::new(), fixups: Vec::new(), ins, outs: Vec::new(), regs, writes: 0, opts: ASM_NOSTACK | ASM_PRESERVES_FLAGS }
+    }
+
+    /// A block of no instructions (`opaque`): code that cannot run inline assembly (wasm,
+    /// sandboxed code) keeps it as the barrier it is to the passes and emits nothing for it.
+    pub fn is_empty(&self) -> bool {
+        self.code.is_empty() && self.fixups.is_empty() && self.outs.is_empty()
+    }
+}
+
 /// An aggregate passed or returned by value under the C ABI.
 #[derive(Clone, PartialEq, Hash, Debug)]
 pub struct CAgg {
@@ -920,7 +1127,7 @@ pub enum CArg {
 /// C-family calling convention, separate from ABI identity and unwinding.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
-pub enum CConv { Host, SysV64, Win64 }
+pub enum CConv { Host, SysV64, Win64, Aapcs64 }
 
 impl CConv {
     pub fn target(self) -> crate::cabi::Target {
@@ -928,6 +1135,7 @@ impl CConv {
             Self::Host => crate::cabi::HOST,
             Self::SysV64 => crate::cabi::Target::SysV,
             Self::Win64 => crate::cabi::Target::Win64,
+            Self::Aapcs64 => crate::cabi::Target::Aapcs64,
         }
     }
 }
@@ -950,6 +1158,12 @@ pub struct CSig {
     /// the call has an unwind edge, as a Rust call does. Other C-family ABIs abort a panic
     /// leaving their body.
     pub unwinds: bool,
+    /// a math function as Relax's core declares it for the float methods (`f64::sin` calls
+    /// core's libm `sin`), where rustc emits an LLVM math intrinsic (`llvm.sin`: no memory read
+    /// or written, so loads merge across it and a sin and a cos of one value pair:
+    /// passes::fuse_sincos). A C function the program declares itself (`extern "C" { fn sin }`)
+    /// stays a call that may write errno for LLVM, never paired.
+    pub math: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -1179,75 +1393,214 @@ impl Iterator for Succs {
     }
 }
 
+/// Single source of truth for the 48 standard `Inst` operand shapes.
+/// Adding a new `Inst` variant is one edit here (or in the 6 special arms below);
+/// rustc exhaustiveness checks every generated walker (`for_uses`, `for_defs`,
+/// `for_uses_defs`, `defs`, `vregs_mut`).
+macro_rules! walk_inst_vregs {
+    ($inst:expr, $mode:ident, $on_use:expr, $on_def:expr) => {{
+        match $inst {
+            // 0 defs, 0 uses (3 variants)
+            Inst::Coverage { .. } | Inst::Fence(..) | Inst::StorageDead(..) => {}
+
+            // 1 def, 0 uses (8 variants)
+            Inst::Iconst(d, _)
+            | Inst::Fconst(d, _, _)
+            | Inst::SlotAddr(d, _)
+            | Inst::Addr(d, _)
+            | Inst::FnAddr(d, _)
+            | Inst::TlsAddr(d, _)
+            | Inst::TlsStatic(d, _)
+            | Inst::VConst(d, _) => {
+                walk_inst_vregs!(@emit $mode, $on_use, $on_def; def: [d]; use: []);
+            }
+
+            // 1 def, 1 use (14 variants)
+            Inst::Mov(d, a)
+            | Inst::INeg(_, d, a)
+            | Inst::INot(_, d, a)
+            | Inst::IBit(_, d, a)
+            | Inst::FUnary(_, _, d, a)
+            | Inst::Conv(_, d, a)
+            | Inst::IBinI(_, _, d, a, _)
+            | Inst::ICmpI(_, _, d, a, _)
+            | Inst::Load(_, d, a, _)
+            | Inst::VSplat(d, a)
+            | Inst::VExtract(d, a, _)
+            | Inst::VLoad(d, a, _)
+            | Inst::VAny(d, a)
+            | Inst::AtomicLoad(_, _, d, a) => {
+                walk_inst_vregs!(@emit $mode, $on_use, $on_def; def: [d]; use: [a]);
+            }
+
+            // 0 defs, 2 uses (4 variants)
+            Inst::Store(_, a, _, b)
+            | Inst::Copy(a, b, _)
+            | Inst::VStore(a, _, b)
+            | Inst::AtomicStore(_, _, a, b) => {
+                walk_inst_vregs!(@emit $mode, $on_use, $on_def; def: []; use: [a, b]);
+            }
+
+            // 1 def, 2 uses (11 variants)
+            Inst::IBin(_, _, d, a, b)
+            | Inst::ICmp(_, _, d, a, b)
+            | Inst::FBin(_, _, d, a, b)
+            | Inst::FCmp(_, _, d, a, b)
+            | Inst::LoadX(_, d, a, b, _, _)
+            | Inst::VLoadX(d, a, b, _, _)
+            | Inst::VGather(d, a, b)
+            | Inst::VTbl(d, a, b, _)
+            | Inst::VShuffle(d, a, b, _)
+            | Inst::VInsert(d, a, _, b)
+            | Inst::AtomicRmw(_, _, _, d, a, b) => {
+                walk_inst_vregs!(@emit $mode, $on_use, $on_def; def: [d]; use: [a, b]);
+            }
+
+            // 0 defs, 3 uses (2 variants)
+            Inst::StoreX(_, a, b, _, _, c) | Inst::VStoreX(a, b, _, _, c) => {
+                walk_inst_vregs!(@emit $mode, $on_use, $on_def; def: []; use: [a, b, c]);
+            }
+
+            // 1 def, 3 uses (6 variants)
+            Inst::Sel(d, a, b, c)
+            | Inst::VSel(d, a, b, c)
+            | Inst::VFma(_, _, _, _, d, a, b, c)
+            | Inst::FMulAdd(_, _, _, d, a, b, c)
+            | Inst::VX3(_, d, a, b, c)
+            | Inst::AtomicCas(_, _, _, d, a, b, c) => {
+                walk_inst_vregs!(@emit $mode, $on_use, $on_def; def: [d]; use: [a, b, c]);
+            }
+
+            // ---- 6 special variants ----
+            Inst::VX(op, d, a, b) => {
+                walk_inst_vregs!(@vx $mode, $on_use, $on_def, op, d, a, b);
+            }
+            Inst::SelCmp(d, c, a, b) => {
+                walk_inst_vregs!(@selcmp $mode, $on_use, $on_def, d, c, a, b);
+            }
+            Inst::Call(c, args, rets) => {
+                walk_inst_vregs!(@call $mode, $on_use, $on_def, c, args, rets);
+            }
+            Inst::FpEnv(set, v) => {
+                walk_inst_vregs!(@fpenv $mode, $on_use, $on_def, set, v);
+            }
+            Inst::Cpuid(ds, a, b) => {
+                walk_inst_vregs!(@cpuid $mode, $on_use, $on_def, ds, a, b);
+            }
+            Inst::Xgetbv(d, a) => {
+                walk_inst_vregs!(@xgetbv $mode, $on_use, $on_def, d, a);
+            }
+        }
+    }};
+
+    // Mode expansions — dead actions vanish completely at macro expansion time.
+    (@emit uses, $u:expr, $_d:expr; def: [$($d:ident),*]; use: [$($a:ident),*]) => {
+        $($u(*$a);)*
+    };
+    (@emit defs, $_u:expr, $df:expr; def: [$($d:ident),*]; use: [$($a:ident),*]) => {
+        $($df(*$d);)*
+    };
+    (@emit conservative_defs, $_u:expr, $df:expr; def: [$($d:ident),*]; use: [$($a:ident),*]) => {
+        $($df(*$d);)*
+    };
+    (@emit uses_defs, $u:expr, $df:expr; def: [$($d:ident),*]; use: [$($a:ident),*]) => {
+        $($u(*$a);)*
+        $($df(*$d);)*
+    };
+    (@emit mut_all, $f:expr, $_d:expr; def: [$($d:ident),*]; use: [$($a:ident),*]) => {
+        $($f($d);)*
+        $($f($a);)*
+    };
+
+    // Special variant arms per mode:
+    (@vx uses, $u:expr, $_df:expr, $op:ident, $_d:ident, $a:ident, $b:ident) => { $u(*$a); if $op.arity() == 2 { $u(*$b); } };
+    (@vx defs, $_u:expr, $df:expr, $_op:ident, $d:ident, $_a:ident, $_b:ident) => { $df(*$d); };
+    (@vx conservative_defs, $_u:expr, $df:expr, $_op:ident, $d:ident, $_a:ident, $_b:ident) => { $df(*$d); };
+    (@vx uses_defs, $u:expr, $df:expr, $op:ident, $d:ident, $a:ident, $b:ident) => { $u(*$a); if $op.arity() == 2 { $u(*$b); } $df(*$d); };
+    (@vx mut_all, $f:expr, $_df:expr, $_op:ident, $d:ident, $a:ident, $b:ident) => { $f($d); $f($a); $f($b); };
+
+    (@selcmp uses, $u:expr, $_df:expr, $_d:ident, $c:ident, $a:ident, $b:ident) => { $c.uses(&mut $u); $u(*$a); $u(*$b); };
+    (@selcmp defs, $_u:expr, $df:expr, $d:ident, $_c:ident, $_a:ident, $_b:ident) => { $df(*$d); };
+    (@selcmp conservative_defs, $_u:expr, $df:expr, $d:ident, $_c:ident, $_a:ident, $_b:ident) => { $df(*$d); };
+    (@selcmp uses_defs, $u:expr, $df:expr, $d:ident, $c:ident, $a:ident, $b:ident) => { $c.uses(&mut $u); $u(*$a); $u(*$b); $df(*$d); };
+    (@selcmp mut_all, $f:expr, $_df:expr, $d:ident, $c:ident, $a:ident, $b:ident) => { $f($d); $c.vregs_mut(&mut $f); $f($a); $f($b); };
+
+    (@call uses, $u:expr, $_df:expr, $c:ident, $args:ident, $_rets:ident) => {
+        if let Callee::Indirect(v) | Callee::CIndirect(v, _) = $c { $u(*v); }
+        for v in $args { $u(*v); }
+    };
+    (@call defs, $_u:expr, $df:expr, $_c:ident, $_args:ident, $rets:ident) => {
+        for v in $rets { $df(*v); }
+    };
+    (@call conservative_defs, $_u:expr, $df:expr, $_c:ident, $_args:ident, $rets:ident) => {
+        for v in $rets { $df(*v); }
+    };
+    (@call uses_defs, $u:expr, $df:expr, $c:ident, $args:ident, $rets:ident) => {
+        if let Callee::Indirect(v) | Callee::CIndirect(v, _) = $c { $u(*v); }
+        for v in $args { $u(*v); }
+        for v in $rets { $df(*v); }
+    };
+    (@call mut_all, $f:expr, $_df:expr, $c:ident, $args:ident, $rets:ident) => {
+        if let Callee::Indirect(v) | Callee::CIndirect(v, _) = $c { $f(v); }
+        for v in $args { $f(v); }
+        for v in $rets { $f(v); }
+    };
+
+    (@fpenv uses, $u:expr, $_df:expr, $set:ident, $v:ident) => { if *$set { $u(*$v); } };
+    (@fpenv defs, $_u:expr, $df:expr, $set:ident, $v:ident) => { if !*$set { $df(*$v); } };
+    (@fpenv conservative_defs, $_u:expr, $df:expr, $_set:ident, $v:ident) => { $df(*$v); };
+    (@fpenv uses_defs, $u:expr, $df:expr, $set:ident, $v:ident) => { if *$set { $u(*$v); } else { $df(*$v); } };
+    (@fpenv mut_all, $f:expr, $_df:expr, $_set:ident, $v:ident) => { $f($v); };
+
+    (@cpuid uses, $u:expr, $_df:expr, $_ds:ident, $a:ident, $b:ident) => { $u(*$a); $u(*$b); };
+    (@cpuid defs, $_u:expr, $df:expr, $ds:ident, $_a:ident, $_b:ident) => { for d in $ds { $df(*d); } };
+    (@cpuid conservative_defs, $_u:expr, $df:expr, $ds:ident, $a:ident, $b:ident) => { for d in $ds { $df(*d); } $df(*$a); $df(*$b); };
+    (@cpuid uses_defs, $u:expr, $df:expr, $ds:ident, $a:ident, $b:ident) => { $u(*$a); $u(*$b); for d in $ds { $df(*d); } };
+    (@cpuid mut_all, $f:expr, $_df:expr, $ds:ident, $a:ident, $b:ident) => { for d in $ds { $f(d); } $f($a); $f($b); };
+
+    (@xgetbv uses, $u:expr, $_df:expr, $_d:ident, $a:ident) => { $u(*$a); };
+    (@xgetbv defs, $_u:expr, $df:expr, $d:ident, $_a:ident) => { $df(*$d); };
+    (@xgetbv conservative_defs, $_u:expr, $df:expr, $d:ident, $a:ident) => { $df(*$d); $df(*$a); };
+    (@xgetbv uses_defs, $u:expr, $df:expr, $d:ident, $a:ident) => { $u(*$a); $df(*$d); };
+    (@xgetbv mut_all, $f:expr, $_df:expr, $d:ident, $a:ident) => { $f($d); $f($a); };
+}
+
 impl Inst {
+    /// The registers this instruction reads, in operand order.
+    #[inline]
+    #[allow(unused_variables)]
+    pub fn for_uses(&self, mut f: impl FnMut(VReg)) {
+        walk_inst_vregs!(self, uses, f, |_| {});
+    }
+
+    /// The registers this instruction writes, exactly.
+    #[inline]
+    #[allow(unused_variables)]
+    pub fn for_defs(&self, mut f: impl FnMut(VReg)) {
+        walk_inst_vregs!(self, defs, |_| {}, f);
+    }
+
+    /// `for_uses` and `for_defs` in one walk.
+    #[inline]
+    #[allow(unused_variables)]
+    pub fn for_uses_defs(&self, mut on_use: impl FnMut(VReg), mut on_def: impl FnMut(VReg)) {
+        walk_inst_vregs!(self, uses_defs, on_use, on_def);
+    }
+
     /// The registers this instruction writes (its results), conservatively: where a register
     /// is both read and written (a vector lane insert, the FP control register, Xgetbv) it
     /// counts as written.
+    #[inline]
+    #[allow(unused_variables)]
     pub fn defs(&self, mut f: impl FnMut(VReg)) {
-        match self {
-            Inst::Iconst(d, _) | Inst::Fconst(d, _, _) | Inst::SlotAddr(d, _) | Inst::Addr(d, _) | Inst::FnAddr(d, _) | Inst::TlsAddr(d, _) | Inst::TlsStatic(d, _) | Inst::VConst(d, _) => f(*d),
-            Inst::Mov(d, _) | Inst::INeg(_, d, _) | Inst::INot(_, d, _) | Inst::IBit(_, d, _) | Inst::FUnary(_, _, d, _) | Inst::Conv(_, d, _) | Inst::IBinI(_, _, d, _, _) | Inst::ICmpI(_, _, d, _, _) | Inst::Load(_, d, _, _) | Inst::VSplat(d, _) | Inst::VExtract(d, _, _) | Inst::VLoad(d, _, _) | Inst::VAny(d, _) | Inst::AtomicLoad(_, _, d, _) => f(*d),
-            Inst::IBin(_, _, d, _, _) | Inst::ICmp(_, _, d, _, _) | Inst::FBin(_, _, d, _, _) | Inst::FCmp(_, _, d, _, _) | Inst::VGather(d, _, _) | Inst::VTbl(d, _, _, _) | Inst::VShuffle(d, _, _, _) | Inst::VX(_, d, _, _) | Inst::AtomicRmw(_, _, _, d, _, _) | Inst::LoadX(_, d, _, _, _, _) | Inst::VLoadX(d, _, _, _, _) => f(*d),
-            Inst::Sel(d, _, _, _) | Inst::SelCmp(d, _, _, _) | Inst::VX3(_, d, _, _, _) | Inst::VSel(d, _, _, _) | Inst::VFma(_, _, _, _, d, _, _, _) | Inst::FMulAdd(_, _, _, d, _, _, _) | Inst::AtomicCas(_, _, _, d, _, _, _) => f(*d),
-            Inst::VInsert(d, _, _, _) => f(*d),
-            Inst::Call(_, _, rets) => rets.iter().for_each(|r| f(*r)),
-            Inst::FpEnv(_, v) => f(*v),
-            Inst::Cpuid(ds, a, b) => { ds.iter().for_each(|d| f(*d)); f(*a); f(*b); }
-            Inst::Xgetbv(d, a) => { f(*d); f(*a); }
-            Inst::Store(..) | Inst::Copy(..) | Inst::VStore(..) | Inst::VStoreX(..) | Inst::AtomicStore(..) | Inst::StoreX(..) | Inst::Fence(..) | Inst::Coverage { .. } | Inst::StorageDead(..) => {}
-        }
+        walk_inst_vregs!(self, conservative_defs, |_| {}, f);
     }
 
     /// Every vreg operand and result, in place (renaming without rebuilding the instruction).
+    #[inline]
+    #[allow(unused_variables)]
     pub fn vregs_mut(&mut self, mut f: impl FnMut(&mut VReg)) {
-        match self {
-            Inst::Iconst(d, _) | Inst::Fconst(d, _, _) | Inst::SlotAddr(d, _) | Inst::Addr(d, _) | Inst::FnAddr(d, _) | Inst::TlsAddr(d, _) | Inst::TlsStatic(d, _) | Inst::VConst(d, _) => f(d),
-            Inst::Mov(d, a) | Inst::INeg(_, d, a) | Inst::INot(_, d, a) | Inst::IBit(_, d, a) | Inst::FUnary(_, _, d, a) | Inst::Conv(_, d, a) | Inst::IBinI(_, _, d, a, _) | Inst::ICmpI(_, _, d, a, _) | Inst::Load(_, d, a, _) | Inst::VSplat(d, a) | Inst::VExtract(d, a, _) | Inst::VLoad(d, a, _) | Inst::VAny(d, a) | Inst::AtomicLoad(_, _, d, a) => {
-                f(d);
-                f(a);
-            }
-            Inst::Store(_, a, _, b) | Inst::Copy(a, b, _) | Inst::VStore(a, _, b) | Inst::AtomicStore(_, _, a, b) => {
-                f(a);
-                f(b);
-            }
-            Inst::IBin(_, _, d, a, b) | Inst::ICmp(_, _, d, a, b) | Inst::FBin(_, _, d, a, b) | Inst::FCmp(_, _, d, a, b) | Inst::VGather(d, a, b) | Inst::VTbl(d, a, b, _) | Inst::VShuffle(d, a, b, _) | Inst::VX(_, d, a, b) | Inst::AtomicRmw(_, _, _, d, a, b) | Inst::LoadX(_, d, a, b, _, _) | Inst::VLoadX(d, a, b, _, _) => {
-                f(d);
-                f(a);
-                f(b);
-            }
-            Inst::StoreX(_, a, b, _, _, c) | Inst::VStoreX(a, b, _, _, c) | Inst::VInsert(a, b, _, c) => {
-                f(a);
-                f(b);
-                f(c);
-            }
-            Inst::Sel(d, a, b, c) | Inst::VX3(_, d, a, b, c) | Inst::VSel(d, a, b, c) | Inst::VFma(_, _, _, _, d, a, b, c) | Inst::FMulAdd(_, _, _, d, a, b, c) | Inst::AtomicCas(_, _, _, d, a, b, c) => {
-                f(d);
-                f(a);
-                f(b);
-                f(c);
-            }
-            Inst::SelCmp(d, c, a, b) => {
-                f(d);
-                c.vregs_mut(&mut f);
-                f(a);
-                f(b);
-            }
-            Inst::Call(c, args, rets) => {
-                if let Callee::Indirect(v) | Callee::CIndirect(v, _) = c {
-                    f(v);
-                }
-                args.iter_mut().for_each(&mut f);
-                rets.iter_mut().for_each(&mut f);
-            }
-            Inst::Fence(..) | Inst::Coverage { .. } | Inst::StorageDead(..) => {}
-            Inst::FpEnv(_, v) => f(v),
-            Inst::Cpuid(ds, a, b) => {
-                ds.iter_mut().for_each(&mut f);
-                f(a);
-                f(b);
-            }
-            Inst::Xgetbv(d, a) => { f(d); f(a); }
-        }
+        walk_inst_vregs!(self, mut_all, f, |_| {});
     }
 }
 
@@ -1314,7 +1667,9 @@ pub struct Slot {
     pub born: bool,
     /// made by lowering as a call's result buffer (a result returned in memory), of the result
     /// type's size: that call writes all of it (opt::slot_colors checks it is still passed to
-    /// one call only)
+    /// one call only). Every call handed the slot as its result buffer writes all of it: a slot
+    /// joined along a whole copy keeps the flag of either side, one that a smaller result buffer
+    /// becomes the start of loses it (opt::coalesce_slot_copies).
     pub ret: bool,
 }
 
@@ -1332,6 +1687,109 @@ pub struct Access {
 /// A callee's `Access` through a pointer argument; None when not known (anywhere it can reach,
 /// read and written).
 pub type Extent = Option<Access>;
+
+/// Bit flags of `IpSummary::flags`. `0` is unknown: every pass then takes the call as any call.
+pub const IP_VALID: u16 = 1 << 0;
+/// No observable memory read or written (the body's own frame slots aside), a deterministic
+/// function of its arguments, no atomics, fences, asm, FP environment or I/O. Implies
+/// `IP_READONLY`.
+pub const IP_PURE: u16 = 1 << 1;
+/// Reads memory only: no observable store, no atomic access or fence, no I/O. A caller's loads
+/// stay valid across the call.
+pub const IP_READONLY: u16 = 1 << 2;
+/// Never unwinds out of itself.
+pub const IP_NOUNWIND: u16 = 1 << 3;
+/// The one integer or pointer result is nonzero on every normal return.
+pub const IP_NONNULL_RET: u16 = 1 << 4;
+/// The one integer result lies in `[ret_lo, ret_hi]` (unsigned, inclusive) on every normal
+/// return, as a value of `ret_bytes` bytes.
+pub const IP_HAS_RANGE: u16 = 1 << 5;
+/// Returns on every input (no cycle and every callee returns, or the source says so with
+/// `RelaxHints::PURE`). Deleting an unused pure call needs it.
+pub const IP_WILLRETURN: u16 = 1 << 6;
+/// May run where the program would not have called it (hoisted before a loop that runs zero
+/// times): pure, nounwind, returns, and holds no instruction that can trap.
+pub const IP_SPECULATABLE: u16 = 1 << 7;
+
+/// What a caller's passes may assume of one direct callee (`Func::call_summaries`): 24 bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct IpSummary {
+    pub flags: u16,
+    /// the width in bytes (1, 2, 4, 8) of the `IP_HAS_RANGE` interval; 0 without one
+    pub ret_bytes: u8,
+    pub _pad: u8,
+    /// bit k (k < 32): parameter k is never stored to memory, returned, or passed on to a callee
+    /// that keeps it
+    pub nocapture_mask: u32,
+    /// the `IP_HAS_RANGE` interval, unsigned and inclusive
+    pub ret_lo: u64,
+    pub ret_hi: u64,
+}
+
+impl IpSummary {
+    pub const UNKNOWN: Self = Self { flags: 0, ret_bytes: 0, _pad: 0, nocapture_mask: 0, ret_lo: 0, ret_hi: u64::MAX };
+
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.flags & IP_VALID != 0
+    }
+    #[inline]
+    pub const fn is_pure(self) -> bool {
+        self.flags & IP_PURE != 0
+    }
+    #[inline]
+    pub const fn is_readonly(self) -> bool {
+        self.flags & (IP_READONLY | IP_PURE) != 0
+    }
+    #[inline]
+    pub const fn is_nounwind(self) -> bool {
+        self.flags & IP_NOUNWIND != 0
+    }
+    #[inline]
+    pub const fn is_nonnull_ret(self) -> bool {
+        self.flags & IP_NONNULL_RET != 0
+    }
+    #[inline]
+    pub const fn is_willreturn(self) -> bool {
+        self.flags & IP_WILLRETURN != 0
+    }
+    #[inline]
+    pub const fn is_speculatable(self) -> bool {
+        self.flags & IP_SPECULATABLE != 0
+    }
+    #[inline]
+    pub const fn arg_nocapture(self, idx: usize) -> bool {
+        idx < 32 && (self.nocapture_mask & (1u32 << idx)) != 0
+    }
+    #[inline]
+    pub const fn return_range(self) -> Option<(u8, u64, u64)> {
+        if self.flags & IP_HAS_RANGE != 0 && self.ret_bytes > 0 && self.ret_lo <= self.ret_hi {
+            Some((self.ret_bytes, self.ret_lo, self.ret_hi))
+        } else {
+            None
+        }
+    }
+    /// The summary carries a fact a pass can use (more than `IP_VALID`).
+    #[inline]
+    pub const fn has_facts(self) -> bool {
+        (self.flags & !IP_VALID) != 0 || self.nocapture_mask != 0
+    }
+
+    /// What holds of both: the summary of a slot two bodies each carried one for (an inlined
+    /// callee's entry met its host's). Flags and nocapture bits intersect; the range widens to
+    /// cover both, or goes when either has none or the widths differ.
+    pub fn meet(self, o: IpSummary) -> IpSummary {
+        let mut flags = self.flags & o.flags;
+        let nocapture_mask = self.nocapture_mask & o.nocapture_mask;
+        match (self.return_range(), o.return_range()) {
+            (Some((ab, alo, ahi)), Some((bb, blo, bhi))) if ab == bb => IpSummary { flags: flags | IP_HAS_RANGE, ret_bytes: ab, _pad: 0, nocapture_mask, ret_lo: alo.min(blo), ret_hi: ahi.max(bhi) },
+            _ => {
+                flags &= !IP_HAS_RANGE;
+                IpSummary { flags, nocapture_mask, ..IpSummary::UNKNOWN }
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Func {
@@ -1368,6 +1826,10 @@ pub struct Func {
     /// slot passed there is written by the call, not read (forward_slot_dests_x builds such a
     /// result straight where it is copied to)
     pub sret_callees: Vec<u32>,
+    /// Symbols the embedder attaches to this body for Relax's real-time call-site notes.
+    /// `relax_codegen::native::compile_freq` emits them as `RelocKind::Note` after the code's
+    /// relocations. A caller that inlines this body takes its notes too (opt.rs).
+    pub notes: Vec<Sym>,
     /// (callee, argument index, may return it) of calls whose callee keeps no copy of that
     /// pointer argument (codegen opt::param_escape over its body): a frame address passed there
     /// does not escape for sibling calls (tail.rs), the call's result is one when it may be
@@ -1377,6 +1839,10 @@ pub struct Func {
     /// Nounwind query answers consulted by this body's optimization, including false.
     /// They travel with the immutable O1 body, not with a mutable function slot.
     pub nounwind_inputs: Vec<(u32, bool)>,
+    /// What this body's passes may assume of its direct `Callee::Fn(slot)` callees: sorted by
+    /// slot, one entry per slot, only entries with `has_facts()`. Set by the O3 build from the
+    /// callees' bodies (the JIT records each as a dependency); empty otherwise.
+    pub call_summaries: Vec<(u32, IpSummary)>,
     /// This O1 body needs only mandatory legalization before direct codegen.
     /// Retained with the RIR across the startup boundary; O3 clears it.
     pub baseline: bool,
@@ -1422,6 +1888,10 @@ pub struct Func {
     /// (the JIT's ctfe_twin.rs): a constant's endless recursion ends in the stack overflow the
     /// evaluation reports, as rustc's interpreter ends at its frame limit.
     pub keep_frames: bool,
+    /// What the source asks of this body's compilation (relax-api's hint attributes, on the fn
+    /// or inherited from its impl blocks and modules). A hint of this fn alone: a body that
+    /// inlines it keeps its own. No pass reads them yet.
+    pub hints: RelaxHints,
     /// The inline stack (`pos_ctx`): context k (1-based) is entry k-1, (the call's position -- its
     /// own context is the parent's --, a position inside the inlined fn naming it). Machine code
     /// carries it in its pc map (`inline_pc_entries`).
@@ -1458,33 +1928,104 @@ pub struct Func {
     pub copy_ver: Option<(Sym, u64)>,
     /// A live session: the size of the guards of the copies this body inlined (`opt::inline_site`):
     /// code only a patch runs, which a caller's inliner prices the body without, so a live session
-    /// inlines what a run without patches does.
+    /// inlines what a run without patches does. Every session: the made cells' sets of the trait
+    /// objects it makes (the compiler's lowering; a load and a branch, the store once), priced out
+    /// alike: a body inlines as it would without them.
     pub guard_size: GuardSize,
     /// A live session's root build split after its first inlining round (`opt::split_patched_path`):
     /// its copy-version compares are exits, each leaving for the patched path (a copy of the rest of
     /// the fn whose copies keep their guards) once a patch moved the version, and never coming back.
     /// Its fast blocks hold no guard and no slow call.
     pub patched_path: bool,
+    /// The digest gate (JITPERF): the digest of this body's own lowering, before inlining and
+    /// passes (`lowering_digest`), carried through the passes. None: not taken (unknown).
+    pub digest: Option<std::sync::Arc<BodyDigest>>,
+    /// Parallel to `inl_slots`: the digest of the body each inline context took in (that body's
+    /// `digest`; None unknown), so a host's record says what it copied even of a callee that has
+    /// no code of its own.
+    pub inl_digest: Vec<Option<std::sync::Arc<BodyDigest>>>,
+    /// Parallel to `inl_slots`: the body each context took in held a call or a cycle, so a frame
+    /// can wait inside the copy (`opt::inline_site`).
+    pub inl_waits: Vec<bool>,
 }
 
-/// The guards' share of a body (`Func::guard_size`): their compares at the sites (the check and
-/// slow blocks they branch to are found from the slow calls: `opt::guard_blocks`).
+/// A body's digest as lowered (the digest gate, JITPERF): a hash of what its code does, with the
+/// function slots and the symbols it names numbered by first occurrence, plus those slots and
+/// symbol ids in that order. Equal raw hashes and the same instances and objects in the lists
+/// are the same code. Positions are out (a moved fn is the same code); a panic's location is in,
+/// through its symbol. The session resolves the lists to identities (a slot's instance identity,
+/// a data object's content), giving a digest that holds across runs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BodyDigest {
+    pub raw: u128,
+    pub slots: Vec<u32>,
+    pub syms: Vec<u32>,
+}
+
+/// Numbers by first occurrence (`Func::lowering_digest`).
+#[derive(Default)]
+struct FirstSeen {
+    ix: std::collections::HashMap<u32, u32, std::hash::BuildHasherDefault<IdHash>>,
+    order: Vec<u32>,
+}
+
+/// FirstSeen's hasher: its keys are slot and symbol ids, looked up at each occurrence in a body
+/// (a digest is taken of every body lowered); the multiply-rotate mix of rustc's FxHasher.
+#[derive(Default)]
+struct IdHash(u64);
+
+impl std::hash::Hasher for IdHash {
+    fn write(&mut self, b: &[u8]) {
+        for &x in b {
+            self.write_u64(x as u64);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, x: u32) {
+        self.write_u64(x as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0xf135_7aea_2e62_a9c5);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+impl FirstSeen {
+    fn get(&mut self, x: u32) -> u32 {
+        let n = self.order.len() as u32;
+        *self.ix.entry(x).or_insert_with(|| {
+            self.order.push(x);
+            n
+        })
+    }
+}
+
+/// The share of a body its callers' inliner prices it without (`Func::guard_size`): the guards'
+/// compares at the sites (the check and slow blocks they branch to are found from the slow calls:
+/// `opt::guard_blocks`), and the made cells' sets with their blocks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct GuardSize {
     pub insts: u32,
     /// their rustc inline cost (`opt::rustc_inline_cost`; the sites' branches included)
     pub cost: u32,
+    /// blocks no slow call tells: a made cell's set and the join after it
+    pub blocks: u32,
 }
 
 impl GuardSize {
     pub fn add(&mut self, o: GuardSize) {
         self.insts += o.insts;
         self.cost += o.cost;
+        self.blocks += o.blocks;
     }
 
     pub fn sub(&mut self, o: GuardSize) {
         self.insts = self.insts.saturating_sub(o.insts);
         self.cost = self.cost.saturating_sub(o.cost);
+        self.blocks = self.blocks.saturating_sub(o.blocks);
     }
 }
 
@@ -1547,6 +2088,13 @@ impl Func {
         for (c, _) in &mut self.nounwind_inputs {
             f(c);
         }
+        for (c, _) in &mut self.call_summaries {
+            f(c);
+        }
+        // (a renaming need not keep the order `call_summary` searches by)
+        if self.call_summaries.len() > 1 {
+            self.call_summaries.sort_unstable_by_key(|x| x.0);
+        }
         for c in &mut self.inl_slots {
             f(c);
         }
@@ -1562,16 +2110,24 @@ impl Func {
     /// compared through its own map (`ma` for self, `mb` for `o`; block counts by bits). With
     /// injective maps: the bodies are equal up to a renaming of their slots.
     pub fn same_body_mapped(&self, ma: &mut dyn FnMut(u32) -> u32, o: &Func, mb: &mut dyn FnMut(u32) -> u32) -> bool {
-        let Func { name: _, blocks, vregs, slots, params, rets, file, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, nocapture, nounwind_inputs, baseline, lowering: _, pending, full, owned, nonnull, param_ints, ranged, naked, inl, inl_slots, dbg, halves, patch_flag: _, guard_calls, unguarded_flags: _, copy_ver: _, guard_size, patched_path, keep_frames } = self;
+        self.same_body_mapped_syms(ma, o, mb, &mut |_, _| false)
+    }
+
+    /// `same_body_mapped`, where two different symbols an `Inst::Addr` takes on each side are
+    /// equal when `sym_eq(self's, o's)` says so (two data objects of equal contents: a promoted
+    /// constant is one object per body that promotes it).
+    pub fn same_body_mapped_syms(&self, ma: &mut dyn FnMut(u32) -> u32, o: &Func, mb: &mut dyn FnMut(u32) -> u32, sym_eq: &mut dyn FnMut(Sym, Sym) -> bool) -> bool {
+        let Func { name: _, blocks, vregs, slots, params, rets, file, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, notes, nocapture, nounwind_inputs, call_summaries, baseline, lowering: _, pending, full, owned, nonnull, param_ints, ranged, naked, inl, inl_slots, dbg, halves, patch_flag: _, guard_calls, unguarded_flags: _, copy_ver: _, guard_size, patched_path, keep_frames, digest: _, inl_digest: _, inl_waits: _, hints } = self;
         let callee_eq = |a: &Callee, ma: &mut dyn FnMut(u32) -> u32, b: &Callee, mb: &mut dyn FnMut(u32) -> u32| match (a, b) {
             (Callee::Fn(x), Callee::Fn(y)) => ma(*x) == mb(*y),
             (Callee::CFn(x, xs), Callee::CFn(y, ys)) => ma(*x) == mb(*y) && xs == ys,
             (Callee::Fn(_) | Callee::CFn(..), _) | (_, Callee::Fn(_) | Callee::CFn(..)) => false,
             _ => a == b,
         };
-        let inst_eq = |a: &Inst, ma: &mut dyn FnMut(u32) -> u32, b: &Inst, mb: &mut dyn FnMut(u32) -> u32| match (a, b) {
+        let mut inst_eq = |a: &Inst, ma: &mut dyn FnMut(u32) -> u32, b: &Inst, mb: &mut dyn FnMut(u32) -> u32| match (a, b) {
             (Inst::Call(x, xa, xr), Inst::Call(y, ya, yr)) => xa == ya && xr == yr && callee_eq(x, ma, y, mb),
             (Inst::FnAddr(v, x), Inst::FnAddr(w, y)) => v == w && ma(*x) == mb(*y),
+            (Inst::Addr(v, x), Inst::Addr(w, y)) => v == w && (x == y || sym_eq(*x, *y)),
             (Inst::FnAddr(..), _) | (_, Inst::FnAddr(..)) => false,
             _ => a == b,
         };
@@ -1599,10 +2155,13 @@ impl Func {
             && *sret == o.sret
             && sret_callees.len() == o.sret_callees.len()
             && sret_callees.iter().zip(&o.sret_callees).all(|(x, y)| ma(*x) == mb(*y))
+            && *notes == o.notes
             && nocapture.len() == o.nocapture.len()
             && nocapture.iter().zip(&o.nocapture).all(|(x, y)| x.1 == y.1 && x.2 == y.2 && x.3 == y.3 && callee_eq(&x.0, ma, &y.0, mb))
             && nounwind_inputs.len() == o.nounwind_inputs.len()
             && nounwind_inputs.iter().zip(&o.nounwind_inputs).all(|(x, y)| x.1 == y.1 && ma(x.0) == mb(y.0))
+            && call_summaries.len() == o.call_summaries.len()
+            && call_summaries.iter().zip(&o.call_summaries).all(|(x, y)| x.1 == y.1 && ma(x.0) == mb(y.0))
             && *baseline == o.baseline
             && *full == o.full
             && *owned == o.owned
@@ -1622,12 +2181,118 @@ impl Func {
             && *guard_size == o.guard_size
             && *patched_path == o.patched_path
             && *keep_frames == o.keep_frames
+            && *hints == o.hints
+    }
+
+    /// The digest gate's digest of this body as lowered (`BodyDigest`): everything that changes what
+    /// the code does, its slots and symbols numbered by first occurrence. Left out: positions
+    /// (`pos`, `term_pos`, `inl`, `dbg`, `file`), block counts, the coverage probes' words, and
+    /// what a build sets after lowering (tier flags, pending slots, guards, copy versions). The
+    /// noalias facts count as one set, withheld or not (SPEC-V moves them by verdict, not text).
+    pub fn lowering_digest(&self) -> BodyDigest {
+        use std::hash::Hash;
+        let Func { name: _, blocks, vregs, slots, params, rets, file: _, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, notes, nocapture, nounwind_inputs, call_summaries, baseline: _, lowering: _, pending: _, full: _, owned, nonnull, param_ints, ranged, naked, inl: _, inl_slots: _, dbg: _, halves, patch_flag: _, guard_calls: _, unguarded_flags: _, copy_ver: _, guard_size: _, patched_path: _, keep_frames, digest: _, inl_digest: _, inl_waits: _, hints } = self;
+        fn sym(s: &Sym, h: &mut relax_session::sip::Sip128, sy: &mut FirstSeen) {
+            sy.get(s.id).hash(h);
+            s.off.hash(h);
+        }
+        fn callee(c: &Callee, h: &mut relax_session::sip::Sip128, sl: &mut FirstSeen, sy: &mut FirstSeen) {
+            std::mem::discriminant(c).hash(h);
+            match c {
+                Callee::Part(id) => id.hash(h),
+                Callee::Fn(x) => sl.get(*x).hash(h),
+                Callee::CFn(x, g) => {
+                    sl.get(*x).hash(h);
+                    g.hash(h);
+                }
+                Callee::Host(s) => sym(s, h, sy),
+                Callee::CHost(s, g) => {
+                    sym(s, h, sy);
+                    g.hash(h);
+                }
+                Callee::Asm(a) => {
+                    let AsmBlock { code, fixups, ins, outs, regs, writes, opts } = &**a;
+                    (code, ins, outs, regs, writes, opts).hash(h);
+                    fixups.len().hash(h);
+                    for (o, k, s) in fixups {
+                        (o, k).hash(h);
+                        sym(s, h, sy);
+                    }
+                }
+                Callee::Indirect(_) | Callee::CIndirect(..) => c.hash(h),
+            }
+        }
+        let mut h = relax_session::sip::Sip128::new();
+        let (mut sl, mut sy) = (FirstSeen::default(), FirstSeen::default());
+        blocks.len().hash(&mut h);
+        for b in blocks {
+            b.insts.len().hash(&mut h);
+            for i in &b.insts {
+                std::mem::discriminant(i).hash(&mut h);
+                match i {
+                    // (a probe's counter word is this run's address; the probe itself is kept)
+                    Inst::Coverage { .. } => {}
+                    Inst::Addr(v, s) | Inst::TlsAddr(v, s) | Inst::TlsStatic(v, s) => {
+                        v.hash(&mut h);
+                        sym(s, &mut h, &mut sy);
+                    }
+                    Inst::FnAddr(v, x) => {
+                        v.hash(&mut h);
+                        sl.get(*x).hash(&mut h);
+                    }
+                    Inst::Call(c, a, r) => {
+                        callee(c, &mut h, &mut sl, &mut sy);
+                        a.hash(&mut h);
+                        r.hash(&mut h);
+                    }
+                    _ => i.hash(&mut h),
+                }
+            }
+            b.term.hash(&mut h);
+        }
+        vregs.hash(&mut h);
+        slots.len().hash(&mut h);
+        for Slot { size, align, arg, born, ret } in slots {
+            (size, align, arg, born, ret).hash(&mut h);
+        }
+        let mut na: Vec<u32> = noalias.iter().chain(withheld_noalias.iter()).map(|v| v.0).collect();
+        na.sort_unstable();
+        na.dedup();
+        (params, rets, na, plain_calls, deref, cabi, sret).hash(&mut h);
+        sret_callees.len().hash(&mut h);
+        for x in sret_callees {
+            sl.get(*x).hash(&mut h);
+        }
+        notes.len().hash(&mut h);
+        for note in notes {
+            sym(note, &mut h, &mut sy);
+        }
+        nocapture.len().hash(&mut h);
+        for (c, i, r, e) in nocapture {
+            callee(c, &mut h, &mut sl, &mut sy);
+            (i, r, e).hash(&mut h);
+        }
+        nounwind_inputs.len().hash(&mut h);
+        for (x, v) in nounwind_inputs {
+            sl.get(*x).hash(&mut h);
+            v.hash(&mut h);
+        }
+        // (only when present: a body as lowered has none, and keeps the digest it had)
+        if !call_summaries.is_empty() {
+            call_summaries.len().hash(&mut h);
+            for (x, s) in call_summaries {
+                sl.get(*x).hash(&mut h);
+                s.hash(&mut h);
+            }
+        }
+        (owned, nonnull, param_ints, ranged, naked, halves, keep_frames, hints).hash(&mut h);
+        BodyDigest { raw: h.finish128(), slots: sl.order, syms: sy.order }
     }
 
     /// A hash of what `same_body_mapped` compares, the function slots replaced by `m(slot)`.
     pub fn hash_body_mapped<H: std::hash::Hasher>(&self, h: &mut H, m: &mut dyn FnMut(u32) -> u32) {
         use std::hash::Hash;
-        let Func { name: _, blocks, vregs, slots, params, rets, file, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, nocapture, nounwind_inputs, baseline, lowering: _, pending, full, owned, nonnull, param_ints, ranged, naked, inl, inl_slots, dbg, halves, patch_flag: _, guard_calls, unguarded_flags: _, copy_ver: _, guard_size, patched_path, keep_frames } = self;
+        let Func { name: _, blocks, vregs, slots, params, rets, file, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, notes, nocapture, nounwind_inputs, call_summaries, baseline, lowering: _, pending, full, owned, nonnull, param_ints, ranged, naked, inl, inl_slots, dbg, halves, patch_flag: _, guard_calls, unguarded_flags: _, copy_ver: _, guard_size, patched_path, keep_frames, digest: _, inl_digest: _, inl_waits: _, hints } = self;
         fn callee<H: std::hash::Hasher>(c: &Callee, h: &mut H, m: &mut dyn FnMut(u32) -> u32) {
             match c {
                 Callee::Fn(x) => {
@@ -1676,6 +2341,7 @@ impl Func {
         for x in sret_callees {
             m(*x).hash(h);
         }
+        notes.hash(h);
         nocapture.len().hash(h);
         for (c, i, r, e) in nocapture {
             callee(c, h, m);
@@ -1701,6 +2367,9 @@ impl Func {
         if !param_ints.is_empty() {
             param_ints.hash(h);
         }
+        if !hints.is_empty() {
+            hints.hash(h);
+        }
         // (only when present: bodies without the hint keep the hash they had before it existed)
         if !halves.is_empty() {
             halves.hash(h);
@@ -1717,6 +2386,12 @@ impl Func {
         }
         if *keep_frames {
             keep_frames.hash(h);
+        }
+        if !call_summaries.is_empty() {
+            call_summaries.len().hash(h);
+            for (x, s) in call_summaries {
+                (m(*x), s).hash(h);
+            }
         }
     }
 
@@ -1872,9 +2547,75 @@ pub fn inline_pc_entries(f: &Func) -> impl Iterator<Item = (u32, u64)> + '_ {
     f.inl.iter().flat_map(|&(call, callee)| [(u32::MAX, call), (u32::MAX, callee)])
 }
 
+// An ordinary dbgloc table begins with a canonical varint (variable count), so it
+// never starts with this two-byte encoding of zero. Joined tables use the same outer
+// PC_VARS length/chunks as ordinary ones, including in mapped images.
+const PART_LOCALS: [u8; 2] = [0x80, 0];
+
+/// Select the local table for a lookup PC and return its function-relative PC.
+pub fn part_local_table(bytes: &[u8], off: u32) -> Option<(&[u8], u32)> {
+    let Some(b) = bytes.strip_prefix(&PART_LOCALS) else { return Some((bytes, off)) };
+    let p_off = u32::from_le_bytes(b.get(..4)?.try_into().ok()?);
+    let host_len = u32::from_le_bytes(b.get(4..8)?.try_into().ok()?) as usize;
+    let part_len = u32::from_le_bytes(b.get(8..12)?.try_into().ok()?) as usize;
+    let tables = b.get(12..)?;
+    if host_len.checked_add(part_len)? != tables.len() { return None; }
+    let (host, part) = tables.split_at(host_len);
+    Some(if off < p_off { (host, off) } else { (part, off - p_off) })
+}
+
+fn join_part_pc_maps(host: &mut Vec<(u32, u64)>, part: &[(u32, u64)], p_off: u32, text_len: u32) -> Result<(), String> {
+    use crate::dbgloc::{self, PC_VARS};
+    let hm = host.split_off(host.partition_point(|e| e.0 < PC_VARS));
+    let (part_rows, pm) = part.split_at(part.partition_point(|e| e.0 < PC_VARS));
+    let (hv, hi) = hm.split_at(hm.partition_point(|e| e.0 == PC_VARS));
+    let (pv, pi) = pm.split_at(pm.partition_point(|e| e.0 == PC_VARS));
+    if hi.len() % 2 != 0 || pi.len() % 2 != 0 {
+        return Err("incomplete inline context in outlined body".into());
+    }
+    // The split may have inherited a common prefix. Keep those IDs, then place P's
+    // remaining call/anchor pairs after the host's. Never alias an unrepresentable ID.
+    let shared = hi.chunks_exact(2).zip(pi.chunks_exact(2)).take_while(|(h, p)| h == p).count();
+    let ctx = |c: u64| -> Result<u64, &'static str> {
+        if c <= shared as u64 || c == POS_CTX_LOST { return Ok(c); }
+        let new = c + (hi.len() / 2 - shared) as u64;
+        if new >= POS_CTX_LOST { return Err("joined inline context exceeds the position format"); }
+        Ok(new)
+    };
+    let pos = |p| ctx(pos_ctx(p)).map(|c| pos_with_ctx(p, c));
+    host.push((p_off, pos(part_rows.first().map_or(0, |e| e.1))?));
+    for &(off, p) in part_rows {
+        host.push((p_off.checked_add(off).ok_or("part source offset overflow")?, pos(p)?));
+    }
+    if let Some(&(_, file_pos)) = hv.first().or(pv.first()) {
+        let h = dbgloc::from_pc_entries(hv.iter().copied());
+        let mut p = dbgloc::from_pc_entries(pv.iter().copied());
+        if !p.is_empty() && hi.len() / 2 > shared && pi.len() / 2 > shared {
+            let mut t = dbgloc::decode(&p).ok_or("invalid part local table")?;
+            for v in &mut t.vars { v.ctx = ctx(v.ctx.into())? as u16; }
+            p = dbgloc::encode(&t);
+        }
+        let mut bytes = Vec::from(PART_LOCALS);
+        bytes.extend_from_slice(&p_off.to_le_bytes());
+        for n in [h.len(), p.len()] {
+            bytes.extend_from_slice(&u32::try_from(n).map_err(|_| "local table exceeds PC_VARS length")?.to_le_bytes());
+        }
+        bytes.extend(h);
+        bytes.extend(p);
+        u32::try_from(bytes.len()).map_err(|_| "joined local tables exceed PC_VARS length")?;
+        // A patched source run ends within text. A byte-counting reader must never
+        // extend the last patched run to the synthetic PC_VARS offset.
+        if host.last().is_some_and(|e| pos_patched(e.1)) { host.push((text_len, 0)); }
+        host.extend(dbgloc::pc_entries(&bytes, pos_file(file_pos)));
+    }
+    host.extend_from_slice(hi);
+    for &(_, p) in &pi[2 * shared..] { host.push((u32::MAX, pos(p)?)); }
+    Ok(())
+}
+
 impl Func {
     pub fn new(name: String, file: u32) -> Func {
-        Func { name, blocks: Vec::new(), vregs: Vec::new(), slots: Vec::new(), params: Vec::new(), rets: Vec::new(), file, noalias: Vec::new(), withheld_noalias: Vec::new(), plain_calls: false, deref: Vec::new(), cabi: None, sret: None, sret_callees: Vec::new(), nocapture: Vec::new(), nounwind_inputs: Vec::new(), baseline: false, lowering: None, pending: Vec::new(), full: false, owned: Vec::new(), nonnull: Vec::new(), param_ints: Vec::new(), ranged: Vec::new(), naked: false, inl: Vec::new(), inl_slots: Vec::new(), dbg: Vec::new(), halves: Vec::new(), patch_flag: None, guard_calls: Vec::new(), unguarded_flags: Vec::new(), copy_ver: None, guard_size: GuardSize::default(), patched_path: false, keep_frames: false }
+        Func { name, blocks: Vec::new(), vregs: Vec::new(), slots: Vec::new(), params: Vec::new(), rets: Vec::new(), file, noalias: Vec::new(), withheld_noalias: Vec::new(), plain_calls: false, deref: Vec::new(), cabi: None, sret: None, sret_callees: Vec::new(), notes: Vec::new(), nocapture: Vec::new(), nounwind_inputs: Vec::new(), call_summaries: Vec::new(), baseline: false, lowering: None, pending: Vec::new(), full: false, owned: Vec::new(), nonnull: Vec::new(), param_ints: Vec::new(), ranged: Vec::new(), naked: false, inl: Vec::new(), inl_slots: Vec::new(), dbg: Vec::new(), halves: Vec::new(), patch_flag: None, guard_calls: Vec::new(), unguarded_flags: Vec::new(), copy_ver: None, guard_size: GuardSize::default(), patched_path: false, keep_frames: false, digest: None, inl_digest: Vec::new(), inl_waits: Vec::new(), hints: RelaxHints::NONE }
     }
     pub fn vreg(&mut self, c: Cls) -> VReg {
         self.vregs.push(c);
@@ -1891,6 +2632,17 @@ impl Func {
 
     /// Is the call at `blocks[bi].insts[ii]` a guarded inline copy's slow call (`guard_calls`)?
     /// It runs only once a live patch replaced its callee.
+    #[inline]
+    pub fn call_summary(&self, slot: u32) -> IpSummary {
+        if self.call_summaries.is_empty() {
+            return IpSummary::UNKNOWN;
+        }
+        match self.call_summaries.binary_search_by_key(&slot, |x| x.0) {
+            Ok(i) => self.call_summaries[i].1,
+            Err(_) => IpSummary::UNKNOWN,
+        }
+    }
+
     pub fn guard_call(&self, bi: usize, ii: usize) -> bool {
         if self.guard_calls.is_empty() {
             return false;
@@ -1904,9 +2656,26 @@ impl Func {
     /// Text dump for debugging and the crash report.
     pub fn dump(&self) -> String {
         let mut s = format!("fn {} params {:?} rets {:?}\n", self.name, self.params, self.rets);
+        if !self.hints.is_empty() {
+            s.push_str(&format!("; hints: {}\n", self.hints));
+        }
         if !self.param_ints.is_empty() {
             let d: Vec<String> = self.param_ints.iter().map(|(v, n, sg)| format!("{:?}:{}{}", v, if *sg { "i" } else { "u" }, *n as u32 * 8)).collect();
             s.push_str(&format!("; declared params: {}\n", d.join(" ")));
+        }
+        if !self.noalias.is_empty() || !self.withheld_noalias.is_empty() {
+            s.push_str(&format!("; noalias {:?} withheld {:?}\n", self.noalias, self.withheld_noalias));
+        }
+        if !self.call_summaries.is_empty() {
+            let d: Vec<String> = self
+                .call_summaries
+                .iter()
+                .map(|(c, x)| match x.return_range() {
+                    Some((b, lo, hi)) => format!("fn{}:{:#x}/{:#x}/u{}[{:#x},{:#x}]", c, x.flags, x.nocapture_mask, b as u32 * 8, lo, hi),
+                    None => format!("fn{}:{:#x}/{:#x}", c, x.flags, x.nocapture_mask),
+                })
+                .collect();
+            s.push_str(&format!("; call_summaries {}\n", d.join(" ")));
         }
         if self.slots.iter().any(|x| x.size >= 1024) {
             let big: Vec<String> = self.slots.iter().enumerate().filter(|(_, x)| x.size >= 1024).map(|(i, x)| format!("{}:{}", i, x.size)).collect();
@@ -1925,7 +2694,7 @@ impl Func {
     /// A compare's operands against its kind.
     fn check_cmp(&self, c: &Cmp, what: &str) -> Result<(), String> {
         let want = match c {
-            Cmp::R(..) | Cmp::K(..) => Cls::I,
+            Cmp::R(..) | Cmp::K(..) | Cmp::O(..) => Cls::I,
             Cmp::F(_, true, ..) => Cls::F64,
             Cmp::F(_, false, ..) => Cls::F32,
         };
@@ -2182,7 +2951,7 @@ impl Func {
                     if *t >= nb || *u >= nb {
                         return Err(format!("{}: bad invoke target", self.name));
                     }
-                    if !matches!(b.insts.last(), Some(Inst::Call(Callee::Fn(_) | Callee::Indirect(_) | Callee::Host(_), _, _))) && !matches!(b.insts.last(), Some(Inst::Call(Callee::CFn(_, s) | Callee::CIndirect(_, s), _, _)) if s.unwinds) {
+                    if !matches!(b.insts.last(), Some(Inst::Call(Callee::Part(_) | Callee::Fn(_) | Callee::Indirect(_) | Callee::Host(_), _, _))) && !matches!(b.insts.last(), Some(Inst::Call(Callee::CFn(_, s) | Callee::CIndirect(_, s), _, _)) if s.unwinds) {
                         return Err(format!("{}: b{} invoke without a call that may unwind as its last instruction", self.name, bi));
                     }
                 }
@@ -2326,14 +3095,16 @@ fn fma_nan(a: u64, b: u64, c: u64, m: u32, e: u32, is_nan: bool) -> Option<u64> 
     }
 }
 
+/// `v` as a value of `it`: its low `it.bits` bits, extended by the type's sign. Any width below 64,
+/// not only the integer types': the select-tree compare fold narrows through low masks
+/// (`n % 2 == 0` reads `n & 1`, one bit wide), and a constant kept unmasked there compared both
+/// arms of `if c { 130 } else { 131 }` as odd. 64 bits and wider are the value itself.
 pub fn extend_const(v: i64, it: IntTy) -> i64 {
-    match (it.bits, it.signed) {
-        (8, true) => v as i8 as i64,
-        (8, false) => v as u8 as i64,
-        (16, true) => v as i16 as i64,
-        (16, false) => v as u16 as i64,
-        (32, true) => v as i32 as i64,
-        (32, false) => v as u32 as i64,
+    match it.bits {
+        1..=63 => {
+            let sh = 64 - it.bits as u32;
+            if it.signed { (v << sh) >> sh } else { ((v as u64) << sh >> sh) as i64 }
+        }
         _ => v,
     }
 }
@@ -2352,6 +3123,14 @@ pub const UNWIND_MAGIC: u32 = 0xA5;
 /// any of its calls (`UnwindInfo::fp_from_sp`): a thread walked without its registers (blocked in
 /// a syscall). A function without staged calls keeps UNWIND_MAGIC and costs nothing more.
 pub const UNWIND_MAGIC_STAGED: u32 = 0xA6;
+/// Two ordinary trailers (host, then part), followed by the part's code offset and this magic
+/// with the part trailer's word count in the low 24 bits. Each trailer is function-relative.
+pub const UNWIND_MAGIC_PART: u32 = 0xA7;
+
+pub fn part_trailer_words(p_off: u32, p_words: usize) -> [u32; 2] {
+    assert!(p_words <= 0xff_ffff, "part trailer word count must fit the head");
+    [p_off, UNWIND_MAGIC_PART << 24 | p_words as u32]
+}
 
 pub fn unwind_info_words(saved: &[u32], pads: &[(u32, u32)], staged: &[(u32, u32)], sp_off: u32) -> Vec<u32> {
     let mut w = Vec::with_capacity(2 * pads.len() + 2 * staged.len() + saved.len() / 4 + 4);
@@ -2374,7 +3153,8 @@ pub fn unwind_info_words(saved: &[u32], pads: &[(u32, u32)], staged: &[(u32, u32
 }
 
 /// Parsed trailer of a function's code (see `unwind_info_words`). Boxed slices: the code tables
-/// keep one per installed body.
+/// keep one per installed function.
+#[derive(Clone)]
 pub struct UnwindInfo {
     pub saved: Box<[u32]>,
     pub pads: Box<[(u32, u32)]>,
@@ -2384,11 +3164,6 @@ pub struct UnwindInfo {
 }
 
 impl UnwindInfo {
-    /// u32 words of the trailer
-    fn words(&self) -> usize {
-        2 * self.pads.len() + 2 * self.staged.len() + (self.saved.len() + 3) / 4 + 2 + usize::from(!self.staged.is_empty())
-    }
-
     /// The frame pointer of this function's frame from its stack pointer at the call whose
     /// return address is `ret_off` bytes into the code: the body's frame below it, and the
     /// call's stack arguments when it staged them.
@@ -2398,60 +3173,193 @@ impl UnwindInfo {
     }
 }
 
-/// Reads the trailer at the end of `code` (`len` bytes at `code`, a multiple of 4).
+fn unwind_word(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+}
+
+/// The ordinary trailer at the end of a word-aligned slice. Locating it reads just the header
+/// fields, so the startup image can keep the register and call tables mapped until a walk.
+struct UnwindTrailer<'a> {
+    bytes: &'a [u8],
+    n_pads: usize,
+    n_staged: usize,
+    n_saved: usize,
+}
+
+impl<'a> UnwindTrailer<'a> {
+    fn at_end(bytes: &'a [u8], joined: bool) -> Option<Self> {
+        let end = bytes.len();
+        let head = unwind_word(bytes, end.checked_sub(4)?);
+        let n_staged = match head >> 24 {
+            UNWIND_MAGIC => 0,
+            UNWIND_MAGIC_STAGED => {
+                let n = unwind_word(bytes, end.checked_sub(12)?);
+                if joined && n == 0 { return None; }
+                n
+            }
+            _ => return None,
+        };
+        let n_saved = (head >> 19) & 0x1f;
+        let n_pads = head & 0x7_ffff;
+        let words = 2 * (n_pads as u64 + n_staged as u64) + ((n_saved + 3) / 4) as u64 + 2 + u64::from(n_staged != 0);
+        let start = end.checked_sub(usize::try_from(words * 4).ok()?)?;
+        Some(Self { bytes: &bytes[start..], n_pads: n_pads as usize, n_staged: n_staged as usize, n_saved: n_saved as usize })
+    }
+
+    fn info(&self) -> UnwindInfo {
+        let pair = |k: usize| (unwind_word(self.bytes, 8 * k), unwind_word(self.bytes, 8 * k + 4));
+        let pads = (0..self.n_pads).map(pair).collect();
+        let staged = (self.n_pads..self.n_pads + self.n_staged).map(pair).collect();
+        let sbase = 8 * (self.n_pads + self.n_staged);
+        let saved = self.bytes[sbase..sbase + self.n_saved].iter().map(|&b| {
+            if b & 0x80 != 0 { 0x100 | (b & 0x7f) as u32 } else { b as u32 }
+        }).collect();
+        let sp_off = unwind_word(self.bytes, self.bytes.len() - 8);
+        UnwindInfo { saved, pads, sp_off, staged }
+    }
+}
+
+/// Reads one ordinary trailer at the end of `code`. A joined body's head describes two
+/// functions and must go through `split_unwind_info`.
 ///
 /// # Safety
 /// `code..code + len` must be readable.
 pub unsafe fn read_unwind_info(code: u64, len: u64) -> Option<UnwindInfo> {
-    if len < 8 {
-        return None;
-    }
-    let rd = |off: u64| -> u32 { std::ptr::read_unaligned((code + off) as *const u32) };
-    let end = len & !3;
-    let head = rd(end - 4);
-    let n_staged = match head >> 24 {
-        UNWIND_MAGIC => 0,
-        UNWIND_MAGIC_STAGED if end >= 12 => rd(end - 12) as u64,
-        _ => return None,
-    };
-    let n_saved = ((head >> 19) & 0x1f) as u64;
-    let n_pads = (head & 0x7_ffff) as u64;
-    let sp_off = rd(end - 8);
-    let saved_words = (n_saved + 3) / 4;
-    let words = 2 * n_pads + 2 * n_staged + saved_words + 2 + u64::from(n_staged != 0);
-    if words * 4 > end {
-        return None;
-    }
-    let base = end - words * 4;
-    let pair = |k: u64| (rd(base + 8 * k), rd(base + 8 * k + 4));
-    let pads = (0..n_pads).map(pair).collect();
-    let staged = (n_pads..n_pads + n_staged).map(pair).collect();
-    let sbase = base + 8 * (n_pads + n_staged);
-    let saved = (0..n_saved)
-        .map(|k| {
-            let b = (rd(sbase + 4 * (k / 4)) >> (8 * (k % 4))) & 0xff;
-            if b & 0x80 != 0 {
-                0x100 | (b & 0x7f)
-            } else {
-                b
-            }
-        })
-        .collect();
-    Some(UnwindInfo { saved, pads, sp_off, staged })
+    if len < 8 { return None; }
+    let bytes = std::slice::from_raw_parts(code as *const u8, (len & !3) as usize);
+    Some(UnwindTrailer::at_end(bytes, false)?.info())
 }
 
-/// Splits a compiled function into its code and its unwind trailer: (code length without
-/// the trailer, the trailer). The runtime keeps the trailer out of the code memory.
-pub fn split_unwind_info(code: &[u8]) -> (usize, Option<UnwindInfo>) {
-    let n = code.len() & !3;
-    if n < 8 {
-        return (code.len(), None);
+pub struct SplitUnwindInfo {
+    pub code_len: usize,
+    pub host: Option<UnwindInfo>,
+    pub part: Option<(u32, UnwindInfo)>,
+}
+
+impl SplitUnwindInfo {
+    pub fn no_trailer(code_len: usize) -> Self {
+        Self { code_len, host: None, part: None }
     }
-    let info = unsafe { read_unwind_info(code.as_ptr() as u64, n as u64) };
-    match info {
-        Some(i) => (n - 4 * i.words(), Some(i)),
-        None => (code.len(), None),
+}
+
+/// Walk backwards from the head. For a mapped image the code is separate and the host
+/// trailer must consume everything before the part trailer.
+fn unwind_trailers(bytes: &[u8], image_code_len: Option<usize>) -> Option<(usize, UnwindTrailer<'_>, Option<(u32, UnwindTrailer<'_>)>)> {
+    let end = bytes.len() & !3;
+    let head = unwind_word(bytes, end.checked_sub(4)?);
+    let joined = head >> 24 == UNWIND_MAGIC_PART;
+    let (host_end, part) = if joined {
+        if end != bytes.len() { return None; }
+        let p_end = end.checked_sub(8)?;
+        let p_start = p_end.checked_sub((head & 0xff_ffff) as usize * 4)?;
+        let p = UnwindTrailer::at_end(&bytes[p_start..p_end], true)?;
+        if p.bytes.len() != p_end - p_start { return None; }
+        (p_start, Some((unwind_word(bytes, p_end), p)))
+    } else {
+        (end, None)
+    };
+    let host = UnwindTrailer::at_end(&bytes[..host_end], joined)?;
+    let start = host_end - host.bytes.len();
+    if image_code_len.is_some() && start != 0 { return None; }
+    let code_len = image_code_len.unwrap_or(start);
+    if let Some((off, _)) = &part {
+        if *off == 0 || *off as usize >= code_len { return None; }
     }
+    Some((code_len, host, part))
+}
+
+/// Splits the emitted body into its code length and the unwind info of each function.
+pub fn split_unwind_info(code: &[u8]) -> SplitUnwindInfo {
+    match unwind_trailers(code, None) {
+        Some((code_len, host, part)) => SplitUnwindInfo { code_len, host: Some(host.info()), part: part.map(|(off, p)| (off, p.info())) },
+        None => SplitUnwindInfo::no_trailer(code.len()),
+    }
+}
+
+/// Machine code, relocations and debug information from either native emitter.
+pub struct Compiled {
+    pub code: Vec<u8>,
+    /// (code offset, source position) in ascending offset order
+    pub pc_map: Vec<(u32, u64)>,
+    pub frame_size: u32,
+    /// End of the last function's instructions (a joined body includes the host pool and alignment).
+    /// The float constant pool follows.
+    pub text_len: u32,
+    /// regalloc::alloc_sig of the allocation (0 unless regalloc::SIG_ON)
+    pub alloc_sig: u64,
+    /// the relocated fields, emitted zeroed: the embedder links the code (`rir::link`) where it
+    /// installs it
+    pub relocs: Vec<RelocAt>,
+    /// Offsets of private calls to resolve when joining the outlined part.
+    pub part_calls: Vec<u32>,
+    /// (code offset, block, instruction index; u32::MAX = the terminator) of the function as
+    /// emitted -- filled only while `set_rir_map(true)` (asm dumps: tools/run/tools/asmcmp)
+    pub rir_map: Vec<(u32, u32, u32)>,
+    /// the emitted function's RIR (after the back end's own splits and rewrites), with rir_map
+    pub rir_emitted: String,
+}
+
+/// Both backends install the same layout. Only the four-byte private call field differs.
+pub(crate) fn join_native_part(mut host: Compiled, part: Compiled, call_word: fn(u32, u32) -> Result<u32, &'static str>) -> Result<Compiled, String> {
+    if !part.part_calls.is_empty() { return Err("outlined part calls another part".into()); }
+    let code_len = |c: &Compiled| {
+        let s = split_unwind_info(&c.code);
+        if s.host.is_none() || s.part.is_some() || c.code.len() % 4 != 0 || c.text_len == 0 || c.text_len as usize > s.code_len {
+            return Err("expected native function text, pool and one unwind trailer");
+        }
+        Ok(s.code_len)
+    };
+    let h_len = code_len(&host)?;
+    let p_len = code_len(&part)?;
+    let p_off = u32::try_from((h_len as u64 + 15) & !15).map_err(|_| "outlined part offset overflow")?;
+    let joined_len = u64::from(p_off) + part.code.len() as u64 + (host.code.len() - h_len) as u64 + 8;
+    if joined_len > u32::MAX as u64 { return Err("joined body exceeds code offset range".into()); }
+    let p_words = (part.code.len() - p_len) / 4;
+    if p_words > 0xff_ffff { return Err("part unwind trailer exceeds word count range".into()); }
+
+    let text = &mut host.code[..host.text_len as usize];
+    for site in host.part_calls.drain(..) {
+        let word = call_word(site, p_off)?;
+        let field = text.get_mut(site as usize..).and_then(|b| b.get_mut(..4)).ok_or("private call outside host text")?;
+        field.copy_from_slice(&word.to_le_bytes());
+    }
+    let trailer = host.code.split_off(h_len);
+    host.code.reserve(joined_len as usize - h_len);
+    host.code.resize(p_off as usize, 0);
+    host.code.extend_from_slice(&part.code[..p_len]);
+    host.code.extend(trailer);
+    host.code.extend_from_slice(&part.code[p_len..]);
+    for w in part_trailer_words(p_off, p_words) { host.code.extend_from_slice(&w.to_le_bytes()); }
+    for mut r in part.relocs {
+        r.at = p_off.checked_add(r.at).ok_or("part relocation offset overflow")?;
+        host.relocs.push(r);
+    }
+    host.text_len = p_off + part.text_len;
+    join_part_pc_maps(&mut host.pc_map, &part.pc_map, p_off, host.text_len)?;
+
+    // The assembly dump indexes instructions by block number alone. Give P's emitted
+    // blocks distinct labels there, keeping their function-local numbers for reading jumps.
+    let mut block_base = 0;
+    if !part.rir_emitted.is_empty() {
+        let block_label = |line: &str| line.strip_prefix('b')?.strip_suffix(':')?.parse::<u32>().ok();
+        block_base = host.rir_emitted.lines().filter_map(block_label).count() as u32;
+        for line in part.rir_emitted.lines() {
+            if let Some(b) = block_label(line) {
+                host.rir_emitted.push_str(&format!("b{}:  (part b{})\n", block_base + b, b));
+            } else {
+                host.rir_emitted.push_str(line);
+                host.rir_emitted.push('\n');
+            }
+        }
+    }
+    host.rir_map.extend(part.rir_map.into_iter().map(|(off, b, i)| (p_off + off, block_base + b, i)));
+    Ok(host)
+}
+
+/// Borrows each function's ordinary trailer from the image's trailer region.
+pub fn split_unwind_region(trailer: &[u8], code_len: u32) -> Option<(&[u8], Option<(u32, &[u8])>)> {
+    let (_, host, part) = unwind_trailers(trailer, Some(code_len as usize))?;
+    Some((host.bytes, part.map(|(off, p)| (off, p.bytes))))
 }
 
 /// RELAX_UNWIND_STATS: bytes of cleanup pads, landing stubs, unwind trailers; invoke count.
@@ -2475,6 +3383,138 @@ pub fn used_slots(f: &Func) -> Vec<bool> {
         }
     }
     used
+}
+
+#[cfg(test)]
+mod join_part_tests {
+    #[cfg(target_arch = "aarch64")]
+    use crate::arm64 as native;
+    #[cfg(not(target_arch = "aarch64"))]
+    use crate::x64 as native;
+    use super::*;
+
+    // Both functions add their own constant to the argument. The host then calls P
+    // with its sum. With relocations the two constants come from distinct pool words.
+    fn body(host: bool, relocated: bool) -> native::Compiled {
+        let mut f = Func::new(if host { "host" } else { "part" }.into(), 0);
+        let (x, k, sum) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        f.params.push(x);
+        f.rets.push(Cls::I);
+        f.block();
+        let n = if host { 3 } else { 7 };
+        let constant = if relocated { Inst::Addr(k, Sym::new(n)) } else { Inst::Iconst(k, n as i64) };
+        let add = Inst::IBin(IOp::Add, IntTy { bits: 64, signed: false }, sum, x, k);
+        f.blocks[0].insts = vec![constant, add];
+        f.blocks[0].pos = vec![n as u64; 2];
+        f.blocks[0].term = Term::Ret(vec![sum]);
+        if host {
+            let result = f.vreg(Cls::I);
+            f.blocks[0].insts.push(Inst::Call(Callee::Part(None), vec![sum], vec![result]));
+            f.blocks[0].pos.push(4);
+            if relocated {
+                let (normal, pad) = (f.block(), f.block());
+                f.blocks[0].term = Term::Invoke(normal, pad);
+                f.blocks[normal as usize].term = Term::Ret(vec![result]);
+                f.blocks[pad as usize].term = Term::Ret(vec![x]);
+            } else {
+                f.blocks[0].term = Term::Ret(vec![result]);
+            }
+        }
+        native::compile(&relax_session::Options::default(), &f, &native::Env::standalone(false)).unwrap()
+    }
+
+    #[test]
+    fn join_part_call_returns_and_keeps_both_frames() {
+        assert!(native::join_part(body(true, false), body(true, false)).is_err(), "recursive private call");
+        for relocated in [false, true] {
+            let mut h = body(true, relocated);
+            let mut p = body(false, relocated);
+            let [site] = h.part_calls[..] else { panic!("expected one private call") };
+            let (hs, ps) = (split_unwind_info(&h.code), split_unwind_info(&p.code));
+            let p_off = ((hs.code_len + 15) & !15) as u32;
+            let p_first = p.pc_map[0].1;
+            assert_eq!(h.relocs.is_empty(), !relocated);
+            assert_eq!(p.relocs.is_empty(), !relocated);
+            let mut relocs = h.relocs.clone();
+            relocs.extend(p.relocs.iter().map(|r| RelocAt { at: r.at + p_off, ..*r }));
+            let (frame, end) = (h.frame_size, p_off + p.text_len);
+            let site = site as usize;
+            // Exercise dump and map joining without changing the process-wide dump flag.
+            h.rir_map = vec![(0, 0, 0)];
+            p.rir_map = vec![(4, 0, u32::MAX)];
+            h.rir_emitted = "fn host\nb0:\n".into();
+            p.rir_emitted = if relocated { "fn part\nb0:\n".into() } else { String::new() };
+            let mut joined = native::join_part(h, p).unwrap();
+            assert_eq!(joined.rir_map, [(0, 0, 0), (p_off + 4, u32::from(relocated), u32::MAX)]);
+            if relocated { assert!(joined.rir_emitted.contains("b1:  (part b0)")); }
+            assert!(joined.part_calls.is_empty());
+            assert_eq!((joined.frame_size, joined.text_len), (frame, end));
+            assert_eq!(joined.relocs, relocs, "ordered relocated fields");
+            assert!(joined.pc_map.contains(&(p_off, p_first)), "source at the part entry");
+            let w = i32::from_le_bytes(joined.code[site..site + 4].try_into().unwrap());
+            #[cfg(target_arch = "aarch64")]
+            {
+                assert_eq!(w as u32 >> 26, 0b100101);
+                assert_eq!(site as i64 + ((w << 6 >> 6) as i64) * 4, p_off as i64);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                assert_eq!(joined.code[site - 1], 0xe8);
+                assert_eq!(site as i64 + 4 + w as i64, p_off as i64);
+            }
+            let s = split_unwind_info(&joined.code);
+            assert_eq!(s.code_len, p_off as usize + ps.code_len);
+            let (base, pu) = s.part.unwrap();
+            assert_eq!(base, p_off);
+            for (got, orig) in [(s.host.unwrap(), hs.host.unwrap()), (pu, ps.host.unwrap())] {
+                assert_eq!((got.sp_off, got.saved, got.staged, got.pads), (orig.sp_off, orig.saved, orig.staged, orig.pads));
+            }
+            link(&mut joined.code, 0, &joined.relocs, &|r| match r {
+                Reloc::Sym(s) => s.id.into(),
+                _ => panic!("unexpected relocation {r:?}"),
+            }).unwrap();
+            let code = crate::exec::Code::new(&joined.code).unwrap();
+            let f: crate::host_fn_ptr!(fn(u64) -> u64) = unsafe { std::mem::transmute(code.ptr()) };
+            assert_eq!(unsafe { f(32) }, 42, "argument and return through the private call");
+        }
+    }
+
+    #[test]
+    fn join_part_locals_and_inline_contexts() {
+        use crate::dbgloc::{self, Home, Table, Var, VarKind};
+        let table = |disp| Table {
+            vars: vec![Var { ctx: 0, local: 3, kind: VarKind::Frame(disp), consts: vec![] },
+                       Var { ctx: 2, local: 4, kind: VarKind::Regs(1), consts: vec![] }],
+            sites: vec![(4, vec![(1, 0, Home::Fp(disp))])],
+        };
+        let shared = [(u32::MAX, 11), (u32::MAX, 12)];
+        let mut h = vec![(0, 10)];
+        h.extend(dbgloc::pc_entries(&dbgloc::encode(&table(-16)), 1));
+        h.extend(shared);
+        h.extend([(u32::MAX, 13), (u32::MAX, 14)]);
+        let flagged = POS_GUARD | POS_PATCHED | 21;
+        let lost = pos_with_ctx(flagged, POS_CTX_LOST);
+        let mut p = vec![(4, 0), (8, pos_with_ctx(flagged, 2)), (12, lost)];
+        p.extend(dbgloc::pc_entries(&dbgloc::encode(&table(-48)), 2));
+        p.extend(shared);
+        p.extend([(u32::MAX, pos_with_ctx(15, 1)), (u32::MAX, 16),
+                  (u32::MAX, pos_with_ctx(flagged, 2)), (u32::MAX, 17)]);
+        join_part_pc_maps(&mut h, &p, 32, 48).unwrap();
+        assert_eq!(&h[..5], &[(0, 10), (32, 0), (36, 0), (40, pos_with_ctx(flagged, 3)), (44, lost)]);
+        assert_eq!(&h[h.len() - 4..], &[(u32::MAX, pos_with_ctx(15, 1)), (u32::MAX, 16),
+                                         (u32::MAX, pos_with_ctx(flagged, 3)), (u32::MAX, 17)]);
+        let bytes = dbgloc::from_pc_entries(h.into_iter());
+        for (pc, disp, ctx) in [(3, -16, 2), (35, -48, 3)] {
+            let (b, off) = part_local_table(&bytes, pc).unwrap();
+            let t = dbgloc::decode(b).unwrap();
+            assert_eq!(t.vars[0].kind, VarKind::Frame(disp), "root local in this frame");
+            assert_eq!(t.vars[1].ctx, ctx);
+            assert_eq!(t.site(off + 1).unwrap(), &[(1, 0, Home::Fp(disp))]);
+        }
+        assert_eq!(part_local_table(&bytes, 31).unwrap().1, 31);
+        assert_eq!(part_local_table(&bytes, 32).unwrap().1, 0);
+        assert!(part_local_table(&bytes[..bytes.len() - 1], 32).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -2531,6 +3571,14 @@ mod succs_tests {
 
 #[cfg(test)]
 mod unwind_trailer_tests {
+    use super::*;
+
+    fn append_words(bytes: &mut Vec<u8>, words: &[u32]) {
+        for w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+
     /// A trailer reads back as written behind its code, with and without staged calls; a frame's
     /// pointer from sp adds the staged bytes at that call only. Without staged calls the trailer
     /// keeps the plain magic (and its size).
@@ -2541,18 +3589,80 @@ mod unwind_trailer_tests {
         let pads = [(8u32, 40u32)];
         for staged in [&[][..], &[(8u32, 16u32), (12, 32)][..]] {
             let mut bytes = code.to_vec();
-            for w in super::unwind_info_words(&saved, &pads, staged, 48) {
-                bytes.extend_from_slice(&w.to_le_bytes());
-            }
-            let (n, info) = super::split_unwind_info(&bytes);
-            let info = info.expect("a trailer");
-            assert_eq!(n, code.len());
+            append_words(&mut bytes, &unwind_info_words(&saved, &pads, staged, 48));
+            let split = split_unwind_info(&bytes);
+            let info = split.host.expect("a trailer");
+            assert_eq!(split.code_len, code.len());
+            assert!(split.part.is_none());
+            let region = &bytes[split.code_len..];
+            let (host, part) = split_unwind_region(region, split.code_len as u32).unwrap();
+            assert!(std::ptr::eq(host, region) && part.is_none());
             assert_eq!((&info.saved[..], &info.pads[..], &info.staged[..], info.sp_off), (&saved[..], &pads[..], staged, 48));
             let extra = staged.iter().find(|s| s.0 == 12).map_or(0, |s| s.1 as u64);
             assert_eq!(info.fp_from_sp(12, 0x1000), 0x1000 + 48 + extra);
             assert_eq!(info.fp_from_sp(4, 0x1000), 0x1000 + 48);
         }
         assert_eq!(super::unwind_info_words(&saved, &pads, &[], 48).last().map(|h| h >> 24), Some(super::UNWIND_MAGIC));
+    }
+
+    #[test]
+    fn joined_unwind_trailers_keep_function_relative_offsets() {
+        let (code_len, p_off) = (64, 32);
+        for h_staged in [&[][..], &[(8, 16)][..]] {
+            for p_staged in [&[][..], &[(8, 32)][..]] {
+                let mut bytes = vec![0x90; code_len];
+                append_words(&mut bytes, &unwind_info_words(&[3], &[(8, 20)], h_staged, 48));
+                let p_start = bytes.len();
+                let p_words = unwind_info_words(&[12, 0x108], &[(8, 24)], p_staged, 80);
+                append_words(&mut bytes, &p_words);
+                let p_end = bytes.len();
+                append_words(&mut bytes, &part_trailer_words(p_off, p_words.len()));
+                assert!(unsafe { read_unwind_info(bytes.as_ptr() as u64, bytes.len() as u64) }.is_none());
+
+                let split = split_unwind_info(&bytes);
+                assert_eq!(split.code_len, code_len);
+                let h = split.host.unwrap();
+                let (off, p) = split.part.unwrap();
+                assert_eq!(off, p_off);
+                assert_eq!((&*h.saved, &*h.pads, &*h.staged, h.sp_off), (&[3][..], &[(8, 20)][..], h_staged, 48));
+                assert_eq!((&*p.saved, &*p.pads, &*p.staged, p.sp_off), (&[12, 0x108][..], &[(8, 24)][..], p_staged, 80));
+
+                let (h, part) = split_unwind_region(&bytes[split.code_len..], code_len as u32).unwrap();
+                let (off, p) = part.unwrap();
+                assert_eq!(off, p_off);
+                assert!(std::ptr::eq(h, &bytes[code_len..p_start]), "mapped host trailer");
+                assert!(std::ptr::eq(p, &bytes[p_start..p_end]), "mapped part trailer");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_part_discards_both_unwind_trailers() {
+        let plain = [16, UNWIND_MAGIC << 24];
+        let staged = [4, 16, 1, 32, UNWIND_MAGIC_STAGED << 24];
+        for (host, part, count, off) in [
+            (&plain[..], &plain[..], 0, 4),               // no part trailer
+            (&plain[..], &plain[..], 0xff_ffff, 4),       // count exceeds body
+            (&plain[..], &plain[..], 3, 4),               // count includes host head
+            (&plain[..], &staged[..], 4, 4),              // count omits a staged word
+            (&plain[..], &staged[2..], 3, 4),             // truncated staged table
+            (&plain[..], &[0, 32, UNWIND_MAGIC_STAGED << 24][..], 3, 4),
+            (&plain[..1], &plain[..], 2, 4),              // missing host head
+            (&plain[..], &plain[..], 2, 0),               // no host code
+            (&plain[..], &plain[..], 2, 8),               // no part code
+            (&plain[..], &plain[..], 2, 12),              // offset lies in trailers
+        ] {
+            let mut bytes = vec![0x90; 8];
+            append_words(&mut bytes, host);
+            append_words(&mut bytes, part);
+            append_words(&mut bytes, &part_trailer_words(off, count));
+            let split = split_unwind_info(&bytes);
+            assert_eq!(split.code_len, bytes.len(), "bad trailer stripped code");
+            assert!(split.host.is_none() && split.part.is_none(), "bad trailer supplied frame info");
+            assert!(split_unwind_region(&bytes[8..], 8).is_none(), "bad mapped trailer");
+        }
+        let head = (UNWIND_MAGIC_PART << 24 | 2).to_le_bytes();
+        assert!(split_unwind_info(&head).host.is_none(), "part head without offset");
     }
 }
 
@@ -2575,4 +3685,128 @@ pub fn force_verify_passes() {
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
     reset(&UNWIND_STATS, [const { std::sync::atomic::AtomicU64::new(0) }; 4]);
+}
+
+#[cfg(test)]
+mod operand_walker_tests {
+    use super::*;
+
+    /// One instruction of every variant: each walker visits exactly the operands its row of the
+    /// operand table names, in order, and `map_inst` renames them all and moves a slot.
+    #[test]
+    fn inst_operand_walkers_agree() {
+        let v = VReg;
+        let (m8, so, sym) = (Mem::Int(8, false), AtomOrd::SeqCst, Sym::new(3));
+        let ids = |s: &[u32]| s.iter().map(|&n| VReg(n)).collect::<Vec<VReg>>();
+        // (instruction, uses, defs): the conservative defs are the defs, and every vreg is the
+        // defs then the uses
+        let plain: Vec<(Inst, &[u32], &[u32])> = vec![
+            (Inst::Coverage { word: 1, mask: 2, disabled: sym }, &[], &[]),
+            (Inst::Fence(so, false), &[], &[]),
+            (Inst::StorageDead(4), &[], &[]),
+            (Inst::Iconst(v(1), 9), &[], &[1]),
+            (Inst::Fconst(v(1), 9, true), &[], &[1]),
+            (Inst::SlotAddr(v(1), 5), &[], &[1]),
+            (Inst::Addr(v(1), sym), &[], &[1]),
+            (Inst::FnAddr(v(1), 6), &[], &[1]),
+            (Inst::TlsAddr(v(1), sym), &[], &[1]),
+            (Inst::TlsStatic(v(1), sym), &[], &[1]),
+            (Inst::VConst(v(1), 7), &[], &[1]),
+            (Inst::Mov(v(1), v(2)), &[2], &[1]),
+            (Inst::INeg(U64, v(1), v(2)), &[2], &[1]),
+            (Inst::INot(U64, v(1), v(2)), &[2], &[1]),
+            (Inst::IBit(BitOp::Clz, v(1), v(2)), &[2], &[1]),
+            (Inst::FUnary(FUn::Neg, true, v(1), v(2)), &[2], &[1]),
+            (Inst::Conv(Conv::F32ToF64, v(1), v(2)), &[2], &[1]),
+            (Inst::IBinI(IOp::Add, U64, v(1), v(2), 8), &[2], &[1]),
+            (Inst::ICmpI(Cond::Lt, false, v(1), v(2), 8), &[2], &[1]),
+            (Inst::Load(m8, v(1), v(2), 16), &[2], &[1]),
+            (Inst::VSplat(v(1), v(2)), &[2], &[1]),
+            (Inst::VExtract(v(1), v(2), 3), &[2], &[1]),
+            (Inst::VLoad(v(1), v(2), 16), &[2], &[1]),
+            (Inst::VAny(v(1), v(2)), &[2], &[1]),
+            (Inst::AtomicLoad(m8, so, v(1), v(2)), &[2], &[1]),
+            (Inst::Store(m8, v(2), 16, v(3)), &[2, 3], &[]),
+            (Inst::Copy(v(2), v(3), 32), &[2, 3], &[]),
+            (Inst::VStore(v(2), 16, v(3)), &[2, 3], &[]),
+            (Inst::AtomicStore(m8, so, v(2), v(3)), &[2, 3], &[]),
+            (Inst::IBin(IOp::Add, U64, v(1), v(2), v(3)), &[2, 3], &[1]),
+            (Inst::ICmp(Cond::Lt, false, v(1), v(2), v(3)), &[2, 3], &[1]),
+            (Inst::FBin(FOp::Add, true, v(1), v(2), v(3)), &[2, 3], &[1]),
+            (Inst::FCmp(Cond::Lt, true, v(1), v(2), v(3)), &[2, 3], &[1]),
+            (Inst::LoadX(m8, v(1), v(2), v(3), 3, 16), &[2, 3], &[1]),
+            (Inst::VLoadX(v(1), v(2), v(3), 2, 16), &[2, 3], &[1]),
+            (Inst::VGather(v(1), v(2), v(3)), &[2, 3], &[1]),
+            (Inst::VTbl(v(1), v(2), v(3), 4), &[2, 3], &[1]),
+            (Inst::VShuffle(v(1), v(2), v(3), [0; 16]), &[2, 3], &[1]),
+            (Inst::VInsert(v(1), v(2), 3, v(3)), &[2, 3], &[1]),
+            (Inst::AtomicRmw(RmwOp::Add, m8, so, v(1), v(2), v(3)), &[2, 3], &[1]),
+            (Inst::StoreX(m8, v(2), v(3), 3, 16, v(4)), &[2, 3, 4], &[]),
+            (Inst::VStoreX(v(2), v(3), 2, 16, v(4)), &[2, 3, 4], &[]),
+            (Inst::Sel(v(1), v(2), v(3), v(4)), &[2, 3, 4], &[1]),
+            (Inst::VSel(v(1), v(2), v(3), v(4)), &[2, 3, 4], &[1]),
+            (Inst::VFma(false, true, false, true, v(1), v(2), v(3), v(4)), &[2, 3, 4], &[1]),
+            (Inst::FMulAdd(false, true, true, v(1), v(2), v(3), v(4)), &[2, 3, 4], &[1]),
+            (Inst::VX3(VX::ArmSha1C, v(1), v(2), v(3), v(4)), &[2, 3, 4], &[1]),
+            (Inst::AtomicCas(m8, so, so, v(1), v(2), v(3), v(4)), &[2, 3, 4], &[1]),
+            // a binary vector op reads both operands
+            (Inst::VX(VX::Add(VW::S), v(1), v(2), v(3)), &[2, 3], &[1]),
+            (Inst::SelCmp(v(1), Cmp::R(Cond::Lt, true, v(5), v(6)), v(2), v(3)), &[5, 6, 2, 3], &[1]),
+            (Inst::SelCmp(v(1), Cmp::K(Cond::Lt, true, v(5), 8), v(2), v(3)), &[5, 2, 3], &[1]),
+            (Inst::Call(Callee::Fn(9), vec![v(2), v(3)], vec![v(1), v(4)]), &[2, 3], &[1, 4]),
+        ];
+        // (instruction, uses, defs, conservative defs, every vreg)
+        let special: Vec<(Inst, &[u32], &[u32], &[u32], &[u32])> = vec![
+            // a unary vector op reads a only, and renaming still reaches the b that repeats it
+            (Inst::VX(VX::Neg(VW::S), v(1), v(2), v(2)), &[2], &[1], &[1], &[1, 2, 2]),
+            (Inst::Call(Callee::Indirect(v(7)), vec![v(2), v(3)], vec![v(1), v(4)]), &[7, 2, 3], &[1, 4], &[1, 4], &[7, 2, 3, 1, 4]),
+            (Inst::FpEnv(true, v(1)), &[1], &[], &[1], &[1]),
+            (Inst::FpEnv(false, v(1)), &[], &[1], &[1], &[1]),
+            (Inst::Cpuid([v(1), v(2), v(3), v(4)], v(5), v(6)), &[5, 6], &[1, 2, 3, 4], &[1, 2, 3, 4, 5, 6], &[1, 2, 3, 4, 5, 6]),
+            (Inst::Xgetbv(v(1), v(2)), &[2], &[1], &[1, 2], &[1, 2]),
+        ];
+        let plain_n = plain.len();
+        let mut cases: Vec<(Inst, Vec<VReg>, Vec<VReg>, Vec<VReg>, Vec<VReg>)> = Vec::new();
+        for (i, u, d) in plain {
+            let all = if matches!(i, Inst::Call(..)) { [u, d].concat() } else { [d, u].concat() };
+            cases.push((i, ids(u), ids(d), ids(d), ids(&all)));
+        }
+        for (i, u, d, c, all) in special {
+            cases.push((i, ids(u), ids(d), ids(c), ids(all)));
+        }
+        let mut kinds = std::collections::HashSet::new();
+        for (n, (i, uses, defs, cons, all)) in cases.iter().enumerate() {
+            kinds.insert(std::mem::discriminant(i));
+            let (mut u, mut d, mut c, mut a) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            i.for_uses(|x| u.push(x));
+            assert_eq!(&u, uses, "for_uses {:?}", i);
+            i.for_defs(|x| d.push(x));
+            assert_eq!(&d, defs, "for_defs {:?}", i);
+            let (mut u2, mut d2) = (Vec::new(), Vec::new());
+            i.for_uses_defs(|x| u2.push(x), |x| d2.push(x));
+            assert_eq!((&u2, &d2), (uses, defs), "for_uses_defs {:?}", i);
+            crate::regalloc::uses_defs(i, &mut u2, &mut d2);
+            assert_eq!((&u2, &d2), (uses, defs), "regalloc::uses_defs {:?}", i);
+            i.defs(|x| c.push(x));
+            assert_eq!(&c, cons, "defs {:?}", i);
+            i.clone().vregs_mut(|x| a.push(*x));
+            assert_eq!(&a, all, "vregs_mut {:?}", i);
+            // map_inst: every vreg renamed (a unary VX's b with its a), nothing else touched
+            // except a slot, which moves by slot_base
+            let mut mapped = crate::passes::map_inst(i, &|x| VReg(x.0 + 100), 7);
+            let mut want = i.clone();
+            want.vregs_mut(|x| x.0 += 100);
+            if let Inst::SlotAddr(_, s) = &mut want {
+                assert_eq!(*s, 5);
+                *s = 12;
+            }
+            assert_eq!(mapped, want, "map_inst {:?}", i);
+            let mut renamed = Vec::new();
+            mapped.vregs_mut(|x| renamed.push(VReg(x.0 - 100)));
+            assert_eq!(&renamed, all, "map_inst vregs {:?}", i);
+            assert_eq!(crate::passes::map_inst(i, &|x| x, 0), *i, "map_inst identity {:?}", i);
+            assert!(n >= plain_n || cons == defs, "{:?}", i);
+        }
+        assert_eq!(kinds.len(), 54, "one case per Inst variant");
+    }
 }

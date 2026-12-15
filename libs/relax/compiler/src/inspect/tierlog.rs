@@ -78,7 +78,9 @@ pub const DROP_WHY: [&str; 6] = ["build panicked", "codegen error", "a patch cha
 pub const REFUSE_VERDICT: u8 = 0;
 pub const REFUSE_TAKE: u8 = 1;
 pub const REFUSE_PROFILE_GONE: u8 = 2;
-pub const REFUSE_WHY: [&str; 3] = ["not allowed (borrow-check verdict pending, or a patch without a clean verdict)", "its snapshot bailed", "its counted profile is gone (patched or rebuilt)"];
+/// its take gave way again with nothing changed since its last one (jit::count_again_after_bail)
+pub const REFUSE_UNCHANGED: u8 = 3;
+pub const REFUSE_WHY: [&str; 4] = ["not allowed (borrow-check verdict pending, or a patch without a clean verdict)", "its snapshot bailed", "its counted profile is gone (patched or rebuilt)", "its take gave way again with nothing changed since the last one: it waits for a build on the owner or an edit"];
 
 pub const Q_WHY: [&str; 5] = ["calls", "loop", "retier", "marked", "profiled"];
 
@@ -147,7 +149,7 @@ pub fn note_arm(slot: u32, why: u8, code: u64) {
 /// Recent events kept per slot.
 const RECENT: usize = 8;
 /// At most this many slots get a history (the rest are counted).
-const MAX_SLOTS: usize = 1 << 15;
+pub const MAX_SLOTS: usize = 1 << 15;
 
 #[derive(Clone, Default)]
 pub struct Hist {
@@ -248,7 +250,7 @@ pub fn queued_after(after_ms: u32) -> Vec<(u32, Hist)> {
     let Some(st) = g.as_ref() else { return Vec::new() };
     let q = ev::QUEUE as usize;
     let mut v: Vec<(u32, Hist)> = st.by.iter().filter(|(_, h)| h.n[q] > 0 && h.first_ms[q] >= after_ms).map(|(&id, h)| (id, h.clone())).collect();
-    v.sort_by_key(|(id, h)| (h.first_ms[q], *id));
+    v.sort_unstable_by_key(|(id, h)| (h.first_ms[q], *id));
     v
 }
 
@@ -276,185 +278,6 @@ pub fn queued_on(h: &Hist) -> Option<u64> {
     h.recent.iter().find(|e| e.ev == ev::QUEUE && e.b != 0).map(|e| e.b).or_else(|| h.windows.iter().find(|w| w.1 > 0).map(|w| w.0))
 }
 
-/// The words the inspect answer prints for one event (`code` names a code address: tier origin).
-pub fn describe(e: &Ev, code: &dyn Fn(u64) -> String) -> String {
-    let ms = |ns: u64| format!("{:.1} ms", ns as f64 / 1e6);
-    match e.ev {
-        ev::ARM => format!("count stub armed on {} ({})", code(e.b), ARM_WHY.get(e.why as usize).unwrap_or(&"?")),
-        ev::CHECK => format!("cost check on {}: decayed cost {} under the threshold", code(e.b), e.a),
-        ev::QUEUE => format!("queued for O3 by {}{}{}", Q_WHY.get(e.why as usize).unwrap_or(&"?"), if e.a > 0 { format!(" at {} cost/s", e.a) } else { String::new() }, if e.b != 0 { format!(" on {}", code(e.b)) } else { String::new() }),
-        ev::LEFT => format!("left the O3 queue at its pick ({}) after {}: cost {} under the threshold", Q_WHY.get(e.why as usize).unwrap_or(&"?"), ms(e.a), e.b),
-        ev::KEPT => "O3 queue entry stays queued (other code was installed meanwhile)".into(),
-        ev::POP => format!("taken by an O3 worker ({}) after {} in the queue", Q_WHY.get(e.why as usize).unwrap_or(&"?"), ms(e.a)),
-        ev::COUNTED => format!("counted (PGO) build installed{}", if e.why == 1 { " (lukewarm: O3 once its counts show work)" } else { "" }),
-        ev::WINDOW_END => format!("counted window ended: {} ({} entries/s)", WIN_WHY.get(e.why as usize).unwrap_or(&"?"), e.a),
-        ev::PARKED => "parked in counted code: too little work for O3".into(),
-        ev::O3_INSTALLED => format!("O3 code installed ({} build)", ms(e.a)),
-        ev::O3_DROPPED => {
-            // (the slot changed: the kind of the code that went in, + 1)
-            let now = (e.why == DROP_SLOT_CHANGED && e.a != 0).then(|| crate::jit::CodeKind::new(((e.a - 1) & 0xff) as u8, ((e.a - 1) >> 8) as u8));
-            format!("O3 build dropped: {}{}", DROP_WHY.get(e.why as usize).unwrap_or(&"?"), now.map_or(String::new(), |k| format!(": now {} code ({})", k.tier_name(), k.origin_name())))
-        }
-        ev::O3_REFUSED if e.why == REFUSE_TAKE => format!("O3 build not started: {}", describe_take_bail(e)),
-        ev::O3_REFUSED => format!("O3 build not started: {}", REFUSE_WHY.get(e.why as usize).unwrap_or(&"?")),
-        ev::RETIER => format!("queued to be built again (retier {} of 4)", e.a),
-        ev::RETIER_SPENT => "retier refused: its 4 retiers are used up".into(),
-        ev::O2_QUEUED => format!("O2 build queued ({})", if e.why == 0 { "baseline code ran slowly but long" } else { "with its O3 build" }),
-        ev::O3_PANIC => "O3 build panicked: O3 dropped for it".into(),
-        _ => "?".into(),
-    }
-}
-
-/// `why-tier uncounted`: the slots whose count stub is out of the slot while they still count
-/// (other code was installed over it): their calls are not counted.
-/// `why-tier stuck`: how many hot fns ended below O3 with nothing pending, by reason.
-fn cmd_stuck(req: &super::Req, out: &mut super::Out) {
-    let n = req.num("n", 20) as usize;
-    let up = crate::jit::current_unit();
-    if up.is_null() {
-        return out.err("no running unit");
-    }
-    let r = crate::owner::call_within(crate::owner::Class::Job, 10_000, move || {
-        let u = unsafe { &*up };
-        let stuck = crate::jit::tier_stuck(u);
-        let mut rows = vec![format!("{} hot fns are stuck below O3: their calls stopped being counted, and no queue, build, counted window or verdict is pending", stuck.len())];
-        for (why, ids) in crate::jit::tier_stuck_reasons(&stuck) {
-            rows.push(format!("{} x {}", ids.len(), why));
-            rows.push("| slot | fn | code |".into());
-            rows.push("|---|---|---|".into());
-            for id in ids.iter().take(n) {
-                let f = &u.fns[*id as usize];
-                rows.push(format!("| S{} | `{}` | {} |", id, super::short(&super::display_name(u, *id, 0), 80), super::codever::label(super::codever::kind_at(u, f.code))));
-            }
-            if ids.len() > n {
-                rows.push(format!("+{} more (n=)", ids.len() - n));
-            }
-        }
-        rows
-    });
-    match r {
-        Some(rows) => {
-            for l in rows {
-                out.line(&l);
-            }
-            out.line("more: why-tier @<slot>");
-        }
-        None => out.err("the owner did not answer in 10 s"),
-    }
-}
-
-fn cmd_uncounted(req: &super::Req, out: &mut super::Out) {
-    let n = req.num("n", 20) as usize;
-    let up = crate::jit::current_unit();
-    if up.is_null() {
-        return out.err("no running unit");
-    }
-    let r = crate::owner::call_within(crate::owner::Class::Job, 10_000, move || {
-        let u = unsafe { &*up };
-        let v = crate::jit::tier_uncounted(u);
-        let never = v.iter().filter(|x| x.1).count();
-        let mut rows = vec![format!("{} slots are not counted: {} with their count stub replaced while they count, {} of a counted kind never armed (installed without a count stub): they never queue O3", v.len(), v.len() - never, never)];
-        if !v.is_empty() {
-            rows.push("| slot | fn | code | why |".into());
-            rows.push("|---|---|---|---|".into());
-            for &(id, never) in v.iter().take(n) {
-                let f = &u.fns[id as usize];
-                rows.push(format!("| S{} | `{}` | {} | {} |", id, super::short(&super::display_name(u, id, 0), 80), super::codever::label(super::codever::kind_at(u, f.code)), if never { "never armed" } else { "stub replaced" }));
-            }
-            if v.len() > n {
-                rows.push(format!("+{} more (n=)", v.len() - n));
-            }
-        }
-        rows
-    });
-    match r {
-        Some(rows) => {
-            for l in rows {
-                out.line(&l);
-            }
-            out.line("more: why-tier @<slot>");
-        }
-        None => out.err("the owner did not answer in 10 s"),
-    }
-}
-
-
-/// ms of the run, for tables.
-pub fn at_s(t_ns: u64) -> String {
-    format!("{:.2}", t_ns as f64 / 1e9)
-}
-
-/// `why-tier <fn|@slot>`: why each slot of the fn is (not) at O3 -- the verdict first, then its
-/// tier-up state now and its decision history (counts by kind, the last events).
-pub fn cmd_why_tier(req: &super::Req, out: &mut super::Out) {
-    let Some(q) = req.pos.first().cloned() else {
-        return out.err("usage: why-tier <fn|file:line|@slot> | why-tier stuck [n=20] | why-tier uncounted [n=20]");
-    };
-    if q == "uncounted" {
-        return cmd_uncounted(req, out);
-    }
-    if q == "stuck" {
-        return cmd_stuck(req, out);
-    }
-    let q2 = q.clone();
-    let up = crate::jit::current_unit();
-    if up.is_null() {
-        return out.err("no running unit");
-    }
-    let r = crate::owner::call_within(crate::owner::Class::Job, 10_000, move || -> Result<Vec<String>, String> {
-        let u = unsafe { &*up };
-        let ids: Vec<u32> = match q.strip_prefix('@').and_then(|s| s.parse::<u32>().ok()) {
-            Some(id) if (id as usize) < u.fns.len() => vec![id],
-            _ => super::instrument::find_all(u, &q, 8).into_iter().map(|x| x.0).collect(),
-        };
-        if ids.is_empty() {
-            return Err(format!("no fn matches `{}`{}", q, super::instrument::closest(u, &q)));
-        }
-        let kind = |a: u64| super::codever::label(super::codever::kind_at(u, a));
-        let mut rows = Vec::new();
-        let (_, lost, untracked) = history(u32::MAX);
-        for id in ids {
-            let (verdict, state) = crate::jit::tier_explain(u, id);
-            rows.push(format!("`{}` (S{}): {}", super::short(&super::display_name(u, id, 0), 100), id, verdict));
-            rows.push("| what | now |".into());
-            rows.push("|---|---|".into());
-            for (w, v) in state {
-                rows.push(format!("| {} | {} |", w, v.replace('|', "/")));
-            }
-            match history(id).0 {
-                Some(h) => {
-                    let counts: Vec<String> = (1..ev::N).filter(|&k| h.n[k] > 0).map(|k| format!("{} {}", ev::NAMES[k], h.n[k])).collect();
-                    rows.push(format!("decisions: {}", counts.join(", ")));
-                    rows.push("| at s | decision |".into());
-                    rows.push("|---|---|".into());
-                    for e in &h.recent {
-                        rows.push(format!("| {} | {} |", at_s(e.t), describe(e, &kind)));
-                    }
-                }
-                None => rows.push("decisions: none recorded beyond being armed (no cost check, queue, build or drop)".into()),
-            }
-            rows.push(String::new());
-        }
-        if lost > 0 {
-            rows.push(format!("(the tier log's ring overflowed: {} events lost between drains)", lost));
-        }
-        if untracked > 0 {
-            rows.push(format!("(the tier log tracks at most {} slots: {} events of other slots not kept)", MAX_SLOTS, untracked));
-        }
-        Ok(rows)
-    });
-    match r.unwrap_or_else(|| Err(format!("the owner did not answer in 10 s ({})", crate::owner::serving_note()))) {
-        Ok(rows) => {
-            for l in rows {
-                out.line(&l);
-            }
-            out.line(&format!("more: versions {q2}  remarks {q2}  tier {q2} o3  count {q2}"));
-        }
-        Err(e) => out.err(&e),
-    }
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,6 +304,37 @@ mod tests {
         assert_eq!(h.n[ev::ARM as usize], 1);
         assert_eq!(h.windows, vec![(0x1000, 0, 2), (0x2000, 1, 0)]);
         assert_eq!(h.recent.len(), 4);
+    }
+}
+
+/// The words the inspect answer prints for one event (`code` names a code address: tier origin).
+pub fn describe(e: &Ev, code: &dyn Fn(u64) -> String) -> String {
+    let ms = |ns: u64| format!("{:.1} ms", ns as f64 / 1e6);
+    match e.ev {
+        ev::ARM => format!("count stub armed on {} ({})", code(e.b), ARM_WHY.get(e.why as usize).unwrap_or(&"?")),
+        ev::CHECK => format!("cost check on {}: decayed cost {} under the threshold", code(e.b), e.a),
+        ev::QUEUE => format!("queued for O3 by {}{}{}", Q_WHY.get(e.why as usize).unwrap_or(&"?"), if e.a > 0 { format!(" at {} cost/s", e.a) } else { String::new() }, if e.b != 0 { format!(" on {}", code(e.b)) } else { String::new() }),
+        // (a profiled entry's pick reads its counts: jit.rs profiled_pick_cold)
+        ev::LEFT if e.why == 4 => format!("left the O3 queue at its pick (profiled) after {}: {} instructions a second of its own work since it was queued, under {}", ms(e.a), e.b, crate::jit::PGO_MIN_WORK),
+        ev::LEFT => format!("left the O3 queue at its pick ({}) after {}: cost {} under the threshold", Q_WHY.get(e.why as usize).unwrap_or(&"?"), ms(e.a), e.b),
+        ev::KEPT => "O3 queue entry stays queued (other code was installed meanwhile)".into(),
+        ev::POP => format!("taken by an O3 worker ({}) after {} in the queue", Q_WHY.get(e.why as usize).unwrap_or(&"?"), ms(e.a)),
+        ev::COUNTED => format!("counted (PGO) build installed{}", if e.why == 1 { " (lukewarm: O3 once its counts show work)" } else { "" }),
+        ev::WINDOW_END => format!("counted window ended: {} ({} entries/s)", WIN_WHY.get(e.why as usize).unwrap_or(&"?"), e.a),
+        ev::PARKED => "parked in counted code: too little work for O3".into(),
+        ev::O3_INSTALLED => format!("O3 code installed ({} build)", ms(e.a)),
+        ev::O3_DROPPED => {
+            // (the slot changed: the kind of the code that went in, + 1)
+            let now = (e.why == DROP_SLOT_CHANGED && e.a != 0).then(|| crate::jit::CodeKind::new(((e.a - 1) & 0xff) as u8, ((e.a - 1) >> 8) as u8));
+            format!("O3 build dropped: {}{}", DROP_WHY.get(e.why as usize).unwrap_or(&"?"), now.map_or(String::new(), |k| format!(": now {} code ({})", k.tier_name(), k.origin_name())))
+        }
+        ev::O3_REFUSED if e.why == REFUSE_TAKE => format!("O3 build not started: {}", describe_take_bail(e)),
+        ev::O3_REFUSED => format!("O3 build not started: {}", REFUSE_WHY.get(e.why as usize).unwrap_or(&"?")),
+        ev::RETIER => format!("queued to be built again (retier {} of 4)", e.a),
+        ev::RETIER_SPENT => "retier refused: its 4 retiers are used up".into(),
+        ev::O2_QUEUED => format!("O2 build queued ({})", if e.why == 0 { "baseline code ran slowly but long" } else { "with its O3 build" }),
+        ev::O3_PANIC => "O3 build panicked: O3 dropped for it".into(),
+        _ => "?".into(),
     }
 }
 

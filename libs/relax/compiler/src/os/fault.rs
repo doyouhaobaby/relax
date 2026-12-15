@@ -576,8 +576,18 @@ mod imp {
 
     /// The interrupted context's (pc, sp, fp, lr) (`uc`: a handler's third argument).
     pub(crate) unsafe fn regs(uc: *mut u8) -> (u64, u64, u64, u64) {
-        let gregs = uc.add(40) as *const u64;
-        (*gregs.add(16), *gregs.add(15), *gregs.add(10), 0)
+        #[cfg(target_arch = "x86_64")]
+        {
+            let gregs = uc.add(40) as *const u64;
+            (*gregs.add(16), *gregs.add(15), *gregs.add(10), 0)
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // Linux AArch64 ucontext_t: uc_mcontext at 176 (fault_address, regs[0..31], sp, pc):
+            // x29 (fp) = 416, x30 (lr) = 424, sp = 432, pc = 440.
+            let reg = |off: usize| *(uc.add(off) as *const u64);
+            (reg(440), reg(432), reg(416), reg(424))
+        }
     }
 
     /// The fault's data address (`info`: a handler's second argument; 0 without one).
@@ -623,14 +633,16 @@ mod imp {
 
     extern "C" fn on_signal(sig: i32, info: *mut u8, uc: *mut u8) {
         unsafe {
+            // the interrupted code's errno is what it reads after the handler (progsig KeepErrno)
+            let _errno = crate::os::progsig::KeepErrno::new();
             // the handler allocates: in the system heap, never in the faulting thread's arena (the fault may be inside its allocator)
             let _kept = crate::zone_alloc::kept();
-            let gregs = uc.add(40) as *mut u64;
+            let (pc, sp, fp, lr) = regs(uc);
             if sig == SIGABRT {
-                super::note_abort(*gregs.add(16), *gregs.add(10));
+                super::note_abort(pc, fp);
                 let handled = super::program_abort(sig, info, uc);
                 if !crate::os::progsig::take_sent_on_abort() {
-                    report_abort(*gregs.add(16), *gregs.add(10));
+                    report_abort(pc, fp);
                 }
                 if handled {
                     return;
@@ -645,11 +657,10 @@ mod imp {
             }
             // RELAX_COMPILE_WATCH: the watcher asks a thread stuck in one step where it is
             if sig == watchdog_signal() && crate::jit::WATCH_DUMP.load(std::sync::atomic::Ordering::Relaxed) {
-                let (pc, fp) = (*gregs.add(16), *gregs.add(10));
                 eprintln!("relax watch: stuck thread {:#x} at pc {:#x} ({}) fp {:#x}", crate::os::thread::current(), pc, crate::jit::fn_name_at(pc), fp);
                 return;
             }
-            let f = Fault { kind: kind(sig), sig, pc: *gregs.add(16), sp: *gregs.add(15), fp: *gregs.add(10), addr: *(info.add(16) as *const u64), lr: 0 };
+            let f = Fault { kind: kind(sig), sig, pc, sp, fp, addr: fault_addr(info), lr };
             let chained = CHAINED[sig as usize][0].load(Ordering::SeqCst) > 1;
             match crate::jit::on_fault(&f, &Hooks { prepare: &|| {}, chained, debug: &|| {} }) {
                 Action::Ignore | Action::Retry => {}
@@ -660,9 +671,20 @@ mod imp {
                 }
                 Action::Die => default_action(sig),
                 Action::Resume { pc, a0, a1 } => {
-                    *gregs.add(16) = pc;
-                    *gregs.add(8) = a0;
-                    *gregs.add(9) = a1;
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let gregs = uc.add(40) as *mut u64;
+                        *gregs.add(16) = pc;
+                        *gregs.add(8) = a0;
+                        *gregs.add(9) = a1;
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        // Linux AArch64 uc_mcontext: x0 = 184, x1 = 192, pc = 440.
+                        *(uc.add(440) as *mut u64) = pc;
+                        *(uc.add(184) as *mut u64) = a0;
+                        *(uc.add(192) as *mut u64) = a1;
+                    }
                 }
             }
         }
@@ -790,10 +812,15 @@ mod imp {
     use super::{Action, Fault, Hooks};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // ART uses SIGUSR1. Resolve bionic's available RT range at installation.
+    // ART uses SIGUSR1. The watchdog takes bionic's fifth RT signal, as Linux does, from the
+    // first call on: a thread that ends before `install` blocks it too (os::thread kicks_done).
     // NDK r28 signal.h declares __libc_current_sigrtmin / __libc_current_sigrtmax.
-    static WATCHDOG: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-    pub fn watchdog_signal() -> i32 { WATCHDOG.load(Ordering::Relaxed) }
+    pub fn watchdog_signal() -> i32 {
+        extern "C" {
+            fn __libc_current_sigrtmin() -> i32;
+        }
+        unsafe { __libc_current_sigrtmin() + 4 }
+    }
 
     /// LP64 bionic offsets, in bytes, derived from NDK 28.2.13676358 headers.
     /// uc_mcontext is 16-byte aligned: 40-byte prefix + 128-byte signal mask,
@@ -897,6 +924,8 @@ mod imp {
 
     extern "C" fn on_signal(sig: i32, info: *mut u8, uc: *mut u8) {
         unsafe {
+            // the interrupted code's errno is what it reads after the handler (progsig KeepErrno)
+            let _errno = crate::os::progsig::KeepErrno::new();
             // the handler allocates: in the system heap, never in the faulting thread's arena (the fault may be inside its allocator)
             let _kept = crate::zone_alloc::kept();
             let reg = |i: usize| uc.add(OFFSETS[i]) as *mut u64;
@@ -978,13 +1007,10 @@ mod imp {
         // sigaction is deliberately the public libc entry: ART's libsigchain intercepts it
         // in an Activity process. Keep its chaining, then preserve prior user handlers.
         extern "C" {
-            fn __libc_current_sigrtmin() -> i32;
             fn __libc_current_sigrtmax() -> i32;
         }
         unsafe {
-            let signal = __libc_current_sigrtmin() + 4;
-            assert!(signal <= __libc_current_sigrtmax(), "no watchdog RT signal");
-            WATCHDOG.store(signal, Ordering::Relaxed);
+            assert!(watchdog_signal() <= __libc_current_sigrtmax(), "no watchdog RT signal");
             for sig in our_signals() {
                 let act = SigAction { handler: on_signal as *const () as usize, mask: 0, flags: OUR_FLAGS, pad: 0, restorer: 0 };
                 let mut old = SigAction { handler: 0, mask: 0, flags: 0, pad: 0, restorer: 0 };
@@ -1090,6 +1116,8 @@ mod imp {
         // macOS only: iOS has no MAP_JIT pages (no executable memory at all)
         #[cfg(target_os = "macos")]
         fn pthread_jit_write_protect_np(enabled: i32);
+        fn pthread_self() -> usize;
+        fn pthread_kill(t: usize, sig: i32) -> i32;
     }
 
     /// Darwin `struct sigaction` (user side): handler, sa_mask (u32), sa_flags.
@@ -1121,6 +1149,78 @@ mod imp {
     const SS_FP: usize = SS + 232;
     const SS_PC: usize = SS + 256;
     const SS_SP: usize = SS + 248;
+    /// ucontext_t: uc_onstack (int) at 0, uc_sigmask (u32) at 4
+    const UC_ONSTACK: usize = 0;
+    const UC_SIGMASK: usize = 4;
+    /// How far above its stack pointer a delivery the kernel set up keeps its siginfo, ucontext and
+    /// mcontext (about 1 KB of it), and how far into the trampoline its call of the handler is
+    /// (a dozen instructions).
+    const SET_UP_FRAME: u64 = 4096;
+    const TRAMP_CALL: u64 = 128;
+
+    /// The frame record of the handler this is written in (Apple arm64 keeps one in every function
+    /// that calls another, and so does the JIT in every function). A macro, not a fn: x29 is the
+    /// frame of the function the asm is in, and `#[inline(always)]` does not promise which one
+    /// that is (the JIT's first tier inlines nothing: a fn of its own read its own frame).
+    macro_rules! handler_frame {
+        () => {{
+            let fp: u64;
+            std::arch::asm!("mov {}, x29", out(reg) fp, options(nomem, nostack, preserves_flags));
+            fp
+        }};
+    }
+
+    /// The delivery under this one, when it is one of this handler's the kernel only set up: its
+    /// mcontext and ucontext, and its signal. Darwin takes the lowest-numbered pending signal
+    /// first, so a run's end kick (SIGEMT, 7) pending as a fetch of the ended code faults (SIGBUS,
+    /// 10) is set up first, and the SIGBUS comes in at that trampoline's entry. The kernel gave the
+    /// trampoline its arguments, x2 the signal (one this handler is installed for), x3 the siginfo
+    /// and x4 the ucontext on the stack it set up, and a pc just before the trampoline's call of
+    /// the handler: the same trampoline called this delivery's handler, so a return in the frame
+    /// records from the handler's (`fp`) up to this delivery's own set-up frame (`own_uc`) is just
+    /// past that pc. It is the handler's own return when the kernel calls the handler; a host
+    /// that forwards the program's signals to it (the JIT's progsig.rs: the kernel calls its
+    /// trampoline, x0, which calls this handler) keeps its frames between.
+    unsafe fn not_begun_under(mc: *mut u8, fp: u64, own_uc: *mut u8) -> Option<(*mut u8, *mut u8, i32)> {
+        let x = |i: usize| *(mc.add(SS + 8 * i) as *const u64);
+        let (pc, sp) = (*(mc.add(SS_PC) as *const u64), *(mc.add(SS_SP) as *const u64));
+        let set_up = |a: u64| a & 7 == 0 && a >= sp && a - sp < SET_UP_FRAME;
+        if !OUR_SIGNALS.contains(&(x(2) as i32)) || !set_up(x(3)) || !set_up(x(4)) || !trampoline_call_after(pc, fp, own_uc as u64) {
+            return None;
+        }
+        let uc = x(4) as *mut u8;
+        let umc = *(uc.add(UC_MCONTEXT) as *const *mut u8);
+        set_up(umc as u64).then_some((umc, uc, x(2) as i32))
+    }
+
+    /// Whether a return address in the frame records from `fp` up to `top` (each record above the
+    /// last and below `top`: the handler's frames below its delivery's set-up frame) lies just past
+    /// `pc`, within a trampoline's call of its handler. (arm64e system code signs its returns: the
+    /// pointer authentication bits go.)
+    unsafe fn trampoline_call_after(pc: u64, mut fp: u64, top: u64) -> bool {
+        let mut below = 0;
+        while fp & 7 == 0 && fp > below && fp.saturating_add(16) <= top {
+            let ret = *((fp + 8) as *const u64) & 0x0000_ffff_ffff_ffff;
+            if ret > pc && ret - pc <= TRAMP_CALL {
+                return true;
+            }
+            below = fp;
+            fp = *(fp as *const u64);
+        }
+        false
+    }
+
+    /// This delivery leaves for a recovery point over one that never ran: the thread goes on as
+    /// that delivery's return would have left it, with its signal mask and off the signal stack
+    /// as before it (this delivery's return restores both from `uc`). Its kick is counted off as its
+    /// handler would have; any other signal is sent to this thread again.
+    unsafe fn give_back_not_begun(uc: *mut u8, under: *mut u8, sig: i32) {
+        *(uc.add(UC_ONSTACK) as *mut i32) = *(under.add(UC_ONSTACK) as *const i32);
+        *(uc.add(UC_SIGMASK) as *mut u32) = *(under.add(UC_SIGMASK) as *const u32);
+        if !(sig == SIG_WATCHDOG && crate::os::thread::take_kick()) {
+            pthread_kill(pthread_self(), sig);
+        }
+    }
 
     pub(crate) fn default_action(sig: i32) {
         let act = SigAction { handler: 0, mask: 0, flags: 0 };
@@ -1256,6 +1356,8 @@ mod imp {
 
     extern "C" fn on_signal(sig: i32, info: *mut u8, uc: *mut u8) {
         unsafe {
+            // the interrupted code's errno is what it reads after the handler (progsig KeepErrno)
+            let _errno = crate::os::progsig::KeepErrno::new();
             // the handler allocates: in the system heap, never in the faulting thread's arena (the fault may be inside its allocator)
             let _kept = crate::zone_alloc::kept();
             if sig == SIGABRT {
@@ -1283,7 +1385,11 @@ mod imp {
             }
             let mc = *(uc.add(UC_MCONTEXT) as *const *mut u8);
             let reg = |off: usize| -> *mut u64 { mc.add(off) as *mut u64 };
-            let f = Fault { kind: kind(sig), sig, pc: *reg(SS_PC), sp: *reg(SS_SP), fp: *reg(SS_FP), addr: *(info.add(SI_ADDR) as *const u64), lr: *reg(SS + 240) };
+            // over a delivery of ours that has not begun, the fault is in what that one interrupted
+            let under = not_begun_under(mc, handler_frame!(), uc);
+            let at = under.map_or(mc, |u| u.0);
+            let at = |off: usize| -> u64 { *(at.add(off) as *const u64) };
+            let f = Fault { kind: kind(sig), sig, pc: at(SS_PC), sp: at(SS_SP), fp: at(SS_FP), addr: *(info.add(SI_ADDR) as *const u64), lr: at(SS + 240) };
             // the program may fault while it has its own MAP_JIT pages in write mode
             // (pthread_jit_write_protect_np(0)); recovery continues in execute mode
             #[cfg(target_os = "macos")]
@@ -1304,6 +1410,9 @@ mod imp {
                     *reg(SS_PC) = pc;
                     *reg(SS) = a0;
                     *reg(SS + 8) = a1;
+                    if let Some((_, under_uc, under_sig)) = under {
+                        give_back_not_begun(uc, under_uc, under_sig);
+                    }
                 }
             }
         }
@@ -1435,6 +1544,7 @@ mod imp {
 mod imp {
     use super::{Action, Fault, Hooks, Kind};
     use crate::os::win32::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     /// never delivered as an exception on Windows (the watchdog suspends the thread instead);
     /// kept so Fault::sig values never collide with it
@@ -1480,7 +1590,12 @@ mod imp {
         if rec.code == EXCEPTION_ACCESS_VIOLATION && rec.n_params >= 2 && crate::jit::transit_retry(rec.info[1] as u64, pc) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
-        if chained && !crate::jit::in_jit_code(pc) && !crate::stale::in_ended_run(pc) && !crate::domain::current_is_ending() {
+        // (an access into retired memory -- invalidated code's trap fill, a retired window -- is this
+        // runtime's on any thread, as on_fault decides first: on a thread whose current unit does
+        // not own that code it went on to the search, which ended the process with no stale report)
+        let data = matches!(rec.code, EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR) && rec.n_params >= 2;
+        let stale = || crate::stale::lookup(pc).is_some() || (data && crate::stale::lookup(rec.info[1] as u64).is_some());
+        if chained && !crate::jit::in_jit_code(pc) && !crate::stale::in_ended_run(pc) && !crate::domain::current_is_ending() && !stale() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         // the data address of an access violation / in-page error (ExceptionInformation[1]);
@@ -1532,16 +1647,24 @@ mod imp {
     }
 
     extern "system" fn vectored(ep: *mut ExceptionPointers) -> i32 {
-        unsafe { handle(ep, true) }
+        let r = unsafe { handle(ep, true) };
+        if r == EXCEPTION_CONTINUE_SEARCH { crate::os::progexc::dispatch_vectored(ep) } else { r }
+    }
+
+    extern "system" fn continued(ep: *mut ExceptionPointers) -> i32 {
+        crate::os::progexc::dispatch_continue(ep)
     }
 
     /// The end of every search, on a thread's own stack and on a program stack (its last frame):
-    /// what the runtime does not resume ends the process here, with its code. The system's way on
+    /// what neither the runtime nor the program's filter resumes ends here, with its code. The system's way on
     /// is an error report, and with no one to answer it (no desktop, a dialog) the process stays.
     extern "system" fn unhandled(ep: *mut ExceptionPointers) -> i32 {
         unsafe {
             let r = handle(ep, false);
             if r != EXCEPTION_CONTINUE_EXECUTION {
+                if crate::os::progexc::program_filter(ep) == Some(EXCEPTION_CONTINUE_EXECUTION) {
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
                 TerminateProcess(GetCurrentProcess(), (*(*ep).record).code);
             }
             r
@@ -1561,8 +1684,20 @@ mod imp {
     pub fn this_thread_done(_sp: u64) {}
 
     pub fn install() {
+        static VECTORED: AtomicUsize = AtomicUsize::new(0);
+        static CONTINUED: AtomicUsize = AtomicUsize::new(0);
+        // Reassert first place for each new unit. Keep the old handler if the add failed.
+        unsafe fn replace(slot: &AtomicUsize, new: *mut u8, remove: unsafe extern "system" fn(*mut u8) -> u32) {
+            if !new.is_null() {
+                let old = slot.swap(new as usize, SeqCst);
+                if old != 0 {
+                    remove(old as *mut u8);
+                }
+            }
+        }
         unsafe {
-            AddVectoredExceptionHandler(1, vectored);
+            replace(&VECTORED, AddVectoredExceptionHandler(1, vectored), RemoveVectoredExceptionHandler);
+            replace(&CONTINUED, AddVectoredContinueHandler(1, continued), RemoveVectoredContinueHandler);
             SetUnhandledExceptionFilter(Some(unhandled));
         }
     }
@@ -1627,12 +1762,17 @@ pub fn watchdog_signal() -> i32 { SIG_WATCHDOG }
 /// default action (it ends the process), and nothing when the program ignores it.
 #[cfg(unix)]
 unsafe fn not_a_kick(sig: i32, info: *mut u8, uc: *mut u8) {
+    // a kick of a thread that ended first, handed to this one (Darwin): nothing to do here
+    if crate::os::thread::take_moved_kick() {
+        return;
+    }
     if imp::chain(sig, info, uc) || imp::chained_handler(sig) == 1 {
         return;
     }
     extern "C" {
         fn raise(sig: i32) -> i32;
     }
+    crate::jit::raw_not_a_kick(sig);
     imp::default_action(sig);
     // (blocked while this handler runs: it is delivered as the handler returns, by default)
     raise(sig);
@@ -1876,6 +2016,8 @@ static PREV_ALLOC_FAILURE: std::sync::atomic::AtomicBool = std::sync::atomic::At
 
 /// Ends the process by signal `sig` with its default action (exit status 128 + sig, as a
 /// rustc build's fault would), from normal context: a contained fault the policy found fatal.
+/// Windows: a fault's `sig` is its exception code, and the process ends with that code, as a
+/// rustc build's unhandled exception does (`unhandled` above); an abort ends with its own.
 pub fn die_by(sig: i32) -> ! {
     #[cfg(unix)]
     unsafe {
@@ -1885,6 +2027,12 @@ pub fn die_by(sig: i32) -> ! {
         }
         signal(sig, 0);
         raise(sig);
+    }
+    // (an exception code has its severity bits high; the watchdog's -1 and a signal number are none)
+    #[cfg(windows)]
+    if sig < 0 && sig != SIG_WATCHDOG {
+        use crate::os::win32::{GetCurrentProcess, TerminateProcess};
+        unsafe { TerminateProcess(GetCurrentProcess(), sig as u32) };
     }
     let _ = sig;
     std::process::abort()

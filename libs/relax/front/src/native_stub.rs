@@ -402,7 +402,7 @@ fn macho(arch: Arch, names: &[String], code: &Code, rodata: &[u8], names_len: us
     let mut ext: Vec<(String, u8, u8, usize)> = names.iter().enumerate().map(|(i, s)| (format!("_{s}"), 0x1f, 1, i * code.stub)).collect();
     ext.push((format!("_{SLOTS}"), 0x0f, 2, data_addr));
     ext.push((format!("_{NAMES}"), 0x0f, 3, const_addr));
-    ext.sort();
+    ext.sort_unstable();
     for (name, kind, sect, value) in &ext {
         entry(&mut strtab, name, *kind, *sect, *value);
     }

@@ -9,6 +9,7 @@
 //! walker (`W`) serves both; it keeps the attributes of the enclosing statements, arms, fields
 //! and parameters so lint levels follow rustc's lint level builder.
 
+use crate::ast::{GenericArgKind, GenericArgsKind};
 use crate::ast::*;
 use crate::lint::{self, Lint};
 use crate::parser::{ExpnKind, ParsedFile};
@@ -43,22 +44,40 @@ pub const SINGLE_USE_LIFETIMES: Lint = lint::lint("single_use_lifetimes");
 pub const UNUSED_VISIBILITIES: Lint = lint::lint("unused_visibilities");
 
 /// Item-level passes over the definitions of the checked crates marked in `own`.
-pub fn check_items(prog: &Program, tcx: &Tcx, own: &[bool]) {
+/// `check_items` of the definitions `defs` the files `files` hold (lint_pass.rs
+/// `check_items_files`), the token lints only when `run_tokens`.
+pub(crate) fn check_items_in(prog: &Program, tcx: &Tcx, own: &[bool], defs: &[DefId], files: Option<&std::collections::HashSet<u32>>, run_tokens: bool) {
     if !lint::enabled() { return; }
+    // the definitions on the pool (each one's lints are its own), the crates' module and token
+    // passes beside them
+    let items = || { lint::par_each(defs, |&d| check_item(prog, tcx, d)); };
+    let modules = || {
+        for (k, o) in own.iter().enumerate() {
+            let root_file = prog.mods[prog.crates[k].root_mod as usize].file;
+            if *o && lint::in_files(files, root_file) { special_module_name(prog, k as u32); }
+        }
+        check_module_items_in(prog, own, files);
+    };
+    let tokens = || if run_tokens { token_lints(prog, own) };
+    let passes: [(&'static str, &(dyn Fn() + Sync)); 3] = [("items", &items), ("modules", &modules), ("token_lints", &tokens)];
     let mut pt = crate::lint_dead::PartTimes::new("lint_early::check_items");
-    // the definitions on the pool (each one's lints are its own)
-    let defs: Vec<DefId> = (0..prog.defs.len() as u32).map(DefId).filter(|&d| own.get(prog.def(d).krate as usize).copied().unwrap_or(false)).collect();
-    lint::par_each(&defs, |&d| check_item(prog, tcx, d));
-    pt.mark("items");
-    for (k, o) in own.iter().enumerate() {
-        if *o { special_module_name(prog, k as u32); }
-    }
-    pt.mark("special_module_name");
-    check_module_items(prog, own);
-    pt.mark("check_module_items");
-    token_lints(prog, own);
-    pt.mark("token_lints");
+    for t in lint::par_each(&passes, |(name, pass)| {
+        let mut pt = crate::lint_dead::PartTimes::new("lint_early::check_items");
+        pass();
+        pt.mark(name);
+        pt
+    }) { pt.add(t); }
     pt.report(own.iter().filter(|&&o| o).count());
+}
+
+/// `check_items_in`'s pass over the definitions `defs`, each one's reports and met expectations
+/// apart (a resident check keeps them by definition, check.rs).
+pub fn check_item_defs(prog: &Program, tcx: &Tcx, defs: &[DefId]) -> Vec<(DefId, Vec<lint::Reported>, Vec<(lint::AttrKey, u32)>)> {
+    if !lint::enabled() { return Vec::new(); }
+    lint::par_each(defs, |&d| {
+        let ((), reported, fulfilled) = lint::capture_scoped(|| check_item(prog, tcx, d));
+        (d, reported, fulfilled)
+    })
 }
 
 /// check_items of one definition.
@@ -77,7 +96,7 @@ fn check_item(prog: &Program, tcx: &Tcx, d: DefId) {
         | DefKind::Enum | DefKind::TypeAlias | DefKind::AssocTy | DefKind::ForeignTy | DefKind::Trait | DefKind::Impl
         | DefKind::Const | DefKind::Static | DefKind::AssocConst | DefKind::ForeignStatic) { return; }
     let mut w = W::new(prog, def.file, d);
-    w.names = Some(names(prog, tcx, d));
+    w.names_from = Some((tcx, d));
     w.item(def.item, def.kind);
     item_lints(prog, d);
 }
@@ -92,7 +111,7 @@ pub fn check_def(prog: &Program, tcx: &Tcx, def: DefId) {
     let d = prog.def(def);
     let ast = &prog.files[d.file as usize].ast;
     let mut w = W::new(prog, d.file, def);
-    w.names = Some(names(prog, tcx, def));
+    w.names_from = Some((tcx, def));
     match ast.item(d.item).kind {
         ItemKind::Fn(..) => {
             let Ok(Some(block)) = prog.fn_body(d.file, d.item) else { return };
@@ -170,7 +189,7 @@ fn item_lints(prog: &Program, d: DefId) {
                 emit(prog, d, &NO_MANGLE_CONST_ITEMS, def.file, item.lo, "const items should never be `#[no_mangle]`");
             }
             // `pub const _: () = ..;`: the visibility has no effect
-            if pf.text(item.name) == "_" && !matches!(item.vis, Vis::Private)
+            if pf.text(item.name) == "_" && !item.vis().is_private()
                 && pf.hyg_ctxt(item.name.lo) == pf.hyg_ctxt(item.lo)
                 && !lint::external(prog, def.file, item.lo) {
                 emit(prog, d, &UNUSED_VISIBILITIES, def.file, item.lo, "visibility qualifiers have no effect on `const _` declarations");
@@ -203,12 +222,16 @@ fn attr_lints(prog: &Program, d: DefId) {
     let pf = &prog.files[def.file as usize];
     let ast = &pf.ast;
     // the node's attributes: the item's outer ones, then the inner ones of an out-of-line module's file
-    let mut all: Vec<(u32, Attr)> = Vec::new();
-    if !is_root { all.extend(ast.list(ast.item(def.item).attrs).iter().map(|a| (def.file, *a))); }
-    if is_root || named_mod {
+    let outer: &[Attr] = if is_root { &[] } else { ast.list(ast.item(def.item).attrs) };
+    let inner: Option<(u32, &[Attr])> = if is_root || named_mod {
         let m = &prog.mods[def.sub as usize];
-        if is_root || m.file != def.file { all.extend(prog.files[m.file as usize].ast.root_attrs.iter().map(|a| (m.file, *a))); }
-    }
+        (is_root || m.file != def.file).then(|| (m.file, &prog.files[m.file as usize].ast.root_attrs[..]))
+    } else { None };
+    // (most items carry no attribute: nothing below reads anything else)
+    if outer.is_empty() && inner.is_none_or(|(_, attrs)| attrs.is_empty()) { return; }
+    let mut all: Vec<(u32, Attr)> = Vec::new();
+    all.extend(outer.iter().map(|a| (def.file, *a)));
+    if let Some((file, attrs)) = inner { all.extend(attrs.iter().map(|a| (file, *a))); }
     let item = if is_root { None } else { Some(*ast.item(def.item)) };
     for &(file, a) in &all {
         let pf = &prog.files[file as usize];
@@ -278,27 +301,81 @@ fn special_module_name(prog: &Program, krate: u32) {
 /// token of the checked files' own text (the lint sees the identifiers of the tree and the
 /// tokens of macro definitions and calls: all of them are tokens of the source).
 fn token_lints(prog: &Program, own: &[bool]) {
-    use crate::lexer::T;
-    let mut seen_non_ascii: std::collections::HashSet<(u32, Vec<u8>)> = std::collections::HashSet::new();
-    for (f, pf) in prog.files.iter().enumerate() {
+    // the checked files, scanned on the pool; their findings are reported here in file and token
+    // order (the first file that writes a non-ASCII identifier of a crate reports it), as one
+    // thread scanning the files in turn reports them
+    let own_files: Vec<(usize, u32)> = (0..prog.files.len()).filter_map(|f| {
+        if !prog.is_current_version(f as u32) { return None; }
         let krate = prog.file_crate.get(f).copied().unwrap_or(u32::MAX);
-        if !own.get(krate as usize).copied().unwrap_or(false) { continue; }
+        own.get(krate as usize).copied().unwrap_or(false).then_some((f, krate))
+    }).collect();
+    let found = lint::par_each(&own_files, |&(f, krate)| token_lints_of_file(prog, f, krate));
+    emit_token_hits(prog, own_files.iter().zip(&found).map(|(&(f, krate), hits)| (f as u32, krate, &hits[..])));
+}
+
+/// The token lints' reports of `hits` ((file, its crate, what `token_lints_of_file` found there)),
+/// in the order given: file order, as `token_lints` reports them (each crate's first non-ASCII
+/// identifier is reported, the others are not).
+pub fn emit_token_hits<'h>(prog: &Program, hits: impl Iterator<Item = (u32, u32, &'h [TokenHit])>) {
+    let mut seen_non_ascii: std::collections::HashSet<(u32, &[u8])> = std::collections::HashSet::new();
+    for (f, krate, hits) in hits {
+        for hit in hits {
+            match hit {
+                TokenHit::Keyword { def, lint, pos, msg } => emit(prog, *def, lint, f, *pos, msg),
+                TokenHit::NonAscii { root, pos, raw } => {
+                    if seen_non_ascii.insert((krate, &raw[..])) { emit(prog, *root, &NON_ASCII_IDENTS, f, *pos, "identifier contains non-ASCII characters"); }
+                }
+            }
+        }
+    }
+}
+
+/// What `token_lints` finds in one file, in token order.
+#[derive(Clone)]
+pub enum TokenHit {
+    /// an identifier that is a keyword of a later edition, in `def`
+    Keyword { def: DefId, lint: &'static Lint, pos: u32, msg: String },
+    /// an identifier with non-ASCII characters (reported once per crate, at its root)
+    NonAscii { root: DefId, pos: u32, raw: Vec<u8> },
+}
+
+pub fn token_lints_of_file(prog: &Program, f: usize, krate: u32) -> Vec<TokenHit> {
+    use crate::lexer::T;
+    let mut hits = Vec::new();
+    let pf = &prog.files[f];
+    {
         let edition = pf.edition;
-        let n = pf.toks.len();
+        // For sparse/compact mapped token tables, re-lex only this own file's authored prefix
+        // into a temporary Vec (dropped at loop end) so we never materialize the full token table.
+        let mut local_toks: Option<Vec<crate::lexer::Tok>> = None;
+        if pf.toks.is_sparse() && !pf.token_input {
+            let mut v = Vec::new();
+            if crate::lexer::lex(&pf.src[..pf.src_len as usize], edition, &mut v).is_ok() {
+                local_toks = Some(v);
+            }
+        }
+        let eof = crate::lexer::Tok { kind: T::Eof, lo: u32::MAX, hi: u32::MAX };
+        let get_tok = |i: usize| -> crate::lexer::Tok {
+            match &local_toks {
+                Some(v) => v.get(i).copied().unwrap_or(eof),
+                None => tk(pf, i),
+            }
+        };
+        let n = local_toks.as_ref().map_or_else(|| pf.toks.len(), Vec::len);
         // delimiters: whether each open one belongs to a macro definition or call
         let mut delims: Vec<bool> = Vec::new();
         let mut spans: Option<Vec<(u32, u32, DefId)>> = None;
         let mut root: Option<DefId> = None;
         let mut prev = T::Eof;
         for i in 0..n {
-            let t = tk(pf, i);
+            let t = get_tok(i);
             if t.lo >= pf.src_len { break; }
             let under_macro = delims.last().copied().unwrap_or(false);
             match t.kind {
                 T::OpenParen | T::OpenBracket | T::OpenBrace => {
                     // `name!(` and `macro_rules! name {`
-                    let is_call = prev == T::Not && i >= 2 && matches!(tk(pf, i - 2).kind, T::Ident | T::RawIdent | T::KwTry | T::KwAsync | T::KwAwait | T::KwDyn);
-                    let is_def = prev == T::Ident && i >= 3 && tk(pf, i - 2).kind == T::Not && pf.bytes(tk(pf, i - 3).lo, tk(pf, i - 3).hi) == b"macro_rules";
+                    let is_call = prev == T::Not && i >= 2 && matches!(get_tok(i - 2).kind, T::Ident | T::RawIdent | T::KwTry | T::KwAsync | T::KwAwait | T::KwDyn);
+                    let is_def = prev == T::Ident && i >= 3 && get_tok(i - 2).kind == T::Not && pf.bytes(get_tok(i - 3).lo, get_tok(i - 3).hi) == b"macro_rules";
                     delims.push(under_macro || is_call || is_def);
                 }
                 T::CloseParen | T::CloseBracket | T::CloseBrace => { delims.pop(); }
@@ -309,7 +386,7 @@ fn token_lints(prog: &Program, own: &[bool]) {
                     let kw = match name {
                         b"async" | b"await" | b"try" if edition < 2018 => Some((&KEYWORD_IDENTS_2018, "2018")),
                         // `dyn` as a keyword of a type is no identifier; inside macros it is left alone
-                        b"dyn" if edition < 2018 && !under_macro && !(t.kind == T::Ident && !matches!(prev, T::PathSep | T::Dot) && matches!(tk(pf, i + 1).kind, T::Ident | T::PathSep | T::KwFor | T::Question | T::Lifetime | T::OpenParen)) => Some((&KEYWORD_IDENTS_2018, "2018")),
+                        b"dyn" if edition < 2018 && !under_macro && !(t.kind == T::Ident && !matches!(prev, T::PathSep | T::Dot) && matches!(get_tok(i + 1).kind, T::Ident | T::PathSep | T::KwFor | T::Question | T::Lifetime | T::OpenParen)) => Some((&KEYWORD_IDENTS_2018, "2018")),
                         b"gen" if edition < 2024 => Some((&KEYWORD_IDENTS_2024, "2024")),
                         _ => None,
                     };
@@ -324,11 +401,9 @@ fn token_lints(prog: &Program, own: &[bool]) {
                         }
                         if let (Some((l, ed)), false) = (kw, after_dollar) {
                             let kwname = String::from_utf8_lossy(name);
-                            emit(prog, def, l, f as u32, t.lo, &format!("`{}{}` is a keyword in the {} edition", prefix, kwname, ed));
+                            hits.push(TokenHit::Keyword { def, lint: l, pos: t.lo, msg: format!("`{}{}` is a keyword in the {} edition", prefix, kwname, ed) });
                         }
-                        if non_ascii && seen_non_ascii.insert((krate, raw.to_vec())) {
-                            emit(prog, rt, &NON_ASCII_IDENTS, f as u32, t.lo, "identifier contains non-ASCII characters");
-                        }
+                        if non_ascii { hits.push(TokenHit::NonAscii { root: rt, pos: t.lo, raw: raw.to_vec() }); }
                     }
                 }
                 _ => {}
@@ -336,6 +411,7 @@ fn token_lints(prog: &Program, own: &[bool]) {
             prev = t.kind;
         }
     }
+    hits
 }
 
 fn tk(pf: &ParsedFile, i: usize) -> crate::lexer::Tok {
@@ -364,7 +440,7 @@ fn def_spans(prog: &Program, file: u32) -> Vec<(u32, u32, DefId)> {
     let mut out = Vec::new();
     for i in 0..prog.defs.len() {
         let d = prog.defs[i];
-        if d.file != file { continue; }
+        if d.file != file || !prog.is_live_def(DefId(i as u32)) { continue; }
         let named_mod = d.kind == DefKind::Mod && d.parent != crate::program::NO_DEF && prog.block_owner.get(&d.sub).is_none();
         if !(named_mod || matches!(d.kind, DefKind::Fn | DefKind::AssocFn | DefKind::ForeignFn | DefKind::Struct | DefKind::Union | DefKind::Enum
             | DefKind::TypeAlias | DefKind::AssocTy | DefKind::Trait | DefKind::Impl | DefKind::Const | DefKind::Static | DefKind::AssocConst | DefKind::ForeignStatic)) { continue; }
@@ -489,8 +565,10 @@ pub(crate) struct W<'a> {
     ellipsis_off: bool,
     /// the lifetime use analysis (unused_lifetimes / single_use_lifetimes), when it runs
     lt: Option<LtCx>,
-    /// the lifetime resolution of the definition (hidden lifetimes of paths)
-    names: Option<std::sync::Arc<crate::tcx::lifetime_resolve::LifetimeResolution>>,
+    /// whose lifetime resolution `names` holds (hidden lifetimes of paths); None: the walk reports none
+    names_from: Option<(&'a Tcx, DefId)>,
+    /// the lifetime resolution of that definition, asked for by the first type path that reads it
+    names: std::cell::OnceCell<std::sync::Arc<crate::tcx::lifetime_resolve::LifetimeResolution>>,
     /// the type a bound under walk constrains (`T` in `T: Drop`), for the `drop_bounds` text
     bound_self: String,
     /// inside `dyn ..` bounds / the return type (an opaque `impl Drop` is allowed)
@@ -503,7 +581,7 @@ fn is_lazy(op: BinOp) -> bool { matches!(op, BinOp::And | BinOp::Or) }
 impl<'a> W<'a> {
     pub(crate) fn new(prog: &'a Program, file: u32, def: DefId) -> W<'a> {
         let pf: &'a ParsedFile = &prog.files[file as usize];
-        W { prog, pf, ast: &pf.ast, file, def, stack: Vec::new(), cast_lt: Vec::new(), nb: HashMap::new(), self_ty_parens: false, labels: Vec::new(), cur: 0, ellipsis_off: false, lt: None, names: None, bound_self: String::new(), in_dyn: false, in_ret: false }
+        W { prog, pf, ast: &pf.ast, file, def, stack: Vec::new(), cast_lt: Vec::new(), nb: HashMap::new(), self_ty_parens: false, labels: Vec::new(), cur: 0, ellipsis_off: false, lt: None, names_from: None, names: std::cell::OnceCell::new(), bound_self: String::new(), in_dyn: false, in_ret: false }
     }
 
     fn emit(&self, l: &Lint, pos: u32, msg: &str) {
@@ -519,7 +597,7 @@ impl<'a> W<'a> {
     /// `Span::from_expansion` of the node starting at `pos`.
     fn from_exp(&self, pos: u32) -> bool { self.pf.expansion_kind(pos) != ExpnKind::Root }
 
-    fn kind(&self, e: ExprId) -> ExprKind { self.ast.expr(e).kind }
+    fn kind(&self, e: ExprId) -> ExprKind { self.ast.expr(e).kind() }
 
     fn peel_parens(&self, mut e: ExprId) -> ExprId {
         while let ExprKind::Paren(x) = self.kind(e) { e = x; }
@@ -580,7 +658,9 @@ impl<'a> W<'a> {
                 }
                 _ => None,
             },
-            Pat::Path(path) | Pat::TupleStruct(path, _) | Pat::Struct(_, path, _) => Some(path.lo),
+            Pat::Path(path) => Some(path.lo),
+            Pat::TupleStruct(r) => Some(ast.row(r).path.lo),
+            Pat::Struct(r) => Some(ast.row(r).path.lo),
             Pat::Mac(m) => Some(ast.row(m).path.lo),
             Pat::Tuple(ps) => ast.list(ps).first().and_then(|x| self.pat_start(*x)).map(|s| self.back_char(s, b'(')),
             Pat::Slice(ps) => ast.list(ps).first().and_then(|x| self.pat_start(*x)).map(|s| self.back_char(s, b'[')),
@@ -774,7 +854,7 @@ impl<'a> W<'a> {
         }
         let v = *self.ast.expr(value);
         if parens {
-            match v.kind {
+            match v.kind() {
                 ExprKind::Paren(inner) => {
                     if !self.necessary(inner, ctx, followed_by_block)
                         && !self.from_exp(v.lo)
@@ -788,25 +868,25 @@ impl<'a> W<'a> {
                 _ => {}
             }
         } else {
-            match v.kind {
+            match v.kind() {
                 ExprKind::Block(b, label) if label.is_none() => {
                     let blk = *self.ast.block(b);
                     let stmts = self.ast.stmts(b);
-                    if stmts.len() != 1 || !self.ast.list(blk.attrs).is_empty() { return; }
+                    if stmts.len() != 1 || blk.has_attrs() { return; }
                     let expr = match stmts[0] {
                         Stmt::Expr(false, e) => e,
                         Stmt::Attrs(r) => {
                             let a = *self.ast.row(r);
-                            if a.semi { return; }
+                            if a.semi() { return; }
                             a.expr
                         }
                         _ => return,
                     };
                     let ex = self.ast.expr(expr);
                     if !self.necessary(expr, ctx, followed_by_block)
-                        && (ctx != Ctx::AnonConst || (matches!(ex.kind, ExprKind::Lit(_)) && !self.from_exp(ex.lo)))
+                        && (ctx != Ctx::AnonConst || (matches!(ex.kind(), ExprKind::Lit(_)) && !self.from_exp(ex.lo)))
                         && ctx != Ctx::ClosureBody
-                        && !self.pf.bytes(v.lo, v.hi).contains(&b'\n')
+                        && !self.pf.bytes(v.lo, self.ast.expr_hi(value)).contains(&b'\n')
                         && !self.from_exp(v.lo)
                         && !self.from_exp(blk.lo)
                         // braces substituted into a macro_rules body (`Ok($b)` with `$b:block`) are the
@@ -846,11 +926,12 @@ impl<'a> W<'a> {
         let ast = self.ast;
         let at = self.pat_start(p).unwrap_or(fallback);
         match *ast.pat(p) {
-            Pat::TupleStruct(_, ps) | Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => {
+            Pat::TupleStruct(r) => for &x in ast.list(ast.row(r).fields) { self.pat_parens(x, false, false, at); },
+            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => {
                 for &x in ast.list(ps) { self.pat_parens(x, false, false, at); }
             }
-            Pat::Struct(_, _, fs) => {
-                for f in ast.list(fs) { self.pat_parens(f.pat, false, false, at); }
+            Pat::Struct(r) => {
+                for f in ast.list(ast.row(r).fields()) { self.pat_parens(f.pat, false, false, at); }
             }
             Pat::Ident { sub, .. } if let Some(x) = sub.get() => self.pat_parens(x, true, false, at),
             Pat::Box(x) => self.pat_parens(x, true, false, at),
@@ -894,7 +975,7 @@ impl<'a> W<'a> {
         let ast = self.ast;
         let ex = *ast.expr(e);
         self.cur = ex.lo;
-        if let ExprKind::Unary(UnOp::Neg, operand) = ex.kind { self.ambiguous_negative_literal(e, ex, operand); }
+        if let ExprKind::Unary(UnOp::Neg, operand) = ex.kind() { self.ambiguous_negative_literal(e, ex, operand); }
         let cast_lt = self.cast_followed_by_lt(e);
         if let Some(t) = cast_lt { self.cast_lt.push(t); }
         self.expr_pre(e, ex);
@@ -907,7 +988,7 @@ impl<'a> W<'a> {
     fn expr_pre(&mut self, e: ExprId, ex: Expr) {
         let ast = self.ast;
         // while_true
-        if let ExprKind::While(r) = ex.kind {
+        if let ExprKind::While(r) = ex.kind() {
             let w = *ast.row(r);
             let c = self.peel_parens(w.cond);
             if matches!(self.kind(c), ExprKind::Lit(LitKind::Bool(true))) && !self.from_exp(ast.expr(w.cond).lo) {
@@ -916,7 +997,7 @@ impl<'a> W<'a> {
         }
         // UnusedParens::check_expr (own part)
         let mut skip_generic_parens = false;
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Let(pat, _) => self.pat_parens_in(pat, ex.lo),
             ExprKind::For(r) => self.pat_parens_in(ast.row(r).pat, ex.lo),
             ExprKind::If(cond, _, _) if matches!(self.kind(self.peel_parens(cond)), ExprKind::Let(..)) => {
@@ -932,7 +1013,7 @@ impl<'a> W<'a> {
         for parens in [true, false] {
             if parens && skip_generic_parens { continue; }
             let pat_ctx = parens;
-            let (value, ctx, fbb) = match ex.kind {
+            let (value, ctx, fbb) = match ex.kind() {
                 ExprKind::If(cond, _, _) if !matches!(self.kind(cond), ExprKind::Let(..)) || pat_ctx => (cond, Ctx::IfCond, true),
                 ExprKind::While(r) if !matches!(self.kind(ast.row(r).cond), ExprKind::Let(..)) || pat_ctx => (ast.row(r).cond, Ctx::WhileCond, true),
                 ExprKind::For(r) => (ast.row(r).iter, Ctx::ForIterExpr, true),
@@ -966,7 +1047,7 @@ impl<'a> W<'a> {
             self.delims(parens, value, ctx, fbb);
         }
         // UnusedBraces: `[x; { 3 }]`
-        if let ExprKind::Repeat(_, len) = ex.kind { self.delims(false, len, Ctx::AnonConst, false); }
+        if let ExprKind::Repeat(_, len) = ex.kind() { self.delims(false, len, Ctx::AnonConst, false); }
         let _ = e;
     }
 
@@ -980,7 +1061,7 @@ impl<'a> W<'a> {
 
     fn expr_children(&mut self, _e: ExprId, ex: Expr) {
         let ast = self.ast;
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Lit(_) | ExprKind::Underscore => {}
             ExprKind::Path(p) => self.path(&p),
             ExprKind::Continue(l) => self.use_label(l),
@@ -996,7 +1077,7 @@ impl<'a> W<'a> {
             ExprKind::MethodCall(recv, row) => {
                 let m = *ast.row(row);
                 self.expr(recv);
-                self.generic_args(m.turbofish);
+                self.generic_args(ast.seg_args(m.seg));
                 self.exprs(m.args);
             }
             ExprKind::Block(b, label) => self.labeled(label, |w| w.block(b)),
@@ -1080,10 +1161,10 @@ impl<'a> W<'a> {
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
                 self.path(&s.path);
-                for f in ast.list(s.fields) {
-                    self.enter(f.attrs);
+                for f in ast.list(s.fields()) {
+                    self.enter(f.attrs());
                     self.expr(f.expr);
-                    self.leave(f.attrs);
+                    self.leave(f.attrs());
                 }
                 if let Some(x) = s.base.get() { self.expr(x); }
             }
@@ -1135,11 +1216,12 @@ impl<'a> W<'a> {
 
     fn block(&mut self, b: BlockId) {
         let ast = self.ast;
+        let attrs = ast.block_attrs(b);
         let blk = *ast.block(b);
-        self.enter(blk.attrs);
+        self.enter(attrs);
         self.redundant_semicolons(b, &blk);
         for s in ast.stmts(b) { self.stmt(s, &blk); }
-        self.leave(blk.attrs);
+        self.leave(attrs);
     }
 
     fn stmt(&mut self, s: &Stmt, blk: &Block) {
@@ -1147,7 +1229,7 @@ impl<'a> W<'a> {
         match *s {
             Stmt::Let(r) => {
                 let l = *ast.row(r);
-                self.enter(l.attrs);
+                self.enter(l.attrs());
                 // UnusedParens::check_stmt
                 self.pat_parens(l.pat, true, false, blk.lo);
                 if let Some(init) = l.init.get() {
@@ -1162,7 +1244,7 @@ impl<'a> W<'a> {
                 if let Some(t) = l.ty.get() { self.ty(t); }
                 if let Some(x) = l.init.get() { self.expr(x); }
                 if let Some(e) = l.else_.get() { self.block(e); }
-                self.leave(l.attrs);
+                self.leave(l.attrs());
             }
             Stmt::Expr(semi, e) => {
                 // the lint attributes of an expression statement survive cfg stripping
@@ -1184,10 +1266,10 @@ impl<'a> W<'a> {
             }
             Stmt::Attrs(r) => {
                 let a = *ast.row(r);
-                self.enter(a.attrs);
-                if !a.semi { self.both(a.expr, Ctx::BlockRetValue, false); }
+                self.enter(a.attrs());
+                if !a.semi() { self.both(a.expr, Ctx::BlockRetValue, false); }
                 self.expr(a.expr);
-                self.leave(a.attrs);
+                self.leave(a.attrs());
             }
             Stmt::Item(it) => {
                 let item = *ast.item(it);
@@ -1262,13 +1344,13 @@ impl<'a> W<'a> {
     fn stmt_end(&self, s: &Stmt) -> Option<u32> {
         let ast = self.ast;
         match *s {
-            Stmt::Expr(_, e) => Some(ast.expr(e).hi),
-            Stmt::Attrs(r) => Some(ast.expr(ast.row(r).expr).hi),
+            Stmt::Expr(_, e) => Some(ast.expr_hi(e)),
+            Stmt::Attrs(r) => Some(ast.expr_hi(ast.row(r).expr)),
             Stmt::Item(i) => Some(ast.item(i).hi),
             Stmt::Let(r) => {
                 let l = *ast.row(r);
                 if let Some(e) = l.else_.get() { return Some(ast.block(e).hi); }
-                if let Some(x) = l.init.get() { return Some(ast.expr(x).hi); }
+                if let Some(x) = l.init.get() { return Some(ast.expr_hi(x)); }
                 self.pat_start(l.pat)
             }
             Stmt::Empty => None,
@@ -1289,7 +1371,7 @@ impl<'a> W<'a> {
         let Pat::Range(a, b, true) = range else { return false };
         let Some(b) = b.get() else { return false };
         // the tree keeps no mark of the spelling: the text between the endpoints
-        let from = match a.get() { Some(a) => ast.expr(a).hi, None => self.pat_start(p).unwrap_or(fallback) };
+        let from = match a.get() { Some(a) => ast.expr_hi(a), None => self.pat_start(p).unwrap_or(fallback) };
         let to = ast.expr(b).lo;
         if to <= from { return false; }
         let text = self.pf.bytes(from, to);
@@ -1327,16 +1409,18 @@ impl<'a> W<'a> {
                 if let Some(x) = b.get() { self.expr(x); }
             }
             Pat::Path(path) => self.path(&path),
-            Pat::TupleStruct(path, ps) => {
-                self.path(&path);
-                for &x in ast.list(ps) { self.pat(x, at); }
+            Pat::TupleStruct(r) => {
+                let row = ast.row(r);
+                self.path(&row.path);
+                for &x in ast.list(row.fields) { self.pat(x, at); }
             }
-            Pat::Struct(_, path, fs) => {
-                self.path(&path);
-                for f in ast.list(fs) {
-                    self.enter(f.attrs);
+            Pat::Struct(r) => {
+                let row = ast.row(r);
+                self.path(&row.path);
+                for f in ast.list(row.fields()) {
+                    self.enter(f.attrs());
                     self.pat(f.pat, at);
-                    self.leave(f.attrs);
+                    self.leave(f.attrs());
                 }
             }
             Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => for &x in ast.list(ps) { self.pat(x, at); },
@@ -1434,7 +1518,8 @@ impl<'a> W<'a> {
                     let Bound::Trait { path, .. } = *b else { continue };
                     let mut fn_with_explicit_ret_ty = false;
                     if let Some(seg) = ast.segs(path.segs).last() {
-                        if let Some(GenericArgs::Paren(_, ret)) = ast.gargs(seg.args()) {
+                        if let Some(GenericArgsKind::Paren(row)) = ast.gargs_kind(ast.seg_args(*seg)) {
+                            let ret = ast.row(row).ret;
                             if let Some(ret) = ret.get() {
                                 self.nb.insert(ret.0, if is_last { Nb::OneBound } else { Nb::None });
                                 fn_with_explicit_ret_ty = true;
@@ -1498,7 +1583,7 @@ impl<'a> W<'a> {
                 }
             }
         }
-        for seg in ast.segs(p.segs) { self.generic_args(seg.args()); }
+        for seg in ast.segs(p.segs) { self.generic_args(ast.seg_args(*seg)); }
         self.hidden_lifetimes(p);
         if lint::enabled() && self.lt.is_none() { absolute_path(self.prog, self.def, &self.stack, self.file, p, 1); }
     }
@@ -1508,7 +1593,10 @@ impl<'a> W<'a> {
     /// paths of expressions and patterns infer them).
     fn hidden_lifetimes(&self, p: &Path) {
         use crate::tcx::lifetime_resolve::LifetimeRes;
-        let Some(names) = &self.names else { return };
+        let Some((tcx, owner)) = self.names_from else { return };
+        // (`emit` reports nothing then: the resolution would be read for no report)
+        if self.lt.is_some() || !lint::enabled() { return; }
+        let names = self.names.get_or_init(|| names(self.prog, tcx, owner));
         let ast = self.ast;
         for (i, seg) in ast.segs(p.segs).iter().enumerate() {
             match names.path(p.segs.lo + i as u32, 0) {
@@ -1516,9 +1604,9 @@ impl<'a> W<'a> {
                 Some(_) => {}
             }
             // with generic arguments written (`Foo<>`, `Foo<u8>`) the opening `<`, else the name
-            let mut pos = seg.name.lo;
-            if ast.gargs(seg.args()).is_some() {
-                let mut at = seg.name.hi;
+            let mut pos = ast.seg_name(*seg).lo;
+            if ast.gargs(ast.seg_args(*seg)).is_some() {
+                let mut at = ast.seg_name(*seg).hi;
                 let n = self.pf.src_len;
                 while at < n && self.pf.bytes(at, at + 1) != b"<" { at += 1; }
                 if at < n { pos = at; }
@@ -1530,25 +1618,27 @@ impl<'a> W<'a> {
     fn generic_args(&mut self, id: GenericArgsId) {
         let ast = self.ast;
         let Some(g) = ast.gargs(id) else { return };
-        match *g {
-            GenericArgs::Angle(l) => {
+        match g.kind() {
+            GenericArgsKind::Angle(l) => {
                 for a in ast.list(l) {
-                    match *a {
-                        GenericArg::Lifetime(l) => self.lt_use(l),
-                        GenericArg::Type(t) => self.ty(t),
-                        GenericArg::Const(e) => {
+                    match a.kind() {
+                        GenericArgKind::Lifetime(l) => self.lt_use(l),
+                        GenericArgKind::Type(t) => self.ty(t),
+                        GenericArgKind::Const(e) => {
                             self.delims(false, e, Ctx::AnonConst, false);
                             self.expr(e);
                         }
-                        GenericArg::Binding(_, ga, t) => {
+                        GenericArgKind::Binding(row) => {
+                            let crate::ast::GenericBindingRow { args: ga, ty: t, .. } = *ast.row(row);
                             self.generic_args(ga);
                             self.ty(t);
                         }
-                        GenericArg::Constraint(_, _, b) => self.bounds(b),
+                        GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds),
                     }
                 }
             }
-            GenericArgs::Paren(tys, ret) => {
+            GenericArgsKind::Paren(row) => {
+                let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
                 // `Fn(A) -> B`: the inputs are the anonymous lifetimes of a binder of the sugar
                 let binder = self.lt_fresh();
                 self.lt_rib(LRib::Anon(binder));
@@ -1879,7 +1969,8 @@ pub const MISMATCHED_LIFETIME_SYNTAXES: Lint = lint::lint("mismatched_lifetime_s
 pub const ELIDED_LIFETIMES_IN_PATHS: Lint = lint::lint("elided_lifetimes_in_paths");
 
 /// The lifetime resolution of a definition's signature and body.
-pub(crate) fn names(prog: &Program, tcx: &Tcx, d: DefId) -> Arc<LifetimeResolution> { tcx.resolve_lifetime_names(prog, d) }
+/// (with a lazily parsed fn body's own: the lints read the body's lifetimes)
+pub(crate) fn names(prog: &Program, tcx: &Tcx, d: DefId) -> Arc<LifetimeResolution> { tcx.resolve_lifetime_names_with_body(prog, d) }
 
 /// Reports `lint` at the token at `pos`, where rustc puts the lint: a token of a `macro_rules!`
 /// body defined in the same file at its place in the definition.
@@ -1972,8 +2063,8 @@ impl Collector<'_, '_> {
             match *b {
                 Bound::Lifetime(lt) => self.written(lt, Source::Outlives),
                 Bound::Use(args) => {
-                    if let Some(GenericArgs::Angle(l)) = ast.gargs(args) {
-                        for a in ast.list(*l) { if let GenericArg::Lifetime(lt) = *a { self.written(lt, Source::Precise); } }
+                    if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(args) {
+                        for a in ast.list(l) { if let GenericArgKind::Lifetime(lt) = a.kind() { self.written(lt, Source::Precise); } }
                     }
                 }
                 Bound::Trait { .. } => {}
@@ -1993,24 +2084,25 @@ impl Collector<'_, '_> {
             // the hidden lifetimes come first in the lowered arguments
             let mut k = 0;
             while let Some(res) = self.names.path(p.segs.lo + i as u32, k) {
-                let pos = self.w.ty_start(owner).unwrap_or(seg.name.lo);
+                let pos = self.w.ty_start(owner).unwrap_or(ast.seg_name(*seg).lo);
                 self.push(Some(res), Syntax::Implicit, Source::Path, pos);
                 k += 1;
             }
-            match ast.gargs(seg.args()) {
-                Some(GenericArgs::Angle(l)) => {
-                    for a in ast.list(*l) { if let GenericArg::Lifetime(lt) = *a { self.written(lt, Source::Path); } }
-                    for a in ast.list(*l) { if let GenericArg::Type(t) = *a { self.ty(t); } }
-                    for a in ast.list(*l) {
-                        match *a {
-                            GenericArg::Binding(_, _, t) => self.ty(t),
-                            GenericArg::Constraint(_, _, b) => self.bounds(b, owner),
+            match ast.gargs_kind(ast.seg_args(*seg)) {
+                Some(GenericArgsKind::Angle(l)) => {
+                    for a in ast.list(l) { if let GenericArgKind::Lifetime(lt) = a.kind() { self.written(lt, Source::Path); } }
+                    for a in ast.list(l) { if let GenericArgKind::Type(t) = a.kind() { self.ty(t); } }
+                    for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Binding(row) => self.ty(ast.row(row).ty),
+                            GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds, owner),
                             _ => {}
                         }
                     }
                 }
-                Some(GenericArgs::Paren(tys, ret)) => {
-                    for &t in ast.list(*tys) { self.ty(t); }
+                Some(GenericArgsKind::Paren(row)) => {
+                    let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
+                    for &t in ast.list(tys) { self.ty(t); }
                     if let Some(r) = &ret.get() { self.ty(*r); }
                 }
                 None => {}
@@ -2125,18 +2217,20 @@ fn opaque_types(ast: &Ast, t: TyId, out: &mut Vec<TyId>) {
             }
         }
         for seg in ast.segs(p.segs) {
-            match ast.gargs(seg.args()) {
-                Some(GenericArgs::Angle(l)) => {
-                    for a in ast.list(*l) {
-                        match *a {
-                            GenericArg::Type(t) | GenericArg::Binding(_, _, t) => opaque_types(ast, t, out),
-                            GenericArg::Constraint(_, _, b) => bounds(ast, b, out),
+            match ast.gargs_kind(ast.seg_args(*seg)) {
+                Some(GenericArgsKind::Angle(l)) => {
+                    for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Type(t) => opaque_types(ast, t, out),
+                            GenericArgKind::Binding(row) => opaque_types(ast, ast.row(row).ty, out),
+                            GenericArgKind::Constraint(row) => bounds(ast, ast.row(row).bounds, out),
                             _ => {}
                         }
                     }
                 }
-                Some(GenericArgs::Paren(tys, ret)) => {
-                    for &t in ast.list(*tys) { opaque_types(ast, t, out); }
+                Some(GenericArgsKind::Paren(row)) => {
+                    let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
+                    for &t in ast.list(tys) { opaque_types(ast, t, out); }
                     if let Some(r) = &ret.get() { opaque_types(ast, *r, out); }
                 }
                 None => {}
@@ -2200,17 +2294,17 @@ fn impl_trait_redundant_captures(prog: &Program, tcx: &Tcx, d: DefId) {
     for t in opaques {
         let Ty::ImplTrait(b) = *ast.ty(t) else { continue };
         let Some(args) = ast.list(b).iter().find_map(|x| if let Bound::Use(a) = *x { Some(a) } else { None }) else { continue };
-        let Some(GenericArgs::Angle(l)) = ast.gargs(args) else { continue };
+        let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(args) else { continue };
         let mut lifetimes = Vec::new();
         let mut named: Vec<String> = Vec::new();
-        for a in ast.list(*l) {
-            match *a {
-                GenericArg::Lifetime(lt) => if let Some(LifetimeRes::Param(id)) = names.named(lt.lo, lt.hi) { lifetimes.push(id) },
-                GenericArg::Type(ty) => if let Ty::Path(p) = *ast.ty(ty) {
-                    if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.text(sg.name).to_string()); }
+        for a in ast.list(l) {
+            match a.kind() {
+                GenericArgKind::Lifetime(lt) => if let Some(LifetimeRes::Param(id)) = names.named(lt.lo, lt.hi) { lifetimes.push(id) },
+                GenericArgKind::Type(ty) => if let Ty::Path(p) = *ast.ty(ty) {
+                    if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.seg_text(*sg).to_string()); }
                 },
-                GenericArg::Const(e) => if let ExprKind::Path(p) = ast.expr(e).kind {
-                    if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.text(sg.name).to_string()); }
+                GenericArgKind::Const(e) => if let ExprKind::Path(p) = ast.expr(e).kind() {
+                    if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.seg_text(*sg).to_string()); }
                 },
                 _ => {}
             }
@@ -2267,7 +2361,7 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
                 Ty::Path(p) => self.path(p, ctx),
                 Ty::ImplTrait(b) => {
                     // an opaque type captures its lifetimes invariantly
-                    if let Some(ids) = self.prog.node_id_to_def_id.get(&(self.pf_index(), relax_front::def_collector::NodeId::OpaqueTy(t))).and_then(|o| self.captured.get(&o.0)) {
+                    if let Some(ids) = self.prog.node_def_in_owner(None, self.pf_index(), relax_front::def_collector::NodeId::OpaqueTy(t)).and_then(|o| self.captured.get(&o.0)) {
                         for &id in ids.clone().iter() { self.record(Some(LifetimeRes::Param(id)), V::Inv); }
                     }
                     self.bounds(b, ctx);
@@ -2294,17 +2388,19 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
             for (i, seg) in ast.segs(p.segs).iter().enumerate() {
                 let mut k = 0;
                 while let Some(r) = self.nm.path(p.segs.lo + i as u32, k) { self.record(Some(r), xform(ctx, V::Inv)); k += 1; }
-                match ast.gargs(seg.args()) {
-                    Some(GenericArgs::Angle(l)) => for a in ast.list(*l) {
-                        match *a {
-                            GenericArg::Lifetime(lt) => { let r = self.nm.named(lt.lo, lt.hi); self.record(r, xform(ctx, V::Inv)); }
-                            GenericArg::Type(t) | GenericArg::Binding(_, _, t) => self.inv(t, ctx),
-                            GenericArg::Constraint(_, _, b) => self.bounds(b, ctx),
+                match ast.gargs_kind(ast.seg_args(*seg)) {
+                    Some(GenericArgsKind::Angle(l)) => for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Lifetime(lt) => { let r = self.nm.named(lt.lo, lt.hi); self.record(r, xform(ctx, V::Inv)); }
+                            GenericArgKind::Type(t) => self.inv(t, ctx),
+                            GenericArgKind::Binding(row) => self.inv(ast.row(row).ty, ctx),
+                            GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds, ctx),
                             _ => {}
                         }
                     },
-                    Some(GenericArgs::Paren(tys, ret)) => {
-                        for &t in ast.list(*tys) { self.inv(t, ctx); }
+                    Some(GenericArgsKind::Paren(row)) => {
+                        let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
+                        for &t in ast.list(tys) { self.inv(t, ctx); }
                         if let Some(r) = &ret.get() { self.inv(*r, ctx); }
                     }
                     None => {}
@@ -2316,13 +2412,13 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
             // `Adt<..>` of a single segment resolves to its declaration's variances
             let segs = ast.segs(p.segs);
             if let ([seg], false) = (segs, p.has_qself()) {
-                let name = self.prog.syms.intern_late(self.pf.text(seg.name));
+                let name = self.prog.syms.intern_late(self.pf.seg_text(*seg));
                 if let Some(a) = self.prog.lookup_in_scope(self.module, name, true) {
                     let adef = self.prog.def(a);
                     if matches!(adef.kind, DefKind::Struct | DefKind::Enum | DefKind::Union) {
                         if let Some(adt) = self.tcx.adts.get(&a) {
                             let variances = self.tcx.variances_of(self.prog, a);
-                            let idx = adt.generic_indices.clone();
+                            let idx = adt.generic_indices().clone();
                             let (mut li, mut ti) = (0usize, 0usize);
                             let mut k = 0;
                             // hidden lifetime arguments (`Foo` for `Foo<'a>`)
@@ -2330,18 +2426,18 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
                                 let v = idx.lifetimes.get(li).and_then(|&f| variances.get(f as usize)).copied().unwrap_or(V::Inv);
                                 self.record(Some(r), xform(ctx, v)); li += 1; k += 1;
                             }
-                            if let Some(GenericArgs::Angle(l)) = ast.gargs(seg.args()) {
-                                for a in ast.list(*l) {
-                                    match *a {
-                                        GenericArg::Lifetime(lt) => {
+                            if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(ast.seg_args(*seg)) {
+                                for a in ast.list(l) {
+                                    match a.kind() {
+                                        GenericArgKind::Lifetime(lt) => {
                                             let v = idx.lifetimes.get(li).and_then(|&f| variances.get(f as usize)).copied().unwrap_or(V::Inv);
                                             let r = self.nm.named(lt.lo, lt.hi); self.record(r, xform(ctx, v)); li += 1;
                                         }
-                                        GenericArg::Type(t) => {
+                                        GenericArgKind::Type(t) => {
                                             let v = idx.types_consts.get(ti).and_then(|&f| variances.get(f as usize)).copied().unwrap_or(V::Inv);
                                             self.walk(t, xform(ctx, v)); ti += 1;
                                         }
-                                        GenericArg::Const(_) => ti += 1,
+                                        GenericArgKind::Const(_) => ti += 1,
                                         _ => {}
                                     }
                                 }
@@ -2473,16 +2569,18 @@ fn impl_trait_overcaptures(prog: &Program, tcx: &Tcx, d: DefId) {
             let ast = self.ast;
             if let Some(q) = ast.qself(&p) { self.ty(q.ty); if let Some(tp) = q.trait_path.get() { self.path(tp); } }
             for seg in ast.segs(p.segs) {
-                match ast.gargs(seg.args()) {
-                    Some(GenericArgs::Angle(l)) => for a in ast.list(*l) {
-                        match *a {
-                            GenericArg::Type(t) | GenericArg::Binding(_, _, t) => self.ty(t),
-                            GenericArg::Constraint(_, _, b) => self.bounds(b),
+                match ast.gargs_kind(ast.seg_args(*seg)) {
+                    Some(GenericArgsKind::Angle(l)) => for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Type(t) => self.ty(t),
+                            GenericArgKind::Binding(row) => self.ty(ast.row(row).ty),
+                            GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds),
                             _ => {}
                         }
                     },
-                    Some(GenericArgs::Paren(tys, ret)) => {
-                        for &t in ast.list(*tys) { self.ty(t); }
+                    Some(GenericArgsKind::Paren(row)) => {
+                        let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
+                        for &t in ast.list(tys) { self.ty(t); }
                         if let Some(r) = &ret.get() { self.ty(*r); }
                     }
                     None => {}
@@ -2518,7 +2616,7 @@ fn impl_trait_overcaptures(prog: &Program, tcx: &Tcx, d: DefId) {
     for (t, binders) in found {
         let Ty::ImplTrait(b) = *ast.ty(t) else { continue };
         if ast.list(b).iter().any(|x| matches!(x, Bound::Use(_))) { continue; }
-        let Some(&opaque) = prog.node_id_to_def_id.get(&(def.file, relax_front::def_collector::NodeId::OpaqueTy(t))) else { continue };
+        let Some(opaque) = prog.node_def_in_owner(None, def.file, relax_front::def_collector::NodeId::OpaqueTy(t)) else { continue };
         let caps: &[crate::types::LifetimeId] = captured.get(&opaque.0).map_or(&[], |v| &v[..]);
         // the lifetimes in scope: the item's, and those of the binders around the opaque
         let mut uncaptured: Vec<(crate::types::LifetimeId, bool)> = in_scope.iter().filter(|id| !caps.contains(id)).map(|&id| (id, false)).collect();
@@ -2554,11 +2652,11 @@ fn ty_regions(ast: &Ast, names: &LifetimeResolution, t: TyId, out: &mut Vec<Life
             for (i, seg) in ast.segs(p.segs).iter().enumerate() {
                 let mut k = 0;
                 while let Some(r) = names.path(p.segs.lo + i as u32, k) { out.push(r); k += 1; }
-                if let Some(GenericArgs::Angle(l)) = ast.gargs(seg.args()) {
-                    for a in ast.list(*l) {
-                        match *a {
-                            GenericArg::Lifetime(lt) => if let Some(r) = names.named(lt.lo, lt.hi) { out.push(r) },
-                            GenericArg::Type(t) => ty_regions(ast, names, t, out),
+                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(ast.seg_args(*seg)) {
+                    for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Lifetime(lt) => if let Some(r) = names.named(lt.lo, lt.hi) { out.push(r) },
+                            GenericArgKind::Type(t) => ty_regions(ast, names, t, out),
                             _ => {}
                         }
                     }
@@ -2589,8 +2687,8 @@ fn wf_edges(cx: &(&Program, u32, u32), names: &LifetimeResolution, t: TyId, edge
             let segs = ast.segs(p.segs);
             if let ([seg], false) = (segs, p.has_qself()) {
                 let (prog, module, file) = *cx;
-                if let Some(GenericArgs::Angle(l)) = ast.gargs(seg.args()) {
-                    let name = prog.syms.intern_late(prog.files[file as usize].text(seg.name));
+                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(ast.seg_args(*seg)) {
+                    let name = prog.syms.intern_late(prog.files[file as usize].seg_text(*seg));
                     if let Some(a) = prog.lookup_in_scope(module, name, true) {
                         let adef = prog.def(a);
                         if matches!(adef.kind, DefKind::Struct | DefKind::Enum | DefKind::Union) {
@@ -2602,7 +2700,7 @@ fn wf_edges(cx: &(&Program, u32, u32), names: &LifetimeResolution, t: TyId, edge
                                 _ => None,
                             };
                             if let Some(g) = g {
-                                let targs: Vec<TyId> = ast.list(*l).iter().filter_map(|a| if let GenericArg::Type(t) = *a { Some(t) } else { None }).collect();
+                                let targs: Vec<TyId> = ast.list(l).iter().filter_map(|a| if let GenericArgKind::Type(t) = a.kind() { Some(t) } else { None }).collect();
                                 let tparams: Vec<&GenericParam> = aast.list(g.params).iter().filter(|p| matches!(p.kind, GenericParamKind::Type(..))).collect();
                                 let apf = &prog.files[adef.file as usize];
                                 for (t, p) in targs.iter().zip(tparams) {
@@ -2620,8 +2718,8 @@ fn wf_edges(cx: &(&Program, u32, u32), names: &LifetimeResolution, t: TyId, edge
                 }
             }
             for seg in segs {
-                if let Some(GenericArgs::Angle(l)) = ast.gargs(seg.args()) {
-                    for a in ast.list(*l) { if let GenericArg::Type(t) = *a { wf_edges(cx, names, t, edges); } }
+                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(ast.seg_args(*seg)) {
+                    for a in ast.list(l) { if let GenericArgKind::Type(t) = a.kind() { wf_edges(cx, names, t, edges); } }
                 }
             }
         }
@@ -2710,9 +2808,16 @@ fn redundant_lifetimes(prog: &Program, tcx: &Tcx, d: DefId) {
         DefKind::Struct | DefKind::Union | DefKind::Enum | DefKind::Trait | DefKind::Fn | DefKind::Const | DefKind::Impl => {}
         DefKind::AssocFn | DefKind::AssocTy | DefKind::AssocConst => {
             let p = prog.def(def.parent);
-            if p.kind == DefKind::Impl && tcx.impl_trait.contains_key(&def.parent) { return; }
+            if p.kind == DefKind::Impl && tcx.impl_trait(prog, def.parent).is_some() { return; }
         }
         _ => return,
+    }
+    // only a named lifetime the item itself declares can be redundant (`named_in_scope`'s own ones
+    // are the lifetime parameters of its generics): without one the resolution is not asked for.
+    // (A trait method's synthesized `impl Trait` type resolves as its fn: left to the resolution.)
+    if !prog.impl_trait_in_trait_data.contains_key(&d) {
+        let generics = crate::tcx::resolve_bound_vars::owner_generics(prog, d);
+        if !prog.files[def.file as usize].ast.list(generics.params).iter().any(|p| matches!(p.kind, GenericParamKind::Lifetime(_))) { return; }
     }
     let nm = names(prog, tcx, d);
     let scope = nm.named_in_scope();
@@ -2732,7 +2837,7 @@ fn redundant_lifetimes(prog: &Program, tcx: &Tcx, d: DefId) {
     // a built-in derive's impl copies the type's generics with their spans (rustc deriving/generic):
     // its parameter is reported where the type declares it
     let derived_from = if def.kind == DefKind::Impl && lint::derived(prog, d) {
-        tcx.impl_self.get(&d).and_then(|t| match tcx.tys.kind(*t) { crate::types::TyKind::Adt(a, ..) => Some(*a), _ => None })
+        tcx.impl_self(prog, d).and_then(|t| match tcx.tys.kind(t) { crate::types::TyKind::Adt(a, ..) => Some(*a), _ => None })
             .map(|a| (prog.def(a).file, names(prog, tcx, a).named_in_scope()))
     } else { None };
     let mut shadowed = vec![false; n];
@@ -3240,10 +3345,13 @@ fn doc_attr(prog: &Program, n: &AttrNode, file: u32, apos: u32, args: &Args, emi
 
 /// The attribute checks of the `use` and `extern crate` items of every module of the checked
 /// crates (they own no definition: the module's scope gives their lint levels).
-pub fn check_module_items(prog: &Program, own: &[bool]) {
+pub fn check_module_items(prog: &Program, own: &[bool]) { check_module_items_in(prog, own, None) }
+
+/// `check_module_items` of the modules whose items the files `files` hold (None: all).
+fn check_module_items_in(prog: &Program, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     for i in 0..prog.defs.len() {
         let def = prog.defs[i];
-        if def.kind != DefKind::Mod || !own.get(def.krate as usize).copied().unwrap_or(false) { continue; }
+        if def.kind != DefKind::Mod || !prog.is_live_def(DefId(i as u32)) || !own.get(def.krate as usize).copied().unwrap_or(false) { continue; }
         if prog.block_owner.get(&def.sub).is_some() { continue; }
         let d = DefId(i as u32);
         let m = &prog.mods[def.sub as usize];
@@ -3257,6 +3365,7 @@ pub fn check_module_items(prog: &Program, own: &[bool]) {
                 _ => continue,
             }
         };
+        if !lint::in_files(files, file) { continue; }
         let ast = &prog.files[file as usize].ast;
         for it in items {
             let item = ast.item(it);
@@ -3332,8 +3441,8 @@ impl Inference<'_> {
         if p.has_qself() || p.global() { return None; }
         let segs = ast.segs(p.segs);
         let [seg] = segs else { return None };
-        if ast.gargs(seg.args()).is_some() || seg.kind() != SegKind::Ident { return None; }
-        let name = self.pf.text(seg.name).to_string();
+        if ast.gargs(ast.seg_args(*seg)).is_some() || ast.seg_kind(*seg) != SegKind::Ident { return None; }
+        let name = self.pf.seg_text(*seg).to_string();
         if self.types.contains(&name) { return Some(Some(name)); }
         const PRIMS: &[&str] = &["bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64"];
         if PRIMS.contains(&name.as_str()) { return Some(None); }
@@ -3496,6 +3605,17 @@ fn type_start(pf: &crate::parser::ParsedFile, ast: &Ast, t: TyId) -> u32 {
 
 /// The end of the token before `at` (whitespace and comments skipped).
 fn skip_ws_back_pos(pf: &crate::parser::ParsedFile, at: u32) -> u32 {
+    if pf.toks.is_sparse() && !pf.token_input && at <= pf.src_len {
+        let mut p = at as usize;
+        let bytes = &pf.src[..pf.src_len as usize];
+        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        // Fast path when no block comment or line comment precedes `at`.
+        if p < 2 || (&bytes[p - 2..p] != b"*/" && !bytes[..p].rsplit(|&b| b == b'\n').next().is_some_and(|line| line.windows(2).any(|w| w == b"//"))) {
+            return p as u32;
+        }
+    }
     let i = pf.toks.partition_point(|t| t.lo < at);
     if i == 0 { return at; }
     pf.toks.get(i - 1).map_or(at, |t| t.hi)
@@ -3515,7 +3635,7 @@ pub const MISSING_DOCS: Lint = lint::lint("missing_docs");
 /// `#[cfg_attr(pred,)]` (the parser records it under `makepad check`): rustc_expand config.rs.
 fn cfg_attr_empties(prog: &Program, own: &[bool]) {
     for (path, pos) in crate::macros::uses::take_cfg_attr_empty() {
-        let Some(file) = prog.file_paths.iter().position(|p| *p == path) else { continue };
+        let Some(file) = prog.current_file_by_path(&path, None) else { continue };
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
         if !own.get(krate as usize).copied().unwrap_or(false) { continue; }
         let def = enclosing_def(prog, file as u32, pos, krate);
@@ -3530,7 +3650,7 @@ pub const VARARGS_WITHOUT_PATTERN: Lint = lint::lint("varargs_without_pattern");
 fn varargs_without_patterns(prog: &Program, own: &[bool]) {
     let mut seen = std::collections::HashSet::new();
     for (path, pos) in crate::macros::uses::take_varargs_without_pattern() {
-        let Some(file) = prog.file_paths.iter().position(|p| *p == path) else { continue };
+        let Some(file) = prog.current_file_by_path(&path, None) else { continue };
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
         if !own.get(krate as usize).copied().unwrap_or(false) || !seen.insert((file, pos)) { continue; }
         emit(prog, crate_root(prog, krate), &VARARGS_WITHOUT_PATTERN, file as u32, pos, "missing pattern for `...` argument");
@@ -3541,7 +3661,7 @@ pub const NAMED_ARGUMENTS_USED_POSITIONALLY: Lint = lint::lint("named_arguments_
 
 fn named_args_positional(prog: &Program, own: &[bool]) {
     for (path, pos, name) in crate::macros::uses::take_named_arg_positional() {
-        let Some(file) = prog.file_paths.iter().position(|p| *p == path) else { continue };
+        let Some(file) = prog.current_file_by_path(&path, None) else { continue };
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
         if !own.get(krate as usize).copied().unwrap_or(false) { continue; }
         if lint::external(prog, file as u32, pos) { continue; }
@@ -3587,7 +3707,7 @@ fn macro_expanded_macro_exports(prog: &Program, own: &[bool]) {
         let krate = prog.mods[im.module as usize].krate;
         let root = prog.crates[krate as usize].root_mod;
         let Some(&(SegKind::Ident, last)) = im.segs.last() else { continue };
-        let Some(&mac) = prog.mods[root as usize].macros.get(&last) else { continue };
+        let Some(&mac) = prog.mods[root as usize].macros().get(&last) else { continue };
         let edition = prog.crates[krate as usize].edition;
         let Some(parent) = prog.resolve_mod_path(im.module, im.global, &im.segs[..im.segs.len() - 1], edition < 2018, true) else { continue };
         if parent != prog.mods[root as usize].def { continue; }
@@ -3599,8 +3719,8 @@ fn macro_expanded_macro_exports(prog: &Program, own: &[bool]) {
     }
     // macro calls through a module path (the parser records them under `makepad check`)
     for (path, pos, def_path, def_pos) in crate::macros::uses::take_abs_path_macro_calls() {
-        let Some(file) = prog.file_paths.iter().position(|p| *p == path) else { continue };
-        let Some(def_file) = prog.file_paths.iter().position(|p| *p == def_path) else { continue };
+        let Some(file) = prog.current_file_by_path(&path, None) else { continue };
+        let Some(def_file) = prog.current_file_by_path(&def_path, None) else { continue };
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
         if !own.get(krate as usize).copied().unwrap_or(false) || !expanded_def(def_file as u32, def_pos) || !seen.insert((file as u32, pos)) { continue; }
         let def = enclosing_def(prog, file as u32, prog.files[file].lint_pos(pos), krate);
@@ -3648,11 +3768,11 @@ pub const SEMICOLON_IN_EXPRESSIONS_FROM_MACROS: Lint = lint::lint("semicolon_in_
 fn trailing_semis(prog: &Program, own: &[bool]) {
     let mut seen = std::collections::HashSet::new();
     for t in crate::macros::uses::take_trailing_semis() {
-        let Some(file) = prog.file_paths.iter().position(|p| *p == t.file) else { continue };
+        let Some(file) = prog.current_file_by_path(&t.file, None) else { continue };
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
         if !own.get(krate as usize).copied().unwrap_or(false) { continue; }
         // `is_local`: the macro is defined in the crate that calls it
-        let local = prog.file_paths.iter().position(|p| *p == t.def_file).is_some_and(|f| prog.file_crate.get(f).copied() == Some(krate));
+        let local = prog.current_file_by_path(&t.def_file, None).is_some_and(|f| prog.file_crate.get(f).copied() == Some(krate));
         if !local { continue; }
         if !seen.insert((file, t.semi, t.call)) { continue; }
         let pf = &prog.files[file];
@@ -3671,7 +3791,7 @@ pub const INCOMPLETE_INCLUDE: Lint = lint::lint("incomplete_include");
 fn incomplete_includes(prog: &Program, own: &[bool]) {
     let mut seen = std::collections::HashSet::new();
     for (path, call) in crate::macros::uses::take_incomplete_include() {
-        let Some(file) = prog.file_paths.iter().position(|p| *p == path) else { continue };
+        let Some(file) = prog.current_file_by_path(&path, None) else { continue };
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
         if !own.get(krate as usize).copied().unwrap_or(false) || !seen.insert((file, call)) { continue; }
         let pf = &prog.files[file];
@@ -3692,7 +3812,7 @@ fn meta_variable_misuse(prog: &Program, own: &[bool]) {
     for (_, defs) in prog.macros.defs.iter() {
         for d in defs {
             if d.builtin != 0 || d.def_file.is_empty() { continue; }
-            let Some(file) = prog.file_paths.iter().position(|p| *p == d.def_file) else { continue };
+            let Some(file) = prog.current_file_by_path(&d.def_file, None) else { continue };
             let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
             if !own.get(krate as usize).copied().unwrap_or(false) || d.def_pos >= prog.files[file].src_len || !seen.insert((file, d.def_pos)) { continue; }
             let Some(found) = relax_front::macro_check::check_meta_variables(d) else { continue };
@@ -3734,7 +3854,7 @@ pub fn finish(prog: &Program, own: &[bool]) {
 fn unused_macros(prog: &Program, own: &[bool]) {
     let (defs, used) = crate::macros::uses::take();
     if defs.is_empty() { return; }
-    let own_file = |i: usize| own.get(prog.file_crate.get(i).copied().unwrap_or(u32::MAX) as usize).copied().unwrap_or(false);
+    let own_file = |i: usize| prog.is_current_version(i as u32) && own.get(prog.file_crate.get(i).copied().unwrap_or(u32::MAX) as usize).copied().unwrap_or(false);
     // Bodies nothing demanded are never expanded, so an invocation inside one leaves no record:
     // a macro whose `name!` is written anywhere in the checked crates counts as used: its name
     // after no word byte, then spaces and a `!` that is not `!=`.
@@ -3778,19 +3898,25 @@ fn unused_macros(prog: &Program, own: &[bool]) {
         }
         set
     };
-    // each macro's file (the first of its path), and the `macro_rules!` definitions by (file, name position)
-    let mut file_of: HashMap<&str, usize> = HashMap::new();
-    for (i, p) in prog.file_paths.iter().enumerate() { file_of.entry(p.as_str()).or_insert(i); }
+    // the files of each path, and the `macro_rules!` definitions by (file, name position)
+    let mut files_of: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, p) in prog.file_paths.iter().enumerate() {
+        if prog.is_current_version(i as u32) { files_of.entry(p.as_str()).or_default().push(i); }
+    }
     let mut rules_def: HashMap<(u32, u32), DefId> = HashMap::new();
     for i in 0..prog.defs.len() {
         let x = prog.def(DefId(i as u32));
-        if x.kind != DefKind::MacroRules { continue; }
+        if x.kind != DefKind::MacroRules || !prog.is_current_version(x.file) { continue; }
         let Some(pf) = prog.files.get(x.file as usize).filter(|_| x.item.0 != u32::MAX) else { continue };
         rules_def.entry((x.file, pf.ast.item(x.item).name.lo)).or_insert(DefId(i as u32));
     }
     for d in defs {
         if d.exported || d.file.is_empty() || d.name.starts_with('_') { continue; }
-        let Some(&file) = file_of.get(d.file.as_str()) else { continue };
+        let Some(files) = files_of.get(d.file.as_str()) else { continue };
+        // A path is two files when a crate and its own test harness both parse it (`--tests`),
+        // and cfg may leave the macro in one of them only (`#[cfg(not(test))]`): the definition
+        // is the file whose `macro_rules!` item stands at its position, with that item's lint level.
+        let file = files.iter().copied().find(|&f| rules_def.contains_key(&(f as u32, d.pos))).unwrap_or(files[0]);
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
         if !own.get(krate as usize).copied().unwrap_or(false) { continue; }
         let pf = &prog.files[file];
@@ -3845,9 +3971,9 @@ pub(crate) fn absolute_path(prog: &Program, d: DefId, inner: &[Attr], file: u32,
     let segs = ast.segs(p.segs);
     let Some(second) = segs.first() else { return };
     // the path's first segment is the one after the `::`; the lint needs one more behind it
-    if segs.len() < 1 || second.kind() != SegKind::Ident { return; }
+    if segs.len() < 1 || ast.seg_kind(*second) != SegKind::Ident { return; }
     let krate = prog.def(d).krate;
-    let name = pf.text(second.name);
+    let name = pf.seg_text(*second);
     if root_extern_crates(prog, krate).iter().any(|c| c == name) { return; }
     for _ in 0..times {
         if !lint::external(prog, file, p.lo) {
@@ -3871,8 +3997,8 @@ pub(crate) fn unused_import_braces(prog: &Program, d: DefId, file: u32, item: &I
                 let pf = &prog.files[file as usize];
                 let node = match *one {
                     UseTree::Name(seg, rename) => {
-                        if seg.kind() == SegKind::SelfValue { return; }
-                        pf.text(rename.get().unwrap_or(seg.name)).to_string()
+                        if ast.seg_kind(seg) == SegKind::SelfValue { return; }
+                        pf.text(rename.get().unwrap_or(ast.seg_name(seg))).to_string()
                     }
                     UseTree::Glob => "*".to_string(),
                     _ => return,
@@ -3905,16 +4031,16 @@ pub(crate) fn absolute_use_paths(prog: &Program, d: DefId, file: u32, item: &Ite
     fn collect(ast: &Ast, tree: UseTree, prefix: &mut Vec<(Ident, SegKind)>, out: &mut Vec<(Vec<(Ident, SegKind)>, Option<(Ident, SegKind)>, bool)>) {
         match tree {
             UseTree::Path(seg, rest) => {
-                prefix.push((seg.name, seg.kind()));
+                prefix.push((ast.seg_name(seg), ast.seg_kind(seg)));
                 collect(ast, *ast.use_tree(rest), prefix, out);
                 prefix.pop();
             }
             UseTree::Name(seg, _) => {
-                if seg.kind() == SegKind::SelfValue {
+                if ast.seg_kind(seg) == SegKind::SelfValue {
                     // `foo::{self}` imports `foo`
                     if let Some(&last) = prefix.last() { out.push((prefix[..prefix.len() - 1].to_vec(), Some(last), false)); }
                 } else {
-                    out.push((prefix.clone(), Some((seg.name, seg.kind())), false));
+                    out.push((prefix.clone(), Some((ast.seg_name(seg), ast.seg_kind(seg))), false));
                 }
             }
             UseTree::Glob => out.push((prefix.clone(), None, true)),
@@ -3953,5 +4079,64 @@ pub(crate) fn absolute_use_paths(prog: &Program, d: DefId, file: u32, item: &Ite
         for _ in 0..count {
             if !lint::external(prog, file, at) { emit_in(prog, d, attrs, &ABSOLUTE_PATHS_NOT_STARTING_WITH_CRATE, file, at, ABSOLUTE_PATHS_MSG); }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(text: &str) -> (Program, Tcx) {
+        let path = std::env::temp_dir().join(format!("relax-chk3-early-{}-{}.rs", std::process::id(), crate::conc::thread_id()));
+        std::fs::write(&path, text).unwrap();
+        let mut prog = Program::new(&std::sync::Arc::new(crate::Session::default()));
+        let cfg = crate::cfg::CfgSet::host(&prog.session, &[]);
+        prog.load_crate("probe", path.to_str().unwrap(), 2021, cfg, vec![]).unwrap();
+        let mut tcx = Tcx::new(); tcx.collect(&prog); tcx.publish_collected();
+        std::fs::remove_file(path).unwrap();
+        (prog, tcx)
+    }
+    fn named(prog: &Program, name: &str) -> DefId {
+        (0..prog.defs.len()).map(|i| DefId(i as u32)).find(|d| prog.name(*d) == name).unwrap()
+    }
+
+    /// The walk asks for an item's lifetime resolution when its first type path reads it, and
+    /// `elided_lifetimes_in_paths` is reported from it as before: where the crate warns, at the
+    /// path that hides a lifetime; where the lint is allowed (the default), nowhere.
+    #[test]
+    fn chk3_lint_early_lazy_names_triggers_elided_lifetimes_when_warned() {
+        let items = "pub struct Foo<'a>(&'a u8); pub struct Plain; pub fn f(x: Foo) { loop {} } pub fn none() { loop {} } pub fn plain(x: Plain, y: u8) { loop {} } pub fn tied<'a, 'b: 'a>(x: &'a u8, y: &'b u8) { loop {} }";
+        lint::enable();
+        let reports = |prog: &Program, tcx: &Tcx, name: &str| -> Vec<String> {
+            let d = named(prog, name);
+            lint::capture(|| check_item(prog, tcx, d)).1.into_iter().filter(|r| r.lint == ELIDED_LIFETIMES_IN_PATHS.name).map(|r| r.line).collect()
+        };
+        let (prog, tcx) = source(&format!("#![no_std] #![warn(elided_lifetimes_in_paths)] {items}"));
+        let got = reports(&prog, &tcx, "f");
+        assert_eq!(got.len(), 1, "`x: Foo` hides a lifetime: {got:?}");
+        assert!(got[0].contains("hidden lifetime parameters in types are deprecated"), "{got:?}");
+        for name in ["none", "plain", "tied"] { assert!(reports(&prog, &tcx, name).is_empty(), "{name} hides no lifetime"); }
+        // the resolution is read by the first type path, and by no item without one
+        let asked = |name: &str| {
+            let d = named(&prog, name);
+            let def = *prog.def(d);
+            let mut w = W::new(&prog, def.file, d);
+            w.names_from = Some((&tcx, d));
+            lint::capture(|| w.item(def.item, def.kind));
+            w.names.get().is_some()
+        };
+        assert!(asked("f"), "f's parameter type reads the resolution");
+        assert!(!asked("none"), "an item without a type path never asks for it");
+        // allowed (the default): the same items report nothing
+        let (prog, tcx) = source(&format!("#![no_std] {items}"));
+        for name in ["f", "none", "plain", "tied"] { assert!(reports(&prog, &tcx, name).is_empty(), "{name}: the lint is allowed by default"); }
+        // a lifetime parameter that equals another is still found behind the syntax guard
+        let (prog, tcx) = source("#![no_std] #![warn(redundant_lifetimes)] pub fn same<'a, 'b: 'a>(x: &'a u8, y: &'b u8) where 'a: 'b { loop {} } pub fn free(x: u8) { loop {} }");
+        let redundant = |name: &str| -> usize {
+            let d = named(&prog, name);
+            lint::capture(|| redundant_lifetimes(&prog, &tcx, d)).1.into_iter().filter(|r| r.lint == REDUNDANT_LIFETIMES.name).count()
+        };
+        assert_eq!(redundant("same"), 1, "`'b` equals `'a`");
+        assert_eq!(redundant("free"), 0, "no lifetime parameter");
     }
 }

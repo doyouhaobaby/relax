@@ -551,20 +551,17 @@ fn ty_names(pf: &ParsedFile, t: crate::ast::TyId, params: &[&str], out: &mut Vec
         Ty::Path(p) => {
             let segs = ast.segs(p.segs);
             for s in segs {
-                let w = pf.text(s.name);
+                let w = pf.seg_text(*s);
                 if !w.is_empty() && !keyword(w.as_bytes()) { out.push(name_of(w.as_bytes())); }
-                if let Some(ga) = ast.gargs(s.args()) {
+                if let Some(ga) = ast.gargs_kind(ast.seg_args(*s)) {
                     match ga {
-                        crate::ast::GenericArgs::Angle(l) => for g in ast.list(*l) {
-                            match g {
-                                crate::ast::GenericArg::Type(t) => { ty_names(pf, *t, params, out, depth + 1); }
-                                crate::ast::GenericArg::Binding(_, _, t) => { ty_names(pf, *t, params, out, depth + 1); }
-                                _ => {}
-                            }
+                        crate::ast::GenericArgsKind::Angle(l) => for g in ast.list(l) {
+                            if let Some(t) = g.type_or_binding(ast) { ty_names(pf, t, params, out, depth + 1); }
                         },
-                        crate::ast::GenericArgs::Paren(l, r) => {
-                            for t in ast.list(*l) { ty_names(pf, *t, params, out, depth + 1); }
-                            if let Some(r) = &r.get() { ty_names(pf, *r, params, out, depth + 1); }
+                        crate::ast::GenericArgsKind::Paren(row) => {
+                            let row = ast.row(row);
+                            for t in ast.list(row.inputs) { ty_names(pf, *t, params, out, depth + 1); }
+                            if let Some(r) = &row.ret.get() { ty_names(pf, *r, params, out, depth + 1); }
                         }
                     }
                 }
@@ -572,7 +569,7 @@ fn ty_names(pf: &ParsedFile, t: crate::ast::TyId, params: &[&str], out: &mut Vec
             if ast.qself(p).is_some() { return false; }
             match segs {
                 [one] => {
-                    let w = pf.text(one.name);
+                    let w = pf.seg_text(*one);
                     !(params.contains(&w) || primitive(w) || w == "Self")
                 }
                 [] => false,
@@ -598,11 +595,11 @@ fn use_names(pf: &ParsedFile, t: &UseTree, last: Option<&str>, out: &mut Vec<Nam
     let ast = &pf.ast;
     match t {
         UseTree::Path(seg, sub) => {
-            let w = pf.text(seg.name);
+            let w = pf.seg_text(*seg);
             use_names(pf, ast.use_tree(*sub), Some(w), out, glob, depth + 1);
         }
         UseTree::Name(seg, rename) => {
-            let w = pf.text(seg.name);
+            let w = pf.seg_text(*seg);
             let bound = match &rename.get() {
                 Some(r) => pf.text(*r),
                 None if w == "self" => last.unwrap_or(w),
@@ -798,7 +795,7 @@ fn file_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str) -> Vec
                     }
                     let params: Vec<&str> = ast.list(im.generics.params).iter().map(|g| pf.text(g.name)).collect();
                     named_head = ty_names(pf, im.self_ty, &params, &mut keys, 0);
-                    trait_name = im.trait_.get().as_ref().and_then(|p| ast.segs(p.segs).last()).map(|s| pf.text(s.name)).filter(|t| !t.is_empty()).map(|t| name_of(t.as_bytes()));
+                    trait_name = im.trait_.get().as_ref().and_then(|p| ast.segs(p.segs).last()).map(|s| pf.seg_text(*s)).filter(|t| !t.is_empty()).map(|t| name_of(t.as_bytes()));
                 }
             }
             ItemKind::Trait(r) => {
@@ -964,16 +961,14 @@ pub(crate) fn check_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: 
                 let im = ast.row(*row);
                 let params: Vec<&str> = ast.list(im.generics.params).iter().map(|g| pf.text(g.name)).collect();
                 for s in im.trait_.get().as_ref().map_or(&[][..], |p| ast.segs(p.segs)) {
-                    match ast.gargs(s.args()) {
-                        Some(crate::ast::GenericArgs::Angle(l)) => for g in ast.list(*l) {
-                            match g {
-                                crate::ast::GenericArg::Type(t) | crate::ast::GenericArg::Binding(_, _, t) => { ty_names(pf, *t, &params, &mut wide, 0); }
-                                _ => {}
-                            }
+                    match ast.gargs_kind(ast.seg_args(*s)) {
+                        Some(crate::ast::GenericArgsKind::Angle(l)) => for g in ast.list(l) {
+                            if let Some(t) = g.type_or_binding(ast) { ty_names(pf, t, &params, &mut wide, 0); }
                         },
-                        Some(crate::ast::GenericArgs::Paren(l, ret)) => {
-                            for t in ast.list(*l) { ty_names(pf, *t, &params, &mut wide, 0); }
-                            if let Some(t) = &ret.get() { ty_names(pf, *t, &params, &mut wide, 0); }
+                        Some(crate::ast::GenericArgsKind::Paren(row)) => {
+                            let row = ast.row(row);
+                            for t in ast.list(row.inputs) { ty_names(pf, *t, &params, &mut wide, 0); }
+                            if let Some(t) = &row.ret.get() { ty_names(pf, *t, &params, &mut wide, 0); }
                         }
                         None => {}
                     }

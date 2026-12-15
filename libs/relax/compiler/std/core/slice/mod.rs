@@ -38,9 +38,59 @@ pub const fn from_mut<T>(s: &mut T) -> &mut [T] {
     unsafe { im::slice_from_raw_mut(s as *mut T, 1) }
 }
 
+#[inline]
+unsafe fn byte_slice_eq(x: *const u8, y: *const u8, n: usize) -> bool {
+    if n == 0 {
+        return true;
+    }
+    if n == 1 {
+        return *x == *y;
+    }
+    if n < 4 {
+        let a0 = im::ptr_read(x as *const u16);
+        let b0 = im::ptr_read(y as *const u16);
+        let a1 = im::ptr_read(x.add(n - 2) as *const u16);
+        let b1 = im::ptr_read(y.add(n - 2) as *const u16);
+        return a0 == b0 && a1 == b1;
+    }
+    if n < 8 {
+        let a0 = im::ptr_read(x as *const u32);
+        let b0 = im::ptr_read(y as *const u32);
+        let a1 = im::ptr_read(x.add(n - 4) as *const u32);
+        let b1 = im::ptr_read(y.add(n - 4) as *const u32);
+        return a0 == b0 && a1 == b1;
+    }
+    if n <= 16 {
+        let a0 = im::ptr_read(x as *const u64);
+        let b0 = im::ptr_read(y as *const u64);
+        let a1 = im::ptr_read(x.add(n - 8) as *const u64);
+        let b1 = im::ptr_read(y.add(n - 8) as *const u64);
+        return a0 == b0 && a1 == b1;
+    }
+    let mut i = 0;
+    while i + 8 <= n {
+        if im::ptr_read(x.add(i) as *const u64) != im::ptr_read(y.add(i) as *const u64) {
+            return false;
+        }
+        i += 8;
+    }
+    im::ptr_read(x.add(n - 8) as *const u64) == im::ptr_read(y.add(n - 8) as *const u64)
+}
+
 pub(crate) fn slice_eq<A: PartialEq<B>, B>(a: &[A], b: &[B]) -> bool {
     if a.len() != b.len() {
         return false;
+    }
+    unsafe {
+        let ida = (im::type_id::<A>(), im::type_id_hi::<A>());
+        let idb = (im::type_id::<B>(), im::type_id_hi::<B>());
+        if ida == idb
+            && (ida == (im::type_id::<u8>(), im::type_id_hi::<u8>())
+                || ida == (im::type_id::<i8>(), im::type_id_hi::<i8>())
+                || ida == (im::type_id::<bool>(), im::type_id_hi::<bool>()))
+        {
+            return byte_slice_eq(im::slice_ptr(a) as *const u8, im::slice_ptr(b) as *const u8, a.len());
+        }
     }
     let mut i = 0;
     while i < a.len() {
@@ -412,32 +462,12 @@ pub fn repeat<T: Copy>(s: &[T], n: usize) -> crate::vec::Vec<T> {
     v
 }
 
-/// Resolves a `usize` range against a length: (start, end), panicking like real core's
-/// slice indexing does on bad ranges.
+/// rustc's `slice::range`: a `usize` range resolved against a length as (start, end), panicking as
+/// slice indexing does on a bad one (its into_slice_range).
+#[track_caller]
 pub fn range<R: crate::ops::RangeBounds<usize>>(r: &R, len: usize) -> (usize, usize) {
-    let start = match r.start_bound() {
-        crate::ops::Bound::Included(s) => *s,
-        crate::ops::Bound::Excluded(s) => match s.checked_add(1) {
-            Some(v) => v,
-            None => crate::panicking::panic_str("attempted to index slice from after maximum usize"),
-        },
-        crate::ops::Bound::Unbounded => 0,
-    };
-    let end = match r.end_bound() {
-        crate::ops::Bound::Included(e) => match e.checked_add(1) {
-            Some(v) => v,
-            None => crate::panicking::panic_str("attempted to index slice up to maximum usize"),
-        },
-        crate::ops::Bound::Excluded(e) => *e,
-        crate::ops::Bound::Unbounded => len,
-    };
-    if start > end {
-        crate::panicking::slice_index_order_fail(start, end);
-    }
-    if end > len {
-        crate::panicking::slice_end_index_len_fail(end, len);
-    }
-    (start, end)
+    let r = index::into_slice_range(len, (r.start_bound().cloned(), r.end_bound().cloned()));
+    (r.start, r.end)
 }
 
 // ---------------------------------------------------------------- [u8] ascii helpers
@@ -524,6 +554,7 @@ pub fn trim_ascii(s: &[u8]) -> &[u8] {
 }
 
 #[derive(Clone)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct EscapeAscii<'a> {
     inner: Iter<'a, u8>,
     cur: Option<crate::ascii::EscapeDefault>,

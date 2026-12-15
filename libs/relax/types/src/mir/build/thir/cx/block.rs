@@ -15,7 +15,7 @@ impl Cx<'_> {
         let blk = *ast.block(b);
         let span = self.span(blk.lo, blk.hi);
         let region_scope = self.node_scope(Node::Block(b.0), span)?;
-        let stmts = ast.list(blk.stmts);
+        let stmts = ast.list(blk.stmts());
         // The tail expression is the last statement without a `;`.
         let tail = match stmts.last().and_then(|s| ast.stmt_expr(s)) {
             Some((e, false)) => Some(e),
@@ -26,7 +26,7 @@ impl Cx<'_> {
         // correctly.
         let mut out: Vec<StmtId> = Vec::new();
         for (index, stmt) in stmts[..spine].iter().enumerate() {
-            if let Some(id) = self.mirror_stmt(b, blk.stmts.lo, index, stmt)? {
+            if let Some(id) = self.mirror_stmt(b, blk.stmts().lo, index, stmt)? {
                 out.push(id);
             }
         }
@@ -52,10 +52,12 @@ impl Cx<'_> {
                 Ok(Some(self.thir.alloc_stmt(Stmt { kind: StmtKind::Expr { scope, expr } })))
             }
             ast::Stmt::Let(row) => {
-                let ast::LetStmt { pat, ty, init, else_, super_, .. } = *ast.row(row);
+                let row = ast.row(row);
+                let ast::LetStmt { pat, ty, init, else_, .. } = *row;
+                let super_ = row.is_super();
                 let pat_span = self.pat_span(pat);
                 let span = match init.get() {
-                    Some(init) => self.span(pat_span.lo, self.ast().expr(init).hi.max(pat_span.hi)),
+                    Some(init) => self.span(pat_span.lo, self.ast().expr_hi(init).max(pat_span.hi)),
                     None => pat_span,
                 };
                 let remainder_scope = self.node_scope_data(Node::Block(b.0), ScopeData::Remainder(index as u32), span)?;

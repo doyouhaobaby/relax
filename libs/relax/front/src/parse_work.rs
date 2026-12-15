@@ -9,10 +9,10 @@ pub struct Reuse {
     expansions: crate::fxhash::HashMap<Vec<u8>, std::sync::Arc<crate::builtins::Expansion>>,
     rules: crate::fxhash::HashMap<Vec<u8>, std::sync::Arc<Rules>>,
 }
-/// transcription text, fragment-token origins, definition-body-token origins, opaque fragment
-/// groups (text offsets of the first token's start and the last token's end)
-/// a macro_rules expansion: its text, the tokens over it, token origins, body positions, token-tree groups
-pub type Rules = (String, Vec<crate::lexer::Tok>, Vec<(u32, u32, u32)>, Vec<(u32, u32, u32)>, Vec<(u32, u32)>);
+/// a macro_rules expansion: its text, the tokens over it, fragment-token origins,
+/// definition-body-token origins, opaque fragment groups (text offsets of the first token's start
+/// and the last token's end), and the fragments' `$x` positions (Transcript::metas)
+pub type Rules = (String, Vec<crate::lexer::Tok>, Vec<(u32, u32, u32)>, Vec<(u32, u32, u32)>, Vec<(u32, u32)>, Vec<(u32, u32, u32)>);
 struct Reusing {
     previous: std::sync::Arc<Reuse>,
     next: Reuse,
@@ -242,6 +242,7 @@ mod tests {
             cfg: crate::cfg::CfgSet::host(sess, &[]), macros: std::sync::Arc::new(table),
             reuse: Default::default(), previous: None,
             context: crate::source_context::Context::new("/tmp/relax-parse-reuse.rs", Default::default(), sess),
+            line_origins: Default::default(),
         };
         let initial = "#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct S { x: u32 }\nmacro_rules! m { ($x:literal) => { $x + 1 }; }\nfn f() -> u32 { m!(2) }\nfn g() -> u32 { 0 }";
         for text in [initial.to_string(), initial.replace("{ 0 }", "{ 1 }"),
@@ -255,6 +256,7 @@ mod tests {
             assert_eq!(v.pf.tok_origin, full.pf.tok_origin);
             assert_eq!(v.pf.token_origins, full.pf.token_origins);
             assert_eq!(v.pf.body_origin, full.pf.body_origin);
+            assert_eq!(v.pf.meta_origin, full.pf.meta_origin);
             assert_eq!(v.pf.pm_editions, full.pf.pm_editions);
             s.reuse = v.reuse;
         }
@@ -281,6 +283,7 @@ mod tests {
                 cfg: crate::cfg::CfgSet::host(sess, &[]), macros: std::sync::Arc::new(table),
                 reuse: Default::default(), previous: None,
                 context: crate::source_context::Context::new(path, Default::default(), sess),
+                line_origins: Default::default(),
             }
         };
         let text = "#[derive(Debug, Clone, Copy, PartialEq)] struct S { x: u32 }\nmacro_rules! m { ($x:literal) => { $x + 1 }; }\nfn f() -> u32 { m!(2) }";
@@ -335,6 +338,7 @@ mod tests {
             cfg: crate::cfg::CfgSet::host(sess, &[]), macros: std::sync::Arc::new(table),
             reuse: Default::default(), previous: None,
             context: crate::source_context::Context::new(path, Default::default(), sess),
+            line_origins: Default::default(),
         };
         let text = "#[derive(Debug, Clone, Copy, PartialEq)] struct S { x: u32 }\nmacro_rules! m { ($x:literal) => { $x + 1 }; }\nfn f() -> u32 { m!(2) }";
         // the load: the crate's context holds the file's text, and the demand load's outline
